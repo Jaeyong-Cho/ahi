@@ -30,16 +30,19 @@ use update_button::UpdateButton;
 actions!(ahi, [Quit]);
 
 struct Ahi {
-    /// Names the machine of the Server, unless it is this one.
-    title: SharedString,
     spaces: Entity<SpacesView>,
     update: Entity<UpdateButton>,
 }
 
 impl Render for Ahi {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Names the machine of the Server, unless it is this one.
+        let title = match self.spaces.read(cx).host() {
+            Some(host) => format!("ahi — {host}").into(),
+            None => SharedString::from("ahi"),
+        };
         let title_bar = TitleBar::new().child(
-            h_flex().gap_2().child(self.title.clone()).child(
+            h_flex().gap_2().child(title).child(
                 Button::new("language")
                     .occlude()
                     .ghost()
@@ -200,13 +203,14 @@ fn main() -> ExitCode {
         }
         _ => None,
     };
-    // So that the restart after an update comes back to the same machine.
-    let restart = host
-        .iter()
-        .flat_map(|host| ["--connect".into(), host.into()]);
+    // Kept like a chosen one, which the restart after an update comes back to.
+    if let (Some(host), Some(file)) = (&host, config_file())
+        && let Err(error) = config::save_machine(&file, Some(host))
+    {
+        eprintln!("could not save {}: {error}", file.display());
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .with_restart_arguments(restart.collect())
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
@@ -230,13 +234,8 @@ fn main() -> ExitCode {
             // Windows shows no system notification of an app without one.
             cx.set_app_identity("io.github.jaeyong-cho.ahi", "ahi");
             gpui_kit::open_window(options, cx, |window, cx| {
-                let title = match &host {
-                    Some(host) => format!("ahi — {host}").into(),
-                    None => SharedString::from("ahi"),
-                };
                 let spaces = cx.new(|cx| SpacesView::new(config, host, window, cx));
                 cx.new(|cx| Ahi {
-                    title,
                     update: cx.new(|cx| UpdateButton::new(spaces.clone(), window, cx)),
                     spaces,
                 })

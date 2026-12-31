@@ -42,18 +42,24 @@ When the Agent asks for permission, choose on the card. To use the keys (y: allo
 allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card
 that you can see, from its top when it does not fit. Otherwise it first scrolls to the card.
 
-## Another machine
+## Other machines
 
-A window can show the Sessions of the ahi on another computer, with macOS or Linux on both:
+On macOS and Linux, the sidebar lists this computer, the hosts of `~/.ssh/config` and the machines
+of `config.toml`. A click attaches the window to the Server of that machine over `ssh`, and ahi
+comes back to it the next time it starts.
 
-```sh
-ahi --connect <host>
+```toml
+[[machine]]
+host = "user@build"       # an alias of `~/.ssh/config`, or user@address
+name = "build server"     # `host` if left out
+ahi = "~/bin/ahi"         # where `ahi` is there, if it is not found by itself
 ```
 
-`<host>` is what you give `ssh`. Sign in with a key, as the window asks for no password. There,
-`ssh <host> ahi connect` must find `ahi`: on the `PATH` of a command that `ssh` runs, which on a Mac
-is not where the app is installed. The Agents are those of the `config.toml` on that computer, and a
-Space is added by typing its path there. Closing the window leaves them running.
+Sign in with a key, as the window asks for no password. ahi must be installed there: it is looked
+for on the `PATH` of a command that `ssh` runs, in `~/.local/bin` and in `/Applications`. The Agents
+are those of the `config.toml` on that computer, and a Space is added by typing its path there.
+Leaving a machine, or closing the window, leaves its Agents running. `ahi --connect <host>` starts
+attached to a host that the list may not have.
 
 ## Install
 

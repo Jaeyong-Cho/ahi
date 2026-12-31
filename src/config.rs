@@ -9,6 +9,7 @@ use serde_json::Value;
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::language::{Language, tr};
+use crate::machines::Machine;
 
 /// `~/.ahi`, or `%APPDATA%\ahi` on Windows. `None` when the OS has no such place.
 pub fn directory() -> Option<PathBuf> {
@@ -84,6 +85,10 @@ impl Agent {
 pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
     pub language: Option<Language>,
+    /// The `name` of the machine that the window was last attached to. `None` is this computer.
+    pub machine: Option<String>,
+    /// Those of `[[machine]]`.
+    pub machines: Vec<Machine>,
     /// Empty only when the file is there and lists none that can be read.
     pub agents: Vec<Agent>,
     /// What in the file could not be read, for the user to fix.
@@ -101,6 +106,8 @@ impl Config {
     pub fn load(file: &Path) -> Config {
         let mut config = Config {
             language: None,
+            machine: None,
+            machines: Vec::new(),
             agents: Vec::new(),
             problems: Vec::new(),
         };
@@ -123,6 +130,25 @@ impl Config {
                 Err(error) => config.problems.push(format!("language: {error}")),
             }
         }
+        if let Some(machine) = values.get("machine").and_then(Value::as_array) {
+            for entry in machine {
+                match Machine::deserialize(entry) {
+                    Ok(mut machine) => {
+                        if machine.name.is_empty() {
+                            machine.name.clone_from(&machine.host);
+                        }
+                        config.machines.push(machine);
+                    }
+                    Err(error) => config.problems.push(format!("machine: {error}")),
+                }
+            }
+        }
+        if let Some(chosen) = values.get("attached") {
+            match String::deserialize(chosen) {
+                Ok(name) => config.machine = Some(name),
+                Err(error) => config.problems.push(format!("attached: {error}")),
+            }
+        }
         match values.get("agents").map(Vec::<Value>::deserialize) {
             Some(Ok(entries)) if !entries.is_empty() => {
                 for entry in entries {
@@ -139,20 +165,37 @@ impl Config {
     }
 }
 
-/// Sets the language in `file` and keeps everything else in it, comments included. A file that is
-/// not TOML is left as it is.
 pub fn save_language(file: &Path, language: Language) -> io::Result<()> {
+    save(file, "language", Some(language.code()))
+}
+
+/// Keeps the name of the machine that the window is attached to, `None` for this computer.
+pub fn save_machine(file: &Path, name: Option<&str>) -> io::Result<()> {
+    save(file, "attached", name)
+}
+
+/// Sets `key` in `file`, or removes it, and keeps everything else in it, comments included. A file
+/// that is not TOML is left as it is.
+fn save(file: &Path, key: &str, chosen: Option<&str>) -> io::Result<()> {
     let text = match fs::read_to_string(file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         read => read?,
     };
     let mut document: DocumentMut = text.parse().map_err(io::Error::other)?;
-    let mut new = value(language.code());
-    if let Some(old) = document.get("language").and_then(Item::as_value) {
+    let Some(chosen) = chosen else {
+        document.remove(key);
+        return write(file, &document);
+    };
+    let mut new = value(chosen);
+    if let Some(old) = document.get(key).and_then(Item::as_value) {
         // The comment beside the old value.
         *new.as_value_mut().expect("a value").decor_mut() = old.decor().clone();
     }
-    document["language"] = new;
+    document[key] = new;
+    write(file, &document)
+}
+
+fn write(file: &Path, document: &DocumentMut) -> io::Result<()> {
     if let Some(directory) = file.parent() {
         fs::create_dir_all(directory)?;
     }

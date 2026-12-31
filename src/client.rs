@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use smol::channel::{Receiver, Sender};
 
 use crate::language::tr;
+use crate::machines::Machine;
 use crate::protocol::{Message, Request, Snapshot, VERSION};
 use crate::server;
 
@@ -107,15 +108,13 @@ pub fn connect(directory: &Path, server: &mut Command) -> io::Result<(Client, Sn
     }
 }
 
-/// Attaches to the Server of the machine `host`, over `ssh`.
-pub fn remote(host: &str) -> io::Result<(Client, Snapshot)> {
-    let mut ssh = Command::new("ssh");
-    // `--`, so that no name of a host reads as an option of `ssh`.
-    ssh.args(["-T", "--", host, "ahi", "connect"]);
+/// Attaches to the Server of `machine`, over `ssh`.
+pub fn remote(machine: &Machine) -> io::Result<(Client, Snapshot)> {
     #[cfg(unix)]
-    return unix::through(ssh);
+    return unix::through(machine.ssh());
     #[cfg(not(unix))]
     {
+        let _ = machine;
         Err(io::ErrorKind::Unsupported.into())
     }
 }

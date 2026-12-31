@@ -1,0 +1,116 @@
+//! The machines that the window can attach to, and how `ssh` runs `ahi` on one.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use ahi::config::{Config, save_machine};
+use ahi::machines::{self, Machine};
+
+fn machine(name: &str, host: &str, ahi: Option<&str>) -> Machine {
+    Machine {
+        name: name.into(),
+        host: host.into(),
+        ahi: ahi.map(str::to_owned),
+    }
+}
+
+fn write(file: &Path, text: &str) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn lists_the_hosts_of_ssh_and_those_of_config_toml() {
+    let home = tempfile::tempdir().unwrap();
+    write(
+        &home.path().join(".ssh/config"),
+        "Include more\nHost * !x\n  User me\nHost box \"other one\" # note\n\nHost github.com\n  User git\n",
+    );
+    write(&home.path().join(".ssh/more"), "Host=first\n");
+    let file = home.path().join("config.toml");
+    write(
+        &file,
+        "[[machine]]\nhost = \"user@build\"\nname = \"build server\"\nahi = \"~/bin/ahi\"\n\n[[machine]]\nhost = \"box\"\n",
+    );
+
+    let found = machines::list(home.path(), &Config::load(&file));
+
+    assert_eq!(
+        found,
+        [
+            // What config.toml says of a host comes in place of that of ssh.
+            machine("build server", "user@build", Some("~/bin/ahi")),
+            machine("box", "box", None),
+            machine("first", "first", None),
+            machine("other one", "other one", None),
+        ]
+    );
+}
+
+#[test]
+fn remembers_the_chosen_machine_and_forgets_it_for_this_computer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write(&file, "# mine\nlanguage = \"ko\"\n");
+
+    save_machine(&file, Some("box")).unwrap();
+    assert_eq!(Config::load(&file).machine.as_deref(), Some("box"));
+    save_machine(&file, None).unwrap();
+
+    assert_eq!(Config::load(&file).machine, None);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\n"
+    );
+}
+
+/// Runs what `ssh` is given to run, as the shell of the other machine would.
+#[cfg(unix)]
+fn run_there(machine: &Machine, home: &Path) -> Output {
+    let ssh = machine.ssh();
+    let script = ssh.get_args().last().unwrap();
+    Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn install(file: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    write(file, "#!/bin/sh\necho \"ran $1\"\n");
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn finds_an_ahi_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
+    let home = tempfile::tempdir().unwrap();
+    install(&home.path().join(".local/bin/ahi"));
+    install(&home.path().join("bin/my-ahi"));
+
+    for ahi in [None, Some("~/bin/my-ahi")] {
+        let output = run_there(&machine("m", "m", ahi), home.path());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ran connect\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn says_how_to_install_ahi_where_there_is_none() {
+    // The app of this computer would be found.
+    if Path::new("/Applications/ahi.app").exists() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+
+    let output = run_there(&machine("m", "m", None), home.path());
+
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("install.sh | bash"), "{said}");
+}

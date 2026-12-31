@@ -16,6 +16,10 @@ _Avoid_: daemon, backend
 A project directory on the computer of its **Server**, taken together with its **Sessions**.
 _Avoid_: Workspace, project, folder
 
+**Machine**:
+A computer whose Server the window can attach to: this computer, or one reached over SSH.
+_Avoid_: Host, remote
+
 **Session**:
 One conversation with one **Agent** in a **Space**.
 _Avoid_: Chat, thread, pane, tab
