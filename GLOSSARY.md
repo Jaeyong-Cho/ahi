@@ -1,4 +1,4 @@
-# Hai
+# Ahi
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them visually, so the user reads diagrams, tables and charts instead of long text, and answers in the same place.
 

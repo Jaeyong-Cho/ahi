@@ -2,14 +2,14 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::thread;
 
-use hai::update::{Repository, Version, newer};
+use ahi::update::{Repository, Version, newer};
 
 fn version(text: &str) -> Version {
     text.parse().unwrap()
 }
 
 fn release(tag: &str) -> String {
-    format!("https://github.com/Jaeyong-Cho/hai/releases/tag/{tag}")
+    format!("https://github.com/Jaeyong-Cho/ahi/releases/tag/{tag}")
 }
 
 /// A repository whose server gives `answer` to one request.
@@ -59,7 +59,7 @@ fn an_unreadable_address_is_no_update() {
     for url in [
         "",
         // Where GitHub leads while there is no release.
-        "https://github.com/Jaeyong-Cho/hai/releases",
+        "https://github.com/Jaeyong-Cho/ahi/releases",
         &release("v1.0"),
         &release("v1.0.0.0"),
         &release("vnext"),
@@ -113,9 +113,9 @@ mod install {
 
         assert!(ran.exists());
         let ending = if cfg!(target_os = "macos") {
-            "/Applications/hai.app"
+            "/Applications/ahi.app"
         } else {
-            ".local/bin/hai"
+            ".local/bin/ahi"
         };
         assert!(app.ends_with(ending), "{app:?}");
     }

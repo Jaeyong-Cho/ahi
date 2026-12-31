@@ -1,10 +1,10 @@
-; The setup program for Windows. Run after a release build: iscc assets\hai.iss
+; The setup program for Windows. Run after a release build: iscc assets\ahi.iss
 [Setup]
-AppName=hai
+AppName=ahi
 ; Windows shows no version for the app: the update button would leave an old one there.
-AppVerName=hai
+AppVerName=ahi
 ; Where install.ps1, which the update button runs, puts the app. So it is not a choice.
-DefaultDirName={localappdata}\Programs\hai
+DefaultDirName={localappdata}\Programs\ahi
 DisableDirPage=yes
 AlwaysShowDirOnReadyPage=yes
 DisableProgramGroupPage=yes
@@ -13,22 +13,22 @@ ArchitecturesAllowed=x64compatible
 ShowLanguageDialog=no
 WizardStyle=modern
 SetupIconFile=icon.ico
-UninstallDisplayIcon={app}\hai.exe
+UninstallDisplayIcon={app}\ahi.exe
 OutputDir=..\target\release
-OutputBaseFilename=hai-windows-x64-setup
+OutputBaseFilename=ahi-windows-x64-setup
 
 [Languages]
 Name: en; MessagesFile: compiler:Default.isl
 Name: ko; MessagesFile: compiler:Languages\Korean.isl
 
 [Files]
-Source: ..\target\release\hai.exe; DestDir: {app}; Flags: ignoreversion
+Source: ..\target\release\ahi.exe; DestDir: {app}; Flags: ignoreversion
 
 [Icons]
-Name: {userprograms}\hai; Filename: {app}\hai.exe
+Name: {userprograms}\ahi; Filename: {app}\ahi.exe
 
 [Run]
-Filename: {app}\hai.exe; Description: {cm:LaunchProgram,hai}; Flags: nowait postinstall skipifsilent
+Filename: {app}\ahi.exe; Description: {cm:LaunchProgram,ahi}; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; What an update set aside.

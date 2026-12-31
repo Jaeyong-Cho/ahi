@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ahi::language::tr;
+use ahi::update::{Repository, Version};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -12,8 +14,6 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use gpui_kit::*;
-use hai::language::tr;
-use hai::update::{Repository, Version};
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 

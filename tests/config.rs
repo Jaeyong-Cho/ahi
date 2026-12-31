@@ -2,8 +2,8 @@
 
 use std::fs;
 
-use hai::config::{Agent, Config, Hint, save_language};
-use hai::language::Language;
+use ahi::config::{Agent, Config, Hint, save_language};
+use ahi::language::Language;
 
 #[test]
 fn a_missing_or_malformed_file_sets_nothing() {
@@ -45,7 +45,7 @@ fn saving_the_language_keeps_the_rest_of_the_file() {
 #[test]
 fn saving_creates_the_file_and_its_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join(".hai").join("config.toml");
+    let file = dir.path().join(".ahi").join("config.toml");
 
     save_language(&file, Language::Korean).unwrap();
 

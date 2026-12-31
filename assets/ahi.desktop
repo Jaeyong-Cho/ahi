@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=hai
+Name=ahi
 Comment=See the conversation with an AI coding agent and answer it in one place
-Exec=hai
-Icon=hai
+Exec=ahi
+Icon=ahi
 Terminal=false
 Categories=Development;

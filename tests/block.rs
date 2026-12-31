@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use hai::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
-use hai::block::{Block, blocks};
+use ahi::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
+use ahi::block::{Block, blocks};
 
 /// Every character is a fixed share of the size wide, Hangul twice that of the rest.
 fn measure() -> Measure {
@@ -224,7 +224,7 @@ fn an_invisible_edge_is_not_drawn() {
 #[test]
 fn a_sequence_diagram_has_its_participants_and_messages_in_place() {
     let scene = scene(
-        "sequenceDiagram\n  autonumber\n  actor U as User\n  participant H as hai\n  \
+        "sequenceDiagram\n  autonumber\n  actor U as User\n  participant H as ahi\n  \
          U->>H: hello\n  Note over U,H: a note\n  loop again\n    H-->>U: chunk\n  end\n  \
          H->>H: think",
     );
@@ -237,7 +237,7 @@ fn a_sequence_diagram_has_its_participants_and_messages_in_place() {
     assert_eq!(scene.edges.len(), 3);
     let texts = texts(&scene);
     for text in [
-        "User", "hai", "hello", "a note", "loop", "[again]", "chunk", "think", "1", "3",
+        "User", "ahi", "hello", "a note", "loop", "[again]", "chunk", "think", "1", "3",
     ] {
         assert!(texts.contains(&text), "{text}: {texts:?}");
     }

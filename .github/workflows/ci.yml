@@ -95,32 +95,32 @@ jobs:
       # `cargo build` would compile GPUI again without the dev-dependency features.
       - run: cargo test --release --locked
       - if: runner.os == 'Windows'
-        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\hai.iss'
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\ahi.iss'
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
-          name: hai-windows
+          name: ahi-windows
           path: |
-            target/release/hai.exe
-            target/release/hai-windows-x64-setup.exe
+            target/release/ahi.exe
+            target/release/ahi-windows-x64-setup.exe
           if-no-files-found: error
       - if: runner.os == 'macOS'
         run: scripts/bundle-macos.sh target
       - if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
-          name: hai-macos
-          path: target/hai-macos-arm64.dmg
+          name: ahi-macos
+          path: target/ahi-macos-arm64.dmg
           if-no-files-found: error
       - if: runner.os == 'Linux'
         run: |
-          tar -czf target/hai-linux-x64.tar.gz \
-            -C "$PWD/target/release" hai -C "$PWD/assets" hai.desktop icon.svg
+          tar -czf target/ahi-linux-x64.tar.gz \
+            -C "$PWD/target/release" ahi -C "$PWD/assets" ahi.desktop icon.svg
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
-          name: hai-linux
-          path: target/hai-linux-x64.tar.gz
+          name: ahi-linux
+          path: target/ahi-linux-x64.tar.gz
           if-no-files-found: error
 
   publish:
@@ -139,7 +139,7 @@ jobs:
           merge-multiple: true
       - run: |
           version=$(scripts/release-check.sh)
-          mv dist/hai.exe dist/hai-windows-x64.exe
+          mv dist/ahi.exe dist/ahi-windows-x64.exe
           gh release create "v$version" dist/* --target "$GITHUB_SHA" --title "v$version" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

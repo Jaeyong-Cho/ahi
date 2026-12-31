@@ -3,6 +3,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ahi::config::{Agent, Config};
+use ahi::conversation::Status;
+use ahi::language::tr;
+use ahi::registry::{Registry, Session, SessionId, Space};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -11,10 +15,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hai::config::{Agent, Config};
-use hai::conversation::Status;
-use hai::language::tr;
-use hai::registry::{Registry, Session, SessionId, Space};
 
 use crate::session_view::SessionView;
 

@@ -11,6 +11,8 @@ mod update_button;
 
 use std::path::PathBuf;
 
+use ahi::config::{self, Config};
+use ahi::language::{Language, tr};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar,
@@ -18,22 +20,20 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::*;
-use hai::config::{self, Config};
-use hai::language::{Language, tr};
 use spaces_view::SpacesView;
 use update_button::UpdateButton;
 
-actions!(hai, [Quit]);
+actions!(ahi, [Quit]);
 
-struct Hai {
+struct Ahi {
     spaces: Entity<SpacesView>,
     update: Entity<UpdateButton>,
 }
 
-impl Render for Hai {
+impl Render for Ahi {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = TitleBar::new().child(
-            h_flex().gap_2().child("hai").child(
+            h_flex().gap_2().child("ahi").child(
                 Button::new("language")
                     .occlude()
                     .ghost()
@@ -77,7 +77,7 @@ fn main() {
     if cfg!(target_os = "macos") {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: no other thread has started yet.
-        unsafe { std::env::set_var("PATH", hai::search_path::with_homebrew(path)) };
+        unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
     }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -97,14 +97,14 @@ fn main() {
             select_language(config.language.unwrap_or_else(Language::system));
             let options = WindowOptions {
                 // Ties the window to its desktop entry on Linux.
-                app_id: Some("hai".into()),
+                app_id: Some("ahi".into()),
                 ..TitleBar::window_options()
             };
             // Windows shows no system notification of an app without one.
-            cx.set_app_identity("io.github.jaeyong-cho.hai", "hai");
+            cx.set_app_identity("io.github.jaeyong-cho.ahi", "ahi");
             gpui_kit::open_window(options, cx, |window, cx| {
                 let spaces = cx.new(|cx| SpacesView::new(config, window, cx));
-                cx.new(|cx| Hai {
+                cx.new(|cx| Ahi {
                     spaces,
                     update: cx.new(|cx| UpdateButton::new(window, cx)),
                 })

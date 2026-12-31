@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use ahi::completion::{self, Kind, Token};
+use ahi::connection::Command;
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -10,8 +12,6 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use hai::completion::{self, Kind, Token};
-use hai::connection::Command;
 
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;

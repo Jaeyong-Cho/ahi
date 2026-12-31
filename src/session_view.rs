@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use ahi::conversation::{Item, Status};
+use ahi::language::tr;
+use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
     ActiveTheme as _,
     text::{MarkdownExtensions, TextView},
@@ -9,9 +12,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hai::conversation::{Item, Status};
-use hai::language::tr;
-use hai::registry::{Registry, SessionId};
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;

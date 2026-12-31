@@ -1,5 +1,8 @@
 //! A tool call in the conversation: one line, which a click opens to what the tool reported.
 
+use ahi::conversation::{ToolCall, ToolContent, ToolKind, ToolStatus};
+use ahi::diff::{self, DiffLine};
+use ahi::language::tr;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -10,9 +13,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hai::conversation::{ToolCall, ToolContent, ToolKind, ToolStatus};
-use hai::diff::{self, DiffLine};
-use hai::language::tr;
 
 /// Takes whether the call is to be open.
 pub type OnToggle = Box<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -150,8 +150,8 @@ fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> AnyE
             .py_2()
             .text_color(cx.theme().muted_foreground)
             .child(tr(
-                "The output is in a terminal, which hai does not show.",
-                "출력이 터미널에 있어 hai에서는 보이지 않습니다.",
+                "The output is in a terminal, which ahi does not show.",
+                "출력이 터미널에 있어 ahi에서는 보이지 않습니다.",
             ))
             .into_any_element(),
     }

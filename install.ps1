@@ -1,20 +1,20 @@
-# Installs the latest hai release for the current user, or updates it, without
+# Installs the latest ahi release for the current user, or updates it, without
 # administrator rights. Run in PowerShell:
-#   curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/hai/release/install.ps1 | Out-String | iex
+#   curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.ps1 | Out-String | iex
 
 # One block, so that a download that is cut off runs nothing, and no name is left in the session.
 & {
     param([string]$From)
     $ErrorActionPreference = 'Stop'
 
-    $asset = 'hai-windows-x64.exe'
-    $directory = Join-Path $env:LOCALAPPDATA 'Programs\hai'
-    $program = Join-Path $directory 'hai.exe'
-    $new = Join-Path $directory 'hai.new'
-    $old = Join-Path $directory 'hai.old'
+    $asset = 'ahi-windows-x64.exe'
+    $directory = Join-Path $env:LOCALAPPDATA 'Programs\ahi'
+    $program = Join-Path $directory 'ahi.exe'
+    $new = Join-Path $directory 'ahi.new'
+    $old = Join-Path $directory 'ahi.old'
     [void][IO.Directory]::CreateDirectory($directory)
 
-    Write-Host 'Downloading hai...'
+    Write-Host 'Downloading ahi...'
     try {
         # What curl says goes into the message, which is then the one line of the failure.
         $said = curl.exe -fsSL --stderr - --speed-limit 1 --speed-time 60 -o $new "$From/$asset"
@@ -35,7 +35,7 @@
 
     Write-Host "Installed $program"
     try {
-        $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\hai.lnk'
+        $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ahi.lnk'
         [void][IO.Directory]::CreateDirectory((Split-Path $link))
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
         $shortcut.TargetPath = $program
@@ -46,4 +46,4 @@
         # The app is installed. The object cannot save some paths outside the ANSI code page.
         Write-Warning "No Start menu shortcut was made: $($_.Exception.Message)"
     }
-} 'https://github.com/Jaeyong-Cho/hai/releases/latest/download'
+} 'https://github.com/Jaeyong-Cho/ahi/releases/latest/download'

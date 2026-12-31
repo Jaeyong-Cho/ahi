@@ -1,6 +1,6 @@
 //! The language of the texts. It holds for the whole process, so one test does all the switching.
 
-use hai::language::{Language, tr};
+use ahi::language::{Language, tr};
 
 #[test]
 fn switching_changes_the_texts() {

@@ -8,4 +8,4 @@ built=$main/target/release/build
 mkdir -p target/release
 # `-c` clones on APFS, which takes seconds and no space. Elsewhere it fails, and cargo compiles.
 /bin/cp -cRp "$built" target/release/ 2>/dev/null || rm -rf target
-rm -rf target/release/build/hai
+rm -rf target/release/build/ahi

@@ -4,10 +4,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use ahi::connection::Event;
+use ahi::conversation::{Item, Status};
+use ahi::registry::{Registry, SessionId, became_needs_you};
 use common::fake;
-use hai::connection::Event;
-use hai::conversation::{Item, Status};
-use hai::registry::{Registry, SessionId, became_needs_you};
 use smol::channel::Receiver;
 
 /// Applies the events of all `sessions` until `reached`, and fails if one of them says that its

@@ -5,11 +5,11 @@ mod common;
 
 use std::time::Duration;
 
+use ahi::config::{Agent, Config, Hint};
+use ahi::connection::{self, Command, Connection, Event};
+use ahi::conversation::{Conversation, Item, Status, ToolCall, ToolContent, ToolKind, ToolStatus};
+use ahi::guidance::{Guidance, Need};
 use common::fake;
-use hai::config::{Agent, Config, Hint};
-use hai::connection::{self, Command, Connection, Event};
-use hai::conversation::{Conversation, Item, Status, ToolCall, ToolContent, ToolKind, ToolStatus};
-use hai::guidance::{Guidance, Need};
 use smol::channel::Receiver;
 
 struct Session {
@@ -262,7 +262,7 @@ fn a_dying_agent_ends_the_reply_with_an_error() {
 fn a_command_that_does_not_exist_is_an_error() {
     let agent = Agent {
         name: "Missing".into(),
-        command: "hai-no-such-agent".into(),
+        command: "ahi-no-such-agent".into(),
         args: Vec::new(),
         setup: None,
         login: None,
@@ -336,7 +336,7 @@ fn an_agent_that_asks_for_a_login_says_how_to_sign_in() {
 fn an_agent_that_does_not_start_says_how_to_set_it_up() {
     let agent = Agent {
         name: "Missing".into(),
-        command: "hai-no-such-agent".into(),
+        command: "ahi-no-such-agent".into(),
         args: Vec::new(),
         setup: Some(Hint::Same("install it".into())),
         login: None,
@@ -358,7 +358,7 @@ fn an_agent_that_does_not_start_says_how_to_set_it_up() {
 fn an_agent_without_hints_is_guided_by_its_name_and_command() {
     let agent = Agent {
         name: "Missing".into(),
-        command: "hai-no-such-agent".into(),
+        command: "ahi-no-such-agent".into(),
         args: Vec::new(),
         setup: None,
         login: None,
@@ -371,7 +371,7 @@ fn an_agent_without_hints_is_guided_by_its_name_and_command() {
         .text()
     };
 
-    assert!(text(Need::Setup).contains("`hai-no-such-agent`"));
+    assert!(text(Need::Setup).contains("`ahi-no-such-agent`"));
     assert!(text(Need::Setup).contains("config.toml"));
     assert!(text(Need::Login).contains("Missing"));
 }

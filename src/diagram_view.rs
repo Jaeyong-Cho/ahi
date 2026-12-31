@@ -1,18 +1,18 @@
 //! The diagrams of a Reply on screen: a placeholder while one is written, then the Scene of
-//! `hai::block` painted, or the source with a warning.
+//! `ahi::block` painted, or the source with a warning.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use ahi::block::Block;
+use ahi::block::diagram::{self, Align, Color, Command, Mark, Measure, Scene};
+use ahi::language::tr;
 use gpui_kit::component::{
     ActiveTheme as _,
     text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast},
     v_flex,
 };
 use gpui_kit::*;
-use hai::block::Block;
-use hai::block::diagram::{self, Align, Color, Command, Mark, Measure, Scene};
-use hai::language::tr;
 
 /// A Scene, or why there is none.
 type Drawn = Result<Arc<Scene>, String>;
