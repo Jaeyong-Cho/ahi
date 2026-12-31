@@ -319,6 +319,10 @@ fn listen(
         // So that no prompt typed from now on is taken for sent.
         requests.close();
         let _ = this.update(cx, |this, cx| {
+            this.registry.update(cx, |registry, cx| {
+                registry.close_turns();
+                cx.notify();
+            });
             let stopped = tr(
                 "The Server stopped. Restart ahi to go on.",
                 "Server가 멈췄습니다. 계속하려면 ahi를 다시 시작하세요.",

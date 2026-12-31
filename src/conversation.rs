@@ -167,8 +167,19 @@ pub struct Conversation {
 
 impl Conversation {
     /// What a transcript held. Nothing of it grows any further.
-    pub fn restored(mut items: Vec<Item>) -> Self {
-        for item in &mut items {
+    pub fn restored(items: Vec<Item>) -> Self {
+        let mut conversation = Self {
+            items,
+            ..Self::default()
+        };
+        conversation.close();
+        conversation
+    }
+
+    /// Ends the open turn when its Agent is gone and can tell no more.
+    pub fn close(&mut self) {
+        self.working = false;
+        for item in &mut self.items {
             match item {
                 Item::Reply { ended, .. } => *ended = true,
                 // The Agent that asked is gone.
@@ -178,12 +189,7 @@ impl Conversation {
                 _ => {}
             }
         }
-        let mut conversation = Self {
-            items,
-            ..Self::default()
-        };
-        conversation.stop_tool_calls();
-        conversation
+        self.stop_tool_calls();
     }
 
     pub fn items(&self) -> &[Item] {

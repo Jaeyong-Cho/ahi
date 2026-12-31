@@ -216,6 +216,18 @@ fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
 
     server.kill().unwrap();
     server.wait().unwrap();
+
+    // The window that was open holds the turn as over once it hears no more.
+    while let Ok(message) = window.client.messages().recv_blocking() {
+        window.registry.follow(message);
+    }
+    window.registry.close_turns();
+    assert_eq!(window.status(id), Status::Done);
+    assert_eq!(window.items(id)[1], reply("Hel", true));
+    assert!(
+        matches!(&window.items(id)[2], Item::ToolCall(call) if call.status == ToolStatus::Stopped)
+    );
+
     home.play(r#"[{"load_session": []}, {"reply": "again"}]"#);
     let mut window = home.window();
 

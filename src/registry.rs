@@ -206,6 +206,13 @@ impl Registry {
         }
     }
 
+    /// Closes every turn of a mirror: the Server, and with it every Agent, is gone.
+    pub fn close_turns(&mut self) {
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            session.conversation.close();
+        }
+    }
+
     fn insert(&mut self, directory: PathBuf, session: SessionSnapshot) {
         let space = self.add_space(directory);
         self.spaces[space].sessions.push(Session {
