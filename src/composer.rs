@@ -128,7 +128,10 @@ impl Composer {
             } else {
                 format!("{text}\n{typed}")
             };
+            let end = value.len();
             prompt.set_value(value, window, cx);
+            // `set_value` leaves the cursor of a multi-line input at the start.
+            prompt.set_selected_range(end..end, cx);
         });
     }
 
