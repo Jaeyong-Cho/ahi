@@ -1,1 +1,95 @@
-fn main() {}
+// Release builds on Windows open no console window behind the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod theme;
+
+use std::path::PathBuf;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use gpui_kit::*;
+use hai::config::{self, Config};
+use hai::language::{Language, tr};
+
+actions!(hai, [Quit]);
+
+struct Hai;
+
+impl Render for Hai {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title_bar = TitleBar::new().child(
+            h_flex().gap_2().child("hai").child(
+                Button::new("language")
+                    .occlude()
+                    .ghost()
+                    .small()
+                    .icon(IconName::Languages)
+                    // In the language a click switches to, for whoever cannot read this one.
+                    .tooltip(tr("한국어로 전환", "Switch to English"))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        let language = Language::current().other();
+                        select_language(language);
+                        if let Some(file) = config_file()
+                            && let Err(error) = config::save_language(&file, language)
+                        {
+                            eprintln!("could not save {}: {error}", file.display());
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(title_bar)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr("No Session yet", "아직 Session이 없습니다")),
+            )
+    }
+}
+
+/// Has the app and its UI components speak `language`.
+fn select_language(language: Language) {
+    language.select();
+    gpui_kit::component::set_locale(language.code());
+}
+
+fn config_file() -> Option<PathBuf> {
+    Some(config::directory()?.join("config.toml"))
+}
+
+fn main() {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            let quit = if cfg!(target_os = "macos") {
+                "cmd-q"
+            } else {
+                "ctrl-q"
+            };
+            cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.set_quit_mode(QuitMode::LastWindowClosed);
+            let language = config_file().and_then(|file| Config::load(&file).language);
+            select_language(language.unwrap_or_else(Language::system));
+            let options = WindowOptions {
+                // Ties the window to its desktop entry on Linux.
+                app_id: Some("hai".into()),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Hai)).detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}
