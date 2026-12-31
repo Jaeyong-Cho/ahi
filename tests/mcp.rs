@@ -39,6 +39,9 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
     ] {
         assert!(instructions.contains(kind), "no {kind}: {instructions}");
     }
+    // Else the shell ends `ahi wait` before it returns.
+    assert!(instructions.contains("longer timeout"), "{instructions}");
+    assert!(instructions.contains("still working"), "{instructions}");
     // Claude Code before 2.1.296 cuts off the rest.
     assert!(instructions.len() <= 2048);
 }

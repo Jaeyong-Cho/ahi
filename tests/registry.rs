@@ -167,3 +167,23 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
     // Nothing above or beside counts.
     assert_eq!(urgent(&registry, sibling), Working);
 }
+
+#[test]
+fn the_ancestors_of_a_session_are_its_parents_up_to_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "[]");
+    let mut registry = Registry::default();
+    let space = registry.add_space(dir.path().into());
+    let (parent, _events) = registry.open_session(space, &agent);
+    let mut child_of = |of| {
+        let child = registry.open_child(of, &agent, dir.path().into(), None);
+        child.unwrap().0
+    };
+    let child = child_of(parent);
+    let grandchild = child_of(child);
+    child_of(parent);
+
+    let ancestors = |of| registry.ancestors(of).collect::<Vec<_>>();
+    assert_eq!(ancestors(grandchild), [child, parent]);
+    assert_eq!(ancestors(parent), []);
+}

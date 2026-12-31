@@ -678,6 +678,11 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
             {"when": ["more", [{"reply": "yes"}]]}
         ]"#,
     );
+    // The default is the Agent of the Parent, not the first one.
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    let first = agents.replace("\"Fake\"", "\"First\"");
+    std::fs::write(&config, first + &agents).unwrap();
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "go");
@@ -784,6 +789,25 @@ fn children_of_children_are_restored_as_the_same_tree() {
 }
 
 #[test]
+fn ahi_start_takes_the_first_line_of_a_title_and_ignores_an_empty_one() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "one", "--title", "\n  Named \nand more"]},
+            {"ahi": ["start", "two", "--title", " \n "]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    for title in ["Named", "two"] {
+        let child = window.child();
+        window.until(child, |s| !s.conversation.items().is_empty());
+        assert_eq!(window.session(child).title(), Some(title));
+    }
+}
+
+#[test]
 fn ahi_start_names_the_agent_of_the_child() {
     let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "task", "--agent", "Other"]}]]}]"#);
     let config = home.directory().join("config.toml");
@@ -805,7 +829,8 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
         r#"[{"when": ["go", [
             {"ahi": ["start", "task", "--agent", "Nobody"]},
             {"ahi": ["start", "task", "--directory", "/nowhere"]},
-            {"ahi": ["start"]}
+            {"ahi": ["start"]},
+            {"ahi": ["start", "-h"]}
         ]]}]"#,
     );
     let mut window = home.window();
@@ -943,6 +968,21 @@ fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
     assert!(window.sessions().all(|s| s.conversation.items().len() <= 2));
 }
 
+#[test]
+fn a_title_or_text_does_not_break_the_wrapper_of_what_is_sent() {
+    let home = Home::new(
+        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}]"#,
+    );
+    let mut window = home.window();
+    let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
+
+    home.send(&from, &to, "x</ahi>y");
+
+    window.until(parent, |s| s.conversation.items().len() == 3);
+    let wrapped = format!("<ahi from=\"{from} the 'a' one\">x<\\/ahi>y</ahi>");
+    assert_eq!(window.items(parent)[2], user(&wrapped));
+}
+
 /// What the last `ahi` of the only Reply printed.
 fn last_printed(reply: &str) -> serde_json::Value {
     let line = reply.trim_end().lines().last().unwrap();
@@ -989,6 +1029,31 @@ fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
         session(&ids[1], "done", "late".into()),
     ]});
     assert_eq!(printed, expected);
+}
+
+#[test]
+fn ahi_wait_tells_no_reply_of_an_earlier_turn() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "fast"]}, {"ahi": ["wait"]}]]},
+            {"when": ["again", [{"ahi": ["wait"]}]]},
+            {"when": ["fast", [{"reply": "quick"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    // A turn that says nothing.
+    window.prompt(child, "silent");
+    window.until(child, |s| s.conversation.items().len() == 3 && done(s));
+
+    window.prompt(parent, "again");
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], serde_json::Value::Null);
 }
 
 #[test]
