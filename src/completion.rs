@@ -47,8 +47,8 @@ pub fn token(text: &str, cursor: usize) -> Option<Token> {
     })
 }
 
-/// The candidates that `query` finds, best first: those whose name starts with it, then those that
-/// hold it, then those that have its letters in order.
+/// The candidates that `query` finds, best first: the one it spells in full, then those whose name
+/// starts with it, then those that hold it, then those that have its letters in order.
 pub fn matches<'a>(query: &str, candidates: &[&'a str]) -> Vec<&'a str> {
     let query = query.to_lowercase();
     let mut found: Vec<(u8, &str)> = candidates
@@ -57,12 +57,14 @@ pub fn matches<'a>(query: &str, candidates: &[&'a str]) -> Vec<&'a str> {
             let text = candidate.to_lowercase();
             let name = text.rsplit('/').next().unwrap_or_default();
             let mut letters = text.chars();
-            let rank = if name.starts_with(&query) || text.starts_with(&query) {
+            let rank = if text == query {
                 0
-            } else if text.contains(&query) {
+            } else if name.starts_with(&query) || text.starts_with(&query) {
                 1
-            } else if query.chars().all(|c| letters.any(|letter| letter == c)) {
+            } else if text.contains(&query) {
                 2
+            } else if query.chars().all(|c| letters.any(|letter| letter == c)) {
+                3
             } else {
                 return None;
             };
