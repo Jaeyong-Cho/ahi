@@ -40,6 +40,10 @@ worktree of its own, and `--agent <name>` of ahi's config.toml. Both default to 
 To talk to another Session, such as your child or parent, run `ahi send <id> \"<text>\"`. It \
 reaches its agent once its turn ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that \
 form is another agent, not the user. For a child to report, give it your $AHI_SESSION in the task.
+
+To wait, run `ahi wait [<id>...]`, without ids for all your children. It prints each status and \
+last reply once one is done or needs the user (`--all`: once none is working), as soon as text is \
+sent to you, or after `--timeout <seconds>`, 180 by default: then wait again, naming those still working.
 ";
 
 struct Server;

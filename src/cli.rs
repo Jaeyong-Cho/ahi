@@ -19,10 +19,16 @@ pub fn send(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(sent(args))
 }
 
+/// `ahi wait [<session>...] [--any|--all] [--timeout <seconds>]`.
+pub fn wait(args: impl Iterator<Item = OsString>) -> ExitCode {
+    print(waited(args))
+}
+
 fn print(answer: Result<Message, String>) -> ExitCode {
     let printed = answer.map(|answer| match answer {
         Message::Started { session } => serde_json::json!({ "session": session }),
         Message::Sent { queued } => serde_json::json!({ "queued": queued }),
+        Message::Waited(waited) => serde_json::json!(waited),
         answer => unreachable!("no answer to a command: {answer:?}"),
     });
     match printed {
@@ -92,6 +98,30 @@ fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
     }
     let from = caller()?;
     ask(Request::Send { from, to, text })
+}
+
+fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
+    let usage = || usage("ahi wait [<session>...] [--any|--all] [--timeout <seconds>]");
+    // Below the time that an Agent gives a command of its shell.
+    let (mut sessions, mut all, mut timeout) = (Vec::new(), false, 180);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--any") => all = false,
+            Some("--all") => all = true,
+            Some("--timeout") => {
+                let seconds = args.next().and_then(|value| value.to_str()?.parse().ok());
+                timeout = seconds.ok_or_else(usage)?;
+            }
+            Some(session) if !session.starts_with("--") => sessions.push(session.to_owned()),
+            _ => return Err(usage()),
+        }
+    }
+    ask(Request::Wait {
+        from: caller()?,
+        sessions,
+        all,
+        timeout,
+    })
 }
 
 #[cfg(unix)]

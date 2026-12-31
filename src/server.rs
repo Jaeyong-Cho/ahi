@@ -16,9 +16,9 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::Event;
-use crate::conversation::Status;
+use crate::conversation::{Item, Status};
 use crate::language::{Language, tr};
-use crate::protocol::{Message, Request, Snapshot, VERSION};
+use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
 use crate::registry::{Registry, SessionId};
 use crate::store::Store;
 
@@ -33,6 +33,8 @@ enum Input {
     Request(ClientId, Request),
     Gone(ClientId),
     Agent(SessionId, Event),
+    /// The time of the [`Waiter`] of this client is over.
+    TimedOut(ClientId),
 }
 
 /// A client of the Server: a window, or one that only commands it.
@@ -120,11 +122,14 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     fs::remove_file(socket)
 }
 
-/// What one Session sent to another, as long as no turn of the latter started with it.
-struct Letter {
-    /// As `ahi` names the Session.
-    from: String,
-    text: String,
+/// A [`Request::Wait`] that is not over.
+struct Waiter {
+    /// The one whose Agent waits, which has a turn open.
+    from: SessionId,
+    awaited: Vec<SessionId>,
+    all: bool,
+    /// Says that the time is over, unless it is dropped first.
+    _timeout: smol::Task<()>,
 }
 
 struct Server {
@@ -135,6 +140,8 @@ struct Server {
     /// By the Session they are for, the oldest first. Only one with a turn open has any, and they
     /// end with the Server.
     inboxes: HashMap<SessionId, VecDeque<Letter>>,
+    /// By the client that waits. They end with the turn of the Session they are of.
+    waiters: HashMap<ClientId, Waiter>,
     clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
@@ -153,6 +160,7 @@ async fn serve(
         registry,
         problems,
         inboxes: HashMap::new(),
+        waiters: HashMap::new(),
         clients: HashMap::new(),
         inputs,
     };
@@ -205,6 +213,12 @@ impl Server {
             }
             Input::Gone(id) => {
                 self.clients.remove(&id);
+                self.waiters.remove(&id);
+            }
+            Input::TimedOut(client) => {
+                if let Some(waiter) = self.waiters.remove(&client) {
+                    self.waited(client, &waiter, Reason::Timeout);
+                }
             }
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
@@ -265,17 +279,25 @@ impl Server {
                 directory,
             } => self.start_child(client, &parent, &task, agent, title, directory),
             Request::Send { from, to, text } => self.send(client, from, &to, text),
+            Request::Wait {
+                from,
+                sessions,
+                all,
+                timeout,
+            } => self.wait(client, &from, &sessions, all, Duration::from_secs(timeout)),
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
                 }
             }
             Request::Cancel { session } => {
-                if let Some(session) = self.registry.session(session)
-                    && let Some(connection) = &session.connection
-                    && session.conversation.status() != Status::Done
+                if let Some(open) = self.registry.session(session)
+                    && let Some(connection) = &open.connection
+                    && open.conversation.status() != Status::Done
                 {
                     connection.cancel();
+                    // Its Agent may not end the turn before its `ahi wait` returns.
+                    self.end_waits(session);
                 }
             }
             Request::Answer {
@@ -346,6 +368,7 @@ impl Server {
         let letter = Letter { from, text };
         if queued {
             self.inboxes.entry(id).or_default().push_back(letter);
+            self.settle();
         } else if !self.prompt(client, id, &self.wrapped(&letter)) {
             let why = tr(
                 format!("The Session {to} takes no prompt."),
@@ -354,6 +377,124 @@ impl Server {
             return self.tell(client, Message::Refused(why));
         }
         self.tell(client, Message::Sent { queued });
+    }
+
+    fn wait(
+        &mut self,
+        client: ClientId,
+        from: &str,
+        sessions: &[String],
+        all: bool,
+        timeout: Duration,
+    ) {
+        let Some(waiting) = self.registry.keyed(from) else {
+            return self.tell(client, Message::Refused(no_session(from)));
+        };
+        // Else it would stay to take what is sent to a later turn.
+        if waiting.conversation.status() == Status::Done {
+            return self.tell(client, Message::Refused(wait_ended()));
+        }
+        let from = waiting.id;
+        let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
+            let space = self.registry.space_of(from).expect("found above");
+            let children = space.sessions.iter().filter(|s| s.parent == Some(from));
+            Ok(children.map(|child| child.id).collect())
+        } else {
+            sessions
+                .iter()
+                .map(|key| self.registry.keyed(key).map(|s| s.id).ok_or(key))
+                .collect()
+        };
+        let awaited = match awaited {
+            Ok(awaited) if !awaited.is_empty() => awaited,
+            Ok(_) => {
+                let why = tr(
+                    "There is no Child Session to wait for.",
+                    "기다릴 Child Session이 없습니다.",
+                );
+                return self.tell(client, Message::Refused(why.to_owned()));
+            }
+            Err(key) => return self.tell(client, Message::Refused(no_session(key))),
+        };
+        let inputs = self.inputs.clone();
+        let _timeout = smol::spawn(async move {
+            smol::Timer::after(timeout).await;
+            let _ = inputs.try_send(Input::TimedOut(client));
+        });
+        let waiter = Waiter {
+            from,
+            awaited,
+            all,
+            _timeout,
+        };
+        self.waiters.insert(client, waiter);
+        self.settle();
+    }
+
+    /// Answers every wait that is over.
+    fn settle(&mut self) {
+        let clients: Vec<ClientId> = self.waiters.keys().copied().collect();
+        for client in clients {
+            let waiter = &self.waiters[&client];
+            let inbox = self.inboxes.get_mut(&waiter.from);
+            let reason = match inbox.and_then(VecDeque::pop_front) {
+                Some(message) => Reason::Message { message },
+                None => {
+                    let statuses = waiter.awaited.iter().filter_map(|&id| {
+                        let session = self.registry.session(id)?;
+                        Some(session.conversation.status())
+                    });
+                    let statuses: Vec<Status> = statuses.collect();
+                    let working = |status: &Status| *status == Status::Working;
+                    let over = if waiter.all {
+                        !statuses.iter().any(working)
+                    } else {
+                        !statuses.iter().all(working)
+                    };
+                    if !over {
+                        continue;
+                    }
+                    if statuses.contains(&Status::NeedsYou) {
+                        Reason::NeedsYou
+                    } else {
+                        Reason::Done
+                    }
+                }
+            };
+            let waiter = self.waiters.remove(&client).expect("still there");
+            self.waited(client, &waiter, reason);
+        }
+    }
+
+    fn waited(&self, client: ClientId, waiter: &Waiter, reason: Reason) {
+        let sessions = waiter.awaited.iter().filter_map(|&id| {
+            let session = self.registry.session(id)?;
+            let mut items = session.conversation.items().iter().rev();
+            let reply = items.find_map(|item| match item {
+                Item::Reply { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+            Some(Awaited {
+                id: self.registry.key(id)?.to_owned(),
+                status: session.conversation.status(),
+                reply,
+            })
+        });
+        let sessions = sessions.collect();
+        self.tell(client, Message::Waited(Waited { reason, sessions }));
+    }
+
+    /// Ends what the Agent of `session` waits for, as its turn is over.
+    fn end_waits(&mut self, session: SessionId) {
+        let clients = self.waiters.iter();
+        let ended: Vec<ClientId> = clients
+            .filter(|(_, waiter)| waiter.from == session)
+            .map(|(&client, _)| client)
+            .collect();
+        for client in ended {
+            self.waiters.remove(&client);
+            self.tell(client, Message::Refused(wait_ended()));
+        }
     }
 
     /// The prompt that delivers `letter`, which tells the Agent who says it.
@@ -480,8 +621,12 @@ impl Server {
         }
         // However the turn ended.
         if was_open && !open(&self.registry) {
+            // First, so that no dead wait takes what was sent.
+            self.end_waits(session);
             self.deliver(session);
         }
+        // After the delivery, as a Session with a letter goes on working.
+        self.settle();
     }
 
     fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
@@ -508,6 +653,14 @@ fn no_session(key: &str) -> String {
         format!("There is no Session {key}."),
         format!("{key} Session이 없습니다."),
     )
+}
+
+fn wait_ended() -> String {
+    tr(
+        "The turn is over, and the wait with it.",
+        "turn이 끝나 wait도 끝났습니다.",
+    )
+    .to_owned()
 }
 
 fn not_a_directory(directory: &Path) -> String {

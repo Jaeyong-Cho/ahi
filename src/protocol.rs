@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::connection::Event;
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, Status};
 use crate::registry::SessionId;
 
 /// That of this program, which each side tells the other.
@@ -64,6 +64,19 @@ pub enum Request {
         to: String,
         text: String,
     },
+    /// `ahi wait`, which the Agent of the Session `from` runs in a turn of its own. Answered with
+    /// [`Message::Waited`] once something was sent to `from`, the awaited Sessions are no longer
+    /// working, or `timeout` is over, or with why it cannot wait, which is also how it ends with
+    /// the turn of `from`.
+    Wait {
+        from: String,
+        /// None are the Children of `from`.
+        sessions: Vec<String>,
+        /// Whether to wait for all of them, not only for one.
+        all: bool,
+        /// Seconds.
+        timeout: u64,
+    },
     /// Saves, ends every Agent and exits.
     Stop,
 }
@@ -110,9 +123,62 @@ pub enum Message {
         /// Whether it waits for a turn of the Session to end.
         queued: bool,
     },
+    /// What a [`Request::Wait`] of this client came to.
+    Waited(Waited),
     /// Why the directory of an [`Request::AddSpace`] of this window made no Space, why a
-    /// [`Request::Start`] made no Session, or why a [`Request::Send`] was not taken.
+    /// [`Request::Start`] made no Session, why a [`Request::Send`] was not taken, or why a
+    /// [`Request::Wait`] does not go on.
     Refused(String),
+}
+
+/// As `ahi wait` prints it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Waited {
+    #[serde(flatten)]
+    pub reason: Reason,
+    /// The awaited ones, as they now are.
+    pub sessions: Vec<Awaited>,
+}
+
+/// Why a [`Request::Wait`] is over.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Reason {
+    Done,
+    /// One of the awaited Sessions waits for the user.
+    NeedsYou,
+    /// Something was sent to the one that waits, which no turn of it starts with any more.
+    Message {
+        message: Letter,
+    },
+    Timeout,
+}
+
+/// What one Session sent to another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Letter {
+    /// As `ahi` names the Session.
+    pub from: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Awaited {
+    /// As `ahi` names the Session.
+    pub id: String,
+    #[serde(with = "StatusName")]
+    pub status: Status,
+    /// Its last one, as far as it is written.
+    pub reply: Option<String>,
+}
+
+/// How `ahi` names a [`Status`].
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Status", rename_all = "snake_case")]
+enum StatusName {
+    Working,
+    NeedsYou,
+    Done,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
