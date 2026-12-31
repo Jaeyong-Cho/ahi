@@ -25,6 +25,8 @@ merman = { version = "=0.14.0", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The lines that a tool call changed. gpui-component already builds it.
+similar = "2.7"
 smol = "2"
 sys-locale = "0.3"
 # Reads config.toml, and writes it keeping what the user wrote there.
