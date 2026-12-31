@@ -1,5 +1,7 @@
 //! A Session on screen: its conversation and the prompt input under it.
 
+use std::collections::HashMap;
+
 use gpui_kit::component::{
     ActiveTheme as _,
     input::{InputEvent, Textarea, TextareaState},
@@ -12,6 +14,8 @@ use hai::conversation::{Item, Status};
 use hai::language::tr;
 use hai::registry::{Registry, SessionId};
 
+use crate::tool_call_view::ToolCallView;
+
 pub struct SessionView {
     /// Holds the Session: its conversation and its Agent.
     registry: Entity<Registry>,
@@ -22,6 +26,11 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
+    /// forgets what it does not draw.
+    chosen: HashMap<String, bool>,
+    /// Set by a tool call that the user opens or closes.
+    toggled: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -52,6 +61,8 @@ impl SessionView {
             placeholder: SharedString::default(),
             scroll: ScrollHandle::new(),
             following: true,
+            chosen: HashMap::new(),
+            toggled: false,
             _subscriptions: subscriptions,
         }
     }
@@ -80,7 +91,7 @@ impl SessionView {
         self.following = true;
     }
 
-    fn item(index: usize, item: &Item, cx: &App) -> AnyElement {
+    fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
         match item {
             Item::User(text) => div()
                 .self_end()
@@ -94,6 +105,19 @@ impl SessionView {
             Item::Reply { text, .. } => TextView::markdown(("reply", index), text.clone())
                 .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                 .into_any_element(),
+            Item::ToolCall(call) => {
+                let id = call.id.clone();
+                ToolCallView {
+                    call: call.clone(),
+                    chosen: self.chosen.get(&call.id).copied(),
+                    on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
+                        this.chosen.insert(id.clone(), open);
+                        this.toggled = true;
+                        cx.notify();
+                    })),
+                }
+                .into_any_element()
+            }
             Item::Error(why) => v_flex()
                 .px_3()
                 .py_2()
@@ -122,7 +146,7 @@ impl Render for SessionView {
             .items()
             .iter()
             .enumerate()
-            .map(|(index, item)| Self::item(index, item, cx))
+            .map(|(index, item)| self.item(index, item, cx))
             .collect();
         // Set here, so that it follows the language.
         let name = &session.agent;
@@ -135,7 +159,13 @@ impl Render for SessionView {
             });
         }
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
-        self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
+        // A tool call that opens or closes stays where it is instead: the offset still is that of
+        // the layout before it, which was at the end.
+        if std::mem::take(&mut self.toggled) {
+            self.following = false;
+        } else {
+            self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
+        }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
         if self.following {
             self.scroll.scroll_to_bottom();
