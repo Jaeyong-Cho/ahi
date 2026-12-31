@@ -10,7 +10,7 @@
 
 ## Release
 
-Raise the version in `Cargo.toml` on `main`, then `git push origin main:release`. CI builds the
+Raise the version in `Cargo.toml` on `develop`, then `git push origin develop:release`. CI builds the
 assets and publishes them as `v<version>`. The update button runs the install script of that tag.
 
 ## Checking the screen
