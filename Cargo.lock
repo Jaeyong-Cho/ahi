@@ -3473,6 +3473,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "gpui-kit",
+ "ignore",
  "markdown",
  "merman",
  "serde",

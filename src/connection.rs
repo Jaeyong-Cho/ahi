@@ -8,8 +8,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
-    SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
+    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
+    PromptRequest, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
+    ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -18,6 +19,7 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
 use crate::conversation::{ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus};
+use crate::guidance::{Guidance, Need};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -32,14 +34,28 @@ pub enum Event {
     ReplyChunk(String),
     ToolCalled(ToolCall),
     ToolCallUpdated(ToolCallUpdate),
+    /// The commands the Agent has now, in place of any it had.
+    Commands(Vec<Command>),
     TurnEnded,
     /// The turn, or the Agent itself, failed.
     Failed(String),
+    /// The user has to do something about that failure.
+    Needs(Guidance),
+}
+
+/// A command of the Agent, run by a prompt that starts with `/` and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
 }
 
 /// A running Agent. Dropping it kills the process.
 pub struct Connection {
     prompts: Sender<String>,
+    cancels: Sender<()>,
+    /// The other end of `cancels`, to drop what a new prompt makes stale.
+    stale_cancels: Receiver<()>,
     events: Sender<Event>,
     /// Closing the channel stops the thread.
     running: Option<(Sender<()>, JoinHandle<()>)>,
@@ -50,7 +66,13 @@ impl Connection {
     pub fn prompt(&self, text: String) {
         // Sent from here, so that it shows while the Agent is still starting.
         let _ = self.events.try_send(Event::Prompted(text.clone()));
+        while self.stale_cancels.try_recv().is_ok() {}
         let _ = self.prompts.try_send(text);
+    }
+
+    /// Asks the Agent to stop the turn of the last prompt. The turn still ends with an event.
+    pub fn cancel(&self) {
+        let _ = self.cancels.try_send(());
     }
 }
 
@@ -67,20 +89,34 @@ impl Drop for Connection {
 pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>) {
     let (prompts, queued) = channel::unbounded();
     let (events, received) = channel::unbounded();
+    let (cancels, cancelled) = channel::unbounded();
+    let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
     let directory = directory.to_path_buf();
     let sender = events.clone();
+    let agent = agent.clone();
     let thread = thread::spawn(move || {
         let work = async {
-            let Err(error) = run(process, directory, &queued, &sender).await else {
+            let mut started = false;
+            let outcome = run(
+                &agent,
+                process,
+                directory,
+                &queued,
+                &cancelled,
+                &sender,
+                &mut started,
+            );
+            let Err(error) = outcome.await else {
                 return;
             };
-            let why = describe(&error);
-            let _ = sender.try_send(Event::Failed(why.clone()));
+            // An Agent that never had a session is not set up.
+            let need = need(&error).or((!started).then_some(Need::Setup));
+            report(&sender, &agent, describe(&error), need);
             // Whatever is sent to a dead Agent fails the same way.
             while queued.recv().await.is_ok() {
-                let _ = sender.try_send(Event::Failed(why.clone()));
+                report(&sender, &agent, describe(&error), need);
             }
         };
         smol::block_on(smol::future::or(work, async {
@@ -89,6 +125,8 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
     });
     let connection = Connection {
         prompts,
+        cancels,
+        stale_cancels,
         events,
         running: Some((stop, thread)),
     };
@@ -96,10 +134,13 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
 }
 
 async fn run(
+    agent: &Agent,
     process: AcpAgent,
     directory: PathBuf,
     prompts: &Receiver<String>,
+    cancels: &Receiver<()>,
     events: &Sender<Event>,
+    started: &mut bool,
 ) -> Result<(), Error> {
     Client
         .v1()
@@ -113,6 +154,16 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
+                        SessionUpdate::AvailableCommandsUpdate(update) => Some(Event::Commands(
+                            update
+                                .available_commands
+                                .into_iter()
+                                .map(|command| Command {
+                                    name: command.name,
+                                    description: command.description,
+                                })
+                                .collect(),
+                        )),
                         SessionUpdate::ToolCall(call) => Some(Event::ToolCalled(ToolCall {
                             id: call.tool_call_id.to_string(),
                             title: call.title,
@@ -149,6 +200,7 @@ async fn run(
                 .block_task()
                 .await?
                 .session_id;
+            *started = true;
             loop {
                 let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
                 // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
@@ -164,17 +216,39 @@ async fn run(
                 };
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
-                    .block_task()
-                    .await;
-                let _ = events.try_send(match turn {
-                    Ok(_) => Event::TurnEnded,
+                    .block_task();
+                // Sent after the prompt, so that a cancel made while the Agent started counts.
+                let cancel = async {
+                    while cancels.recv().await.is_ok() {
+                        connection.send_notification(CancelNotification::new(session.clone()))?;
+                    }
+                    smol::future::pending().await
+                };
+                match smol::future::or(turn, cancel).await {
+                    Ok(_) => {
+                        let _ = events.try_send(Event::TurnEnded);
+                    }
                     // Returned, it becomes the exit status of an Agent that failed.
                     Err(error) if is_incoming_transport_closed(&error) => return Err(error),
-                    Err(error) => Event::Failed(describe(&error)),
-                });
+                    Err(error) => report(events, agent, describe(&error), need(&error)),
+                }
             }
         })
         .await
+}
+
+fn need(error: &Error) -> Option<Need> {
+    (error.code == ErrorCode::AuthRequired).then_some(Need::Login)
+}
+
+fn report(events: &Sender<Event>, agent: &Agent, why: String, need: Option<Need>) {
+    let _ = events.try_send(Event::Failed(why));
+    if let Some(need) = need {
+        let _ = events.try_send(Event::Needs(Guidance {
+            need,
+            agent: agent.clone(),
+        }));
+    }
 }
 
 fn tool_kind(kind: AcpToolKind) -> ToolKind {

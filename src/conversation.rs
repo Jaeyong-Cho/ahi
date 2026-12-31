@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use crate::connection::Event;
+use crate::connection::{Command, Event};
+use crate::guidance::Guidance;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -17,6 +18,8 @@ pub enum Item {
     ToolCall(ToolCall),
     /// Why a turn, or the Agent itself, failed, in the words of whoever reported it.
     Error(String),
+    /// What the user has to do about the error before it.
+    Guidance(Guidance),
 }
 
 /// A tool the Agent used, as far as it has reported.
@@ -104,6 +107,7 @@ pub enum Status {
 #[derive(Debug, Default)]
 pub struct Conversation {
     items: Vec<Item>,
+    commands: Vec<Command>,
     /// A turn is open from its prompt until its end or failure.
     working: bool,
 }
@@ -113,6 +117,11 @@ impl Conversation {
         &self.items
     }
 
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// A turn is open while its prompt has no answer yet or its Reply has not ended.
     pub fn status(&self) -> Status {
         if self.working {
             Status::Working
@@ -123,6 +132,7 @@ impl Conversation {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Commands(commands) => self.commands = commands,
             Event::Prompted(text) => {
                 self.working = true;
                 self.items.push(Item::User(text));
@@ -162,8 +172,18 @@ impl Conversation {
                 self.end_reply();
                 let error = Item::Error(why);
                 // A dead Agent reports the same thing for its death and for a prompt it never got.
-                if self.items.last() != Some(&error) {
+                let last = self
+                    .items
+                    .iter()
+                    .rfind(|item| !matches!(item, Item::Guidance(_)));
+                if last != Some(&error) {
                     self.items.push(error);
+                }
+            }
+            Event::Needs(guidance) => {
+                let guidance = Item::Guidance(guidance);
+                if self.items.last() != Some(&guidance) {
+                    self.items.push(guidance);
                 }
             }
         }
