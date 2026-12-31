@@ -151,6 +151,13 @@ fn a_dying_agent_ends_the_reply_with_an_error() {
             "exit {status}"
         );
         assert_eq!(items.len(), 3, "exit {status}: {items:?}");
+        if status != 0 {
+            let why = format!("exit status: {status}");
+            assert!(
+                matches!(&items[2], Item::Error(error) if error.contains(&why)),
+                "{items:?}"
+            );
+        }
         assert_eq!(session.conversation.status(), Status::Done);
 
         // A later prompt is not left waiting.
@@ -223,6 +230,21 @@ mod process {
             Item::Reply { text, .. } => text.clone(),
             item => panic!("{item:?}"),
         }
+    }
+
+    #[test]
+    fn an_agent_that_cannot_start_says_why() {
+        let agent = Agent {
+            name: "Broken".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "echo no such package >&2; exit 2".into()],
+        };
+        let mut session = Session::of(agent, tempfile::tempdir().unwrap());
+
+        let why = failure(&mut session);
+
+        assert!(why.contains("exit status: 2"), "{why}");
+        assert!(why.contains("no such package"), "{why}");
     }
 
     #[test]

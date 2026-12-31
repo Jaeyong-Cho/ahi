@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -10,10 +11,17 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
     SessionUpdate,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
+};
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
+
+/// How long after its stdout closes an Agent has to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+const EXITED: &str = "the Agent process exited";
 
 /// What happened in a Session, in the order it happened.
 #[derive(Debug)]
@@ -107,8 +115,6 @@ async fn run(
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        // An Agent that exits with status 0 would otherwise leave the loop below waiting.
-        .on_close(async |_| Err(Error::internal_error().data("the Agent process exited")))
         .connect_with(process, async |connection: ConnectionTo<Peer>| {
             connection
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -119,23 +125,39 @@ async fn run(
                 .block_task()
                 .await?
                 .session_id;
-            while let Ok(text) = prompts.recv().await {
+            loop {
+                let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
+                // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
+                let exit = async {
+                    connection.incoming_closed().await;
+                    // Stdout closes before the exit is seen. A failed exit ends the connection
+                    // meanwhile, with its status and what the Agent wrote to stderr.
+                    smol::Timer::after(EXIT_WAIT).await;
+                    Err(Error::internal_error().data(EXITED))
+                };
+                let Some(text) = smol::future::or(prompt, exit).await? else {
+                    return Ok(());
+                };
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task()
                     .await;
                 let _ = events.try_send(match turn {
                     Ok(_) => Event::TurnEnded,
+                    // Returned, it becomes the exit status of an Agent that failed.
+                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
                     Err(error) => Event::Failed(describe(&error)),
                 });
             }
-            Ok(())
         })
         .await
 }
 
 /// The error without the JSON around it.
 fn describe(error: &Error) -> String {
+    if is_incoming_transport_closed(error) {
+        return EXITED.to_owned();
+    }
     match error.data.as_ref().and_then(|data| data.as_str()) {
         Some(data) => data.to_owned(),
         None => error.message.clone(),
