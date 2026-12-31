@@ -1,11 +1,13 @@
 //! A Session with the fake Agent of `examples/fake_agent.rs`, run by the real connection, and what
 //! its Conversation then holds.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
+use common::fake;
 use hai::config::{Agent, Config, Hint};
-use hai::connection::{self, Connection, Event};
+use hai::connection::{self, Command, Connection, Event};
 use hai::conversation::{Conversation, Item, Status, ToolCall, ToolContent, ToolKind, ToolStatus};
 use hai::guidance::{Guidance, Need};
 use smol::channel::Receiver;
@@ -15,28 +17,6 @@ struct Session {
     events: Receiver<Event>,
     conversation: Conversation,
     _dir: tempfile::TempDir,
-}
-
-/// The fake Agent that plays `scenario`.
-fn fake(dir: &Path, scenario: &str) -> Agent {
-    let file = dir.join("scenario.json");
-    std::fs::write(&file, scenario).unwrap();
-    // Cargo puts the examples in the profile's directory, at a depth above the test binary that
-    // differs between its versions.
-    let name = format!("examples/fake_agent{}", std::env::consts::EXE_SUFFIX);
-    let program: PathBuf = std::env::current_exe()
-        .unwrap()
-        .ancestors()
-        .map(|directory| directory.join(&name))
-        .find(|program| program.is_file())
-        .expect("no fake Agent: `cargo test` builds it, and so does `cargo build --examples`");
-    Agent {
-        name: "Fake".into(),
-        command: program.to_str().unwrap().into(),
-        args: vec![file.to_str().unwrap().into()],
-        setup: None,
-        login: None,
-    }
 }
 
 impl Session {
@@ -487,4 +467,65 @@ mod process {
         });
         assert!(gone, "process {pid} is still running");
     }
+}
+
+#[test]
+fn the_commands_of_the_agent_arrive_after_the_session_starts() {
+    let mut session =
+        Session::start(r#"[{"commands": [["review", "Review the diff"], ["compact", ""]]}]"#);
+
+    session.until(|c| !c.commands().is_empty());
+
+    assert_eq!(
+        session.conversation.commands(),
+        [
+            Command {
+                name: "review".into(),
+                description: "Review the diff".into()
+            },
+            Command {
+                name: "compact".into(),
+                description: String::new()
+            }
+        ]
+    );
+    assert_eq!(session.conversation.items(), []);
+}
+
+/// A turn that only a cancel ends in time. The fake Agent says "cancelled" when it gets one.
+const ENDLESS: &str = r#"[{"reply": "Hel"}, {"wait": 60000}, {"reply": "lo"}]"#;
+
+#[test]
+fn cancelling_ends_the_turn() {
+    let mut session = Session::start(ENDLESS);
+    session.connection.prompt("hi".into());
+    session.until(|c| c.items().len() == 2);
+
+    session.connection.cancel();
+    session.until(|c| c.status() == Status::Done);
+
+    assert_eq!(
+        session.conversation.items(),
+        [user("hi"), reply("Helcancelled", true)]
+    );
+}
+
+#[test]
+fn cancelling_while_the_agent_is_starting_ends_the_turn() {
+    let mut session = Session::start(ENDLESS);
+
+    session.connection.prompt("hi".into());
+    session.connection.cancel();
+    session.until(|c| c.items().len() > 1 && c.status() == Status::Done);
+}
+
+#[test]
+fn a_cancel_between_turns_leaves_the_next_turn_alone() {
+    let mut session = Session::start(r#"[{"wait": 200}, {"reply": "yes"}]"#);
+    session.prompt_and_finish("one");
+
+    session.connection.cancel();
+    session.prompt_and_finish("two");
+
+    assert_eq!(session.conversation.items()[3], reply("yes", true));
 }

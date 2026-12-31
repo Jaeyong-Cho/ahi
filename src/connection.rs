@@ -8,8 +8,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
+    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
+    PromptRequest, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
+    ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -33,6 +34,8 @@ pub enum Event {
     ReplyChunk(String),
     ToolCalled(ToolCall),
     ToolCallUpdated(ToolCallUpdate),
+    /// The commands the Agent has now, in place of any it had.
+    Commands(Vec<Command>),
     TurnEnded,
     /// The turn, or the Agent itself, failed.
     Failed(String),
@@ -40,9 +43,19 @@ pub enum Event {
     Needs(Guidance),
 }
 
+/// A command of the Agent, run by a prompt that starts with `/` and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+}
+
 /// A running Agent. Dropping it kills the process.
 pub struct Connection {
     prompts: Sender<String>,
+    cancels: Sender<()>,
+    /// The other end of `cancels`, to drop what a new prompt makes stale.
+    stale_cancels: Receiver<()>,
     events: Sender<Event>,
     /// Closing the channel stops the thread.
     running: Option<(Sender<()>, JoinHandle<()>)>,
@@ -53,7 +66,13 @@ impl Connection {
     pub fn prompt(&self, text: String) {
         // Sent from here, so that it shows while the Agent is still starting.
         let _ = self.events.try_send(Event::Prompted(text.clone()));
+        while self.stale_cancels.try_recv().is_ok() {}
         let _ = self.prompts.try_send(text);
+    }
+
+    /// Asks the Agent to stop the turn of the last prompt. The turn still ends with an event.
+    pub fn cancel(&self) {
+        let _ = self.cancels.try_send(());
     }
 }
 
@@ -70,6 +89,8 @@ impl Drop for Connection {
 pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>) {
     let (prompts, queued) = channel::unbounded();
     let (events, received) = channel::unbounded();
+    let (cancels, cancelled) = channel::unbounded();
+    let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
     let directory = directory.to_path_buf();
@@ -78,7 +99,15 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
     let thread = thread::spawn(move || {
         let work = async {
             let mut started = false;
-            let outcome = run(&agent, process, directory, &queued, &sender, &mut started);
+            let outcome = run(
+                &agent,
+                process,
+                directory,
+                &queued,
+                &cancelled,
+                &sender,
+                &mut started,
+            );
             let Err(error) = outcome.await else {
                 return;
             };
@@ -96,6 +125,8 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
     });
     let connection = Connection {
         prompts,
+        cancels,
+        stale_cancels,
         events,
         running: Some((stop, thread)),
     };
@@ -107,6 +138,7 @@ async fn run(
     process: AcpAgent,
     directory: PathBuf,
     prompts: &Receiver<String>,
+    cancels: &Receiver<()>,
     events: &Sender<Event>,
     started: &mut bool,
 ) -> Result<(), Error> {
@@ -122,6 +154,16 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
+                        SessionUpdate::AvailableCommandsUpdate(update) => Some(Event::Commands(
+                            update
+                                .available_commands
+                                .into_iter()
+                                .map(|command| Command {
+                                    name: command.name,
+                                    description: command.description,
+                                })
+                                .collect(),
+                        )),
                         SessionUpdate::ToolCall(call) => Some(Event::ToolCalled(ToolCall {
                             id: call.tool_call_id.to_string(),
                             title: call.title,
@@ -174,9 +216,15 @@ async fn run(
                 };
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
-                    .block_task()
-                    .await;
-                match turn {
+                    .block_task();
+                // Sent after the prompt, so that a cancel made while the Agent started counts.
+                let cancel = async {
+                    while cancels.recv().await.is_ok() {
+                        connection.send_notification(CancelNotification::new(session.clone()))?;
+                    }
+                    smol::future::pending().await
+                };
+                match smol::future::or(turn, cancel).await {
                     Ok(_) => {
                         let _ = events.try_send(Event::TurnEnded);
                     }

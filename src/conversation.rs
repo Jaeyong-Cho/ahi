@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::connection::Event;
+use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +107,7 @@ pub enum Status {
 #[derive(Debug, Default)]
 pub struct Conversation {
     items: Vec<Item>,
+    commands: Vec<Command>,
     /// A turn is open from its prompt until its end or failure.
     working: bool,
 }
@@ -116,6 +117,11 @@ impl Conversation {
         &self.items
     }
 
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// A turn is open while its prompt has no answer yet or its Reply has not ended.
     pub fn status(&self) -> Status {
         if self.working {
             Status::Working
@@ -126,6 +132,7 @@ impl Conversation {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Commands(commands) => self.commands = commands,
             Event::Prompted(text) => {
                 self.working = true;
                 self.items.push(Item::User(text));

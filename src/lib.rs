@@ -1,9 +1,11 @@
+pub mod completion;
 pub mod config;
 pub mod connection;
 pub mod conversation;
 pub mod diff;
 pub mod guidance;
 pub mod language;
+pub mod registry;
 pub mod search_path;
 pub mod update;
 
