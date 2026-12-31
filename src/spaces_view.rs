@@ -339,6 +339,8 @@ impl SpacesView {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        // With no Server, what is picked or typed would go nowhere.
+        let unattached = self.requests.is_closed();
         let spaces = self.registry.read(cx).spaces();
         let spaces: Vec<AnyElement> = spaces
             .iter()
@@ -363,18 +365,14 @@ impl SpacesView {
                         format!("Add Space: a path on {}", remote.host),
                         format!("Space 추가: {}의 경로", remote.host),
                     )))
-                    // With no Server, what is typed would go nowhere.
-                    .child(
-                        Input::new(&remote.path)
-                            .small()
-                            .disabled(self.requests.is_closed()),
-                    )
+                    .child(Input::new(&remote.path).small().disabled(unattached))
                     .into_any_element(),
                 None => Button::new("add-space")
                     .ghost()
                     .small()
                     .icon(IconName::FolderPlus)
                     .label(tr("Add Space", "Space 추가"))
+                    .disabled(unattached)
                     .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx)))
                     .into_any_element(),
             })
