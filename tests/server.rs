@@ -1,0 +1,353 @@
+//! The Server: `ahi server` in a HOME of its own, with the fake Agent of `examples/fake_agent.rs`,
+//! spoken to over its socket as a window does.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use ahi::client::{self, Client};
+use ahi::conversation::{ChoiceKind, Item, Status, ToolStatus};
+use ahi::protocol::{ReadOnly, Request};
+use ahi::registry::{Change, Registry, Session, SessionId};
+use common::fake;
+
+/// A HOME whose `config.toml` lists the fake Agent. Dropping it stops its Server.
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new(scenario: &str) -> Self {
+        // Short, as macOS limits the path of a socket to 104 bytes.
+        let home = Self(tempfile::tempdir_in("/tmp").unwrap());
+        std::fs::create_dir(home.directory()).unwrap();
+        home.play(scenario);
+        home
+    }
+
+    /// Has the Agents that are started from now on play `scenario`.
+    fn play(&self, scenario: &str) {
+        let agent = fake(&self.directory(), scenario);
+        let config = format!(
+            "[[agents]]\nname = \"Fake\"\ncommand = {:?}\nargs = {:?}\n",
+            agent.command, agent.args
+        );
+        std::fs::write(self.directory().join("config.toml"), config).unwrap();
+    }
+
+    /// That of ahi.
+    fn directory(&self) -> PathBuf {
+        self.0.path().join(".ahi")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
+        command.args(args).env("HOME", self.0.path());
+        command
+    }
+
+    fn window(&self) -> Window {
+        let connected = client::connect(&self.directory(), &mut self.command(&["server"]));
+        Window::of(connected.unwrap())
+    }
+
+    fn stop(&self) {
+        let status = self.command(&["server", "stop"]).status().unwrap();
+        assert!(status.success(), "{status}");
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.command(&["server", "stop"]).status();
+    }
+}
+
+/// What a window holds.
+struct Window {
+    client: Client,
+    registry: Registry,
+}
+
+impl Window {
+    fn of((client, snapshot): (Client, ahi::protocol::Snapshot)) -> Self {
+        assert_eq!(snapshot.problems, Vec::<String>::new());
+        Self {
+            client,
+            registry: Registry::mirror(snapshot.spaces),
+        }
+    }
+
+    /// The next change that the Server tells of.
+    fn next(&mut self) -> Change {
+        let message = smol::block_on(smol::future::or(
+            async { self.client.messages().recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_secs(20)).await;
+                None
+            },
+        ));
+        let message = message.unwrap_or_else(|| {
+            let items: Vec<_> = self.sessions().map(|s| s.conversation.items()).collect();
+            panic!("no more messages, at {items:?}")
+        });
+        self.registry.follow(message)
+    }
+
+    fn open_session(&mut self, home: &Home) -> SessionId {
+        self.client.send(Request::OpenSession {
+            directory: home.0.path().into(),
+            agent: "Fake".into(),
+        });
+        loop {
+            if let Change::SessionOpened { session, yours } = self.next() {
+                assert!(yours);
+                return session;
+            }
+        }
+    }
+
+    fn prompt(&self, session: SessionId, text: &str) {
+        let text = text.into();
+        self.client.send(Request::Prompt { session, text });
+    }
+
+    fn until(&mut self, id: SessionId, reached: impl Fn(&Session) -> bool) {
+        while !reached(self.session(id)) {
+            self.next();
+        }
+    }
+
+    fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.registry.spaces().iter().flat_map(|s| &s.sessions)
+    }
+
+    fn session(&self, id: SessionId) -> &Session {
+        self.registry.session(id).unwrap()
+    }
+
+    fn items(&self, id: SessionId) -> &[Item] {
+        self.session(id).conversation.items()
+    }
+
+    fn status(&self, id: SessionId) -> Status {
+        self.session(id).conversation.status()
+    }
+}
+
+fn user(text: &str) -> Item {
+    Item::User(text.into())
+}
+
+fn reply(text: &str, ended: bool) -> Item {
+    Item::Reply {
+        text: text.into(),
+        ended,
+    }
+}
+
+fn done(session: &Session) -> bool {
+    session.conversation.status() == Status::Done
+}
+
+/// Whether the process is there, and not only waiting to be reaped.
+fn is_running(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[test]
+fn a_session_goes_on_while_its_window_is_closed() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 1000}, {"reply": "lo"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    window.client.close();
+
+    let mut window = home.window();
+
+    assert_eq!(window.items(id), [user("hi"), reply("Hel", false)]);
+    assert_eq!(window.status(id), Status::Working);
+    window.until(id, done);
+    assert_eq!(window.items(id), [user("hi"), reply("Hello", true)]);
+
+    window.client.close();
+    let window = home.window();
+    assert_eq!(window.items(id), [user("hi"), reply("Hello", true)]);
+}
+
+fn prompted_pid(window: &mut Window, id: SessionId) -> String {
+    window.prompt(id, "pid");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    match &window.items(id)[1] {
+        Item::Reply { text, .. } => text.clone(),
+        item => panic!("{item:?}"),
+    }
+}
+
+#[test]
+fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
+    let home = Home::new(
+        r#"[
+            {"load_session": []},
+            {"reply": "Hel"},
+            {"tool": {"toolCallId": "1", "title": "ls", "status": "in_progress"}},
+            {"wait": 60000}
+        ]"#,
+    );
+    let mut server = home.command(&["server"]).spawn().unwrap();
+    // So that the window attaches to this one and starts none.
+    while !home.directory().join(client::SOCKET).exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 3);
+    // Longer than a change waits to be saved.
+    std::thread::sleep(Duration::from_secs(1));
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    // The window that was open holds the turn as over once it hears no more.
+    while let Ok(message) = window.client.messages().recv_blocking() {
+        window.registry.follow(message);
+    }
+    window.registry.close_turns();
+    assert_eq!(window.status(id), Status::Done);
+    assert_eq!(window.items(id)[1], reply("Hel", true));
+    assert!(
+        matches!(&window.items(id)[2], Item::ToolCall(call) if call.status == ToolStatus::Stopped)
+    );
+
+    home.play(r#"[{"load_session": []}, {"reply": "again"}]"#);
+    let mut window = home.window();
+
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.status(id), Status::Done);
+    assert_eq!(window.items(id)[1], reply("Hel", true));
+    assert!(
+        matches!(&window.items(id)[2], Item::ToolCall(call) if call.status == ToolStatus::Stopped)
+    );
+    assert_eq!(window.session(id).read_only, None);
+    // The first prompt for it starts its Agent again.
+    window.prompt(id, "on");
+    window.until(id, |s| s.conversation.items().len() == 5 && done(s));
+    assert_eq!(window.items(id)[4], reply("again", true));
+}
+
+#[test]
+fn stopping_the_server_ends_every_agent() {
+    let home = Home::new(r#"["pid", {"wait": 60000}]"#);
+    let mut window = home.window();
+    let pids: Vec<String> = (0..2)
+        .map(|_| {
+            let id = window.open_session(&home);
+            prompted_pid(&mut window, id)
+        })
+        .collect();
+    assert!(pids.iter().all(|pid| is_running(pid)));
+
+    home.stop();
+
+    // Reaping a killed process takes a moment.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !pids.iter().any(|pid| is_running(pid))
+    });
+    assert!(gone, "{pids:?} are still running");
+    assert!(!home.directory().join(client::SOCKET).exists());
+    // Saved, and the Agent could not load its session.
+    let window = home.window();
+    assert_eq!(window.sessions().count(), 2);
+    for session in window.sessions() {
+        assert_eq!(session.read_only, Some(ReadOnly::AgentCannotContinue));
+        assert_eq!(session.conversation.status(), Status::Done);
+    }
+}
+
+#[test]
+fn a_permission_request_waits_for_a_window_to_answer_it() {
+    let home = Home::new(
+        r#"[{"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"}, "options": [
+            {"optionId": "once", "name": "Allow", "kind": "allow_once"}
+        ]}}]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    while window.next() != Change::NeedsYou(id) {}
+    window.client.close();
+
+    let mut window = home.window();
+    let pending = window
+        .session(id)
+        .conversation
+        .pending_permission()
+        .unwrap();
+    let choice = pending.choice(ChoiceKind::AllowOnce).unwrap().id.clone();
+    window.client.send(Request::Answer {
+        session: id,
+        request: pending.id,
+        choice,
+    });
+    window.until(id, done);
+
+    assert_eq!(window.items(id).last(), Some(&reply("once", true)));
+}
+
+#[test]
+fn every_window_sees_a_session_and_a_prompt_during_its_turn_does_nothing() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 300}, {"reply": "lo"}]"#);
+    let mut first = home.window();
+    let mut second = home.window();
+    let id = first.open_session(&home);
+    assert_eq!(
+        second.next(),
+        Change::SessionOpened {
+            session: id,
+            yours: false
+        }
+    );
+
+    first.prompt(id, "one");
+    second.prompt(id, "two");
+
+    for window in [&mut first, &mut second] {
+        window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    }
+    let asked = first.items(id)[0].clone();
+    assert!([user("one"), user("two")].contains(&asked));
+    for window in [first, second] {
+        assert_eq!(
+            home.window().items(id),
+            [asked.clone(), reply("Hello", true)]
+        );
+        window.client.close();
+    }
+}
+
+/// Where there is no socket, the Server runs in the window's process.
+#[test]
+fn a_server_in_the_process_of_the_window_saves_as_it_closes() {
+    let home = Home::new(r#"[{"reply": "yes"}]"#);
+    let mut window = Window::of(client::in_process(&home.directory()).unwrap());
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+
+    window.client.close();
+
+    let window = Window::of(client::in_process(&home.directory()).unwrap());
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.items(id), [user("hi"), reply("yes", true)]);
+    window.client.close();
+}

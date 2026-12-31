@@ -1,0 +1,14 @@
+# A Server owns the Sessions
+
+Closing the window ended every Agent, so a long task could not be left to run. `ahi server` is now the one owner of the ACP connections, the Conversations and the store. A window is a client of it: it gets a snapshot on attaching, then every change, one JSON object a line over a Unix socket in the directory of ahi that only the user can open. The window starts the Server when none answers, and it runs until `ahi server stop` or logout. This replaces the consequence of ADR 0001 that closing the window ends the Agents.
+
+## Considered Options
+
+- **herdr-core**, which already keeps agents running without a window: it runs them in terminals and draws their TUIs, so there is no conversation for ahi to draw.
+- **The window keeping its own Registry where there is no Unix socket (Windows), and a remote one elsewhere**: two ways to do each task. Instead the same Server runs on a thread of the window's process there and speaks over channels.
+
+## Consequences
+
+- On Windows, closing the window still ends the Agents.
+- A window reads `config.toml` for what it shows, and the Server reads it again whenever it starts an Agent. An Agent gets the environment of the window that started the Server, not of the one that is open.
+- A Server outlives the window that started it, so after an update an old one can answer a new window.

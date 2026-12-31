@@ -8,6 +8,10 @@ Human AI Interface: a desktop app that runs AI coding agents and draws each conv
 An AI coding program, such as Claude Code or Codex, that the app starts and converses with.
 _Avoid_: AI, assistant, model, bot
 
+**Server**:
+The program that owns the **Sessions** and runs their **Agents**, and that goes on without a window.
+_Avoid_: daemon, backend
+
 **Space**:
 A project directory on this computer, taken together with its **Sessions**.
 _Avoid_: Workspace, project, folder
