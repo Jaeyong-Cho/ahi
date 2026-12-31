@@ -1,5 +1,6 @@
 name: CI
 
+# To release: raise the version in Cargo.toml on `main`, then `git push origin main:release`.
 on:
   push:
   pull_request:
@@ -7,10 +8,11 @@ on:
 permissions:
   contents: read
 
-# A newer push replaces the run for the same branch or PR.
+# A newer push replaces the run for the same branch or PR, except on `release`,
+# where a run may be half way through publishing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
 
 jobs:
   build:
@@ -22,6 +24,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # release-check compares with main
+      # Fail here rather than after the long build.
+      - if: github.ref == 'refs/heads/release' && runner.os == 'Linux'
+        run: scripts/release-check.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: rustup toolchain install # the version named in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
@@ -31,3 +40,52 @@ jobs:
             libxkbcommon-x11-dev libxcb1-dev
       # Also builds the app, in one compile.
       - run: cargo test --release --locked --no-fail-fast
+      - if: runner.os == 'Windows'
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\hai.iss'
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: hai-windows
+          path: |
+            target/release/hai.exe
+            target/release/hai-windows-x64-setup.exe
+          if-no-files-found: error
+      - if: runner.os == 'macOS'
+        run: scripts/bundle-macos.sh target
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: hai-macos
+          path: target/hai-macos-arm64.dmg
+          if-no-files-found: error
+      - if: runner.os == 'Linux'
+        run: |
+          tar -czf target/hai-linux-x64.tar.gz \
+            -C "$PWD/target/release" hai -C "$PWD/assets" hai.desktop icon.svg
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: hai-linux
+          path: target/hai-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # release-check compares with main
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          version=$(scripts/release-check.sh)
+          mv dist/hai.exe dist/hai-windows-x64.exe
+          gh release create "v$version" dist/* --target "$GITHUB_SHA" --title "v$version" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
