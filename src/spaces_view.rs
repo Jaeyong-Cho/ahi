@@ -2,7 +2,7 @@
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -56,6 +56,8 @@ pub struct SpacesView {
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
+    /// The Parents whose Children the sidebar leaves out.
+    collapsed: HashSet<SessionId>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -131,6 +133,7 @@ impl SpacesView {
             connecting: true,
             views: HashMap::new(),
             selected: None,
+            collapsed: HashSet::new(),
             _subscriptions: [observed, typed],
         };
         this.attach(window, cx);
@@ -170,6 +173,7 @@ impl SpacesView {
         self.connecting = true;
         self.views.clear();
         self.selected = None;
+        self.collapsed.clear();
         self.path
             .update(cx, |path, cx| path.set_value("", window, cx));
         self.attach(window, cx);
@@ -482,6 +486,43 @@ impl SpacesView {
 
     fn space(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name = space_name(&space.directory);
+        let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
+        // Rows deeper than this are below a collapsed Parent.
+        let mut hidden_below = None;
+        let rows: Vec<AnyElement> = space
+            .tree()
+            .into_iter()
+            .filter_map(|(depth, session)| {
+                if hidden_below.is_some_and(|parent| depth > parent) {
+                    return None;
+                }
+                let collapsed = self.collapsed.contains(&session.id);
+                hidden_below = collapsed.then_some(depth);
+                let status = if collapsed {
+                    space.most_urgent_status(session)
+                } else {
+                    session.conversation.status()
+                };
+                let row = div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.session_row(session, status, cx));
+                // Room for the toggle in every row, so that they line up.
+                let toggle = (!parents.is_empty()).then(|| {
+                    let toggle = parents
+                        .contains(&session.id)
+                        .then(|| self.collapse_toggle(session, collapsed, cx));
+                    div().w_5().flex_none().children(toggle)
+                });
+                Some(
+                    h_flex()
+                        .pl(px(12. * depth as f32))
+                        .children(toggle)
+                        .child(row)
+                        .into_any_element(),
+                )
+            })
+            .collect();
         v_flex()
             .gap_1()
             .child(
@@ -510,20 +551,52 @@ impl SpacesView {
                             ),
                     ),
             )
-            .children(space.tree().into_iter().map(|(depth, session)| {
-                div()
-                    .pl(px(12. * depth as f32))
-                    .child(self.session_row(session, cx))
-            }))
+            .children(rows)
             .into_any_element()
     }
 
-    fn session_row(&self, session: &Session, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// Hides or shows the Children of `session`.
+    fn collapse_toggle(
+        &self,
+        session: &Session,
+        collapsed: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let id = session.id;
-        let title = session
-            .title()
-            .map_or_else(|| tr("New Session", "새 Session").into(), str::to_owned);
-        let (status, color) = match session.conversation.status() {
+        let title = shown_title(session);
+        let (icon, label) = if collapsed {
+            (
+                IconName::ChevronRight,
+                tr(format!("Expand {title}"), format!("{title} 펼치기")),
+            )
+        } else {
+            (
+                IconName::ChevronDown,
+                tr(format!("Collapse {title}"), format!("{title} 접기")),
+            )
+        };
+        Button::new(SharedString::from(format!("collapse-{id}")))
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed.remove(&id) {
+                    this.collapsed.insert(id);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn session_row(
+        &self,
+        session: &Session,
+        status: Status,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = session.id;
+        let title = shown_title(session);
+        let (status, color) = match status {
             Status::Working => (tr("working", "작업 중"), cx.theme().info),
             Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
             Status::Done => (tr("done", "완료"), cx.theme().muted_foreground),
@@ -544,6 +617,13 @@ impl SpacesView {
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
     }
+}
+
+/// What a row calls `session`.
+fn shown_title(session: &Session) -> String {
+    session
+        .title()
+        .map_or_else(|| tr("New Session", "새 Session").into(), str::to_owned)
 }
 
 /// Attaches to the Server of `machine`, or to that of this computer, which is started unless it runs.

@@ -133,6 +133,23 @@ impl Space {
         tree
     }
 
+    /// The Status of `of` and all below it that the user is to see first: needs you, then done,
+    /// then working.
+    pub fn most_urgent_status(&self, of: &Session) -> Status {
+        let urgency = |status: &Status| match status {
+            Status::NeedsYou => 2,
+            Status::Done => 1,
+            Status::Working => 0,
+        };
+        let mut tree = Vec::new();
+        self.branch(of, 0, &mut tree);
+        let statuses = tree
+            .iter()
+            .map(|(_, session)| session.conversation.status());
+        let most_urgent = statuses.max_by_key(urgency);
+        most_urgent.expect("`of` is in its own tree")
+    }
+
     fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
         tree.push((depth, of));
         let children = self.sessions.iter().filter(|s| s.parent == Some(of.id));

@@ -702,6 +702,36 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
     assert_eq!(window.reply_of(child), "yes");
 }
 
+#[test]
+fn a_child_that_needs_the_user_is_notified_of_as_any_session() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"wait": 500}, {"ahi": ["start", "ask", "--title", "Child"]}]]},
+            {"when": ["ask", [{"wait": 500}, {"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"}, "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"}
+            ]}}]]}
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+
+    // A window is told, so that it notifies.
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    while window.next() != Change::NeedsYou(child) {}
+
+    // Without one the Server does.
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    window.until(parent, |s| s.conversation.items().len() == 1);
+    window.client.close();
+
+    home.notified("Needs you: Child");
+}
+
 /// How deep each Session of the only Space is, and its title.
 fn tree(window: &Window) -> Vec<(usize, &str)> {
     let space = &window.registry.spaces()[0];
