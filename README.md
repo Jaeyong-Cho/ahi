@@ -36,7 +36,8 @@ login = "Run `gemini` in a terminal and sign in, then send your message again."
 Type a prompt and press Enter to send it. Shift+Enter starts a new line.
 
 When the Agent asks for permission, choose on the card. To use the keys (y: allow once, a: always
-allow, n: reject), click the card or press Tab in an empty prompt.
+allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card
+that you can see, from its top when it does not fit. Otherwise it first scrolls to the card.
 
 ## Install
 

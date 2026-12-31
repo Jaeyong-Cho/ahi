@@ -15,23 +15,20 @@ use gpui_kit::*;
 
 use crate::tool_call_view;
 
-actions!(permission, [AllowOnce, AllowAlways, Reject, Cancel]);
+actions!(permission, [Cancel]);
 
-/// The keys that a focused card takes. Elsewhere, as in the prompt input, they are typed.
+/// The context of a focused card, which takes `y`, `a`, `n` and `Esc`. Elsewhere, as in the prompt
+/// input, they are typed.
 const CONTEXT: &str = "Permission";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("y", AllowOnce, Some(CONTEXT)),
-        KeyBinding::new("a", AllowAlways, Some(CONTEXT)),
-        KeyBinding::new("n", Reject, Some(CONTEXT)),
-        KeyBinding::new("escape", Cancel, Some(CONTEXT)),
-    ]);
+    cx.bind_keys([KeyBinding::new("escape", Cancel, Some(CONTEXT))]);
 }
 
 /// Takes the id of the chosen choice.
 pub type OnChoose = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type OnCancel = Box<dyn Fn(&Cancel, &mut Window, &mut App)>;
+pub type Seen = Box<dyn Fn(&mut Window, &mut App) -> bool>;
 
 #[derive(IntoElement)]
 pub struct PermissionView {
@@ -39,6 +36,8 @@ pub struct PermissionView {
     /// The focus of the card that the keys answer: the oldest one that waits.
     pub focus: Option<FocusHandle>,
     pub on_choose: OnChoose,
+    /// Asked before a key answers. `false` while the user cannot see the request.
+    pub seen: Seen,
     /// Called for `Esc` on a focused card.
     pub on_cancel: OnCancel,
 }
@@ -49,6 +48,7 @@ impl RenderOnce for PermissionView {
             permission,
             focus,
             on_choose,
+            seen,
             on_cancel,
         } = self;
         let id = SharedString::from(format!("permission-{}", permission.id));
@@ -126,9 +126,21 @@ impl RenderOnce for PermissionView {
             .when_some(focus.as_ref(), |this, focus| {
                 this.track_focus(focus)
                     .key_context(CONTEXT)
-                    .on_action(move |_: &AllowOnce, window, cx| once(window, cx))
-                    .on_action(move |_: &AllowAlways, window, cx| always(window, cx))
-                    .on_action(move |_: &Reject, window, cx| reject(window, cx))
+                    // Not key bindings, whose actions do not tell a held key from a pressed one.
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        let answer = match event.keystroke.key.as_str() {
+                            _ if event.keystroke.modifiers.modified() => return,
+                            "y" => &once,
+                            "a" => &always,
+                            "n" => &reject,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        // A held key would answer each card that takes over.
+                        if !event.is_held && seen(window, cx) {
+                            answer(window, cx);
+                        }
+                    })
                     .on_action(on_cancel)
             })
             .child(

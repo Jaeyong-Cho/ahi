@@ -36,6 +36,10 @@ pub struct SessionView {
     toggled: bool,
     /// Held by the permission card that the keys answer.
     permission_focus: FocusHandle,
+    /// The permission request that the keys answer, as last drawn.
+    keyed: Option<u64>,
+    /// Set to scroll that card into view.
+    reveal: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -82,6 +86,8 @@ impl SessionView {
             chosen: HashMap::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
+            keyed: None,
+            reveal: false,
             _subscriptions: subscriptions,
         }
     }
@@ -127,9 +133,28 @@ impl SessionView {
             .is_some_and(|session| session.conversation.pending_permission().is_some());
         if pending && self.composer.read(cx).is_empty(cx) {
             self.permission_focus.focus(window, cx);
+            self.reveal = true;
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// Whether the user sees what the card at `index` asks: all of it, or from its top when it does
+    /// not fit. Otherwise scrolls it there, so that the next key press can answer.
+    fn see_card(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let view = self.scroll.bounds();
+        let seen = self.scroll.bounds_for_item(index).is_some_and(|card| {
+            let top = card.top() + self.scroll.offset().y;
+            top >= view.top() - px(1.)
+                && (top + card.size.height <= view.bottom() + px(1.)
+                    // The conversation's padding, above the first card.
+                    || top <= view.top() + px(16.))
+        });
+        if !seen {
+            self.reveal = true;
+            cx.notify();
+        }
+        seen
     }
 
     fn answer(&self, request: u64, choice: &str, cx: &App) {
@@ -196,11 +221,15 @@ impl SessionView {
                     .and_then(|session| session.conversation.pending_permission())
                     .is_some_and(|pending| pending.id == request);
                 let view = cx.entity();
+                let entity = view.clone();
                 PermissionView {
                     permission: permission.clone(),
                     focus: keyed.then(|| self.permission_focus.clone()),
                     on_choose: Rc::new(move |choice, _, cx| {
                         view.read(cx).answer(request, choice, cx)
+                    }),
+                    seen: Box::new(move |_, cx| {
+                        entity.update(cx, |this, cx| this.see_card(index, cx))
                     }),
                     on_cancel: Box::new(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 }
@@ -233,6 +262,21 @@ impl Render for SessionView {
         let placeholder: SharedString =
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.conversation.status() == Status::Working;
+        let pending = session.conversation.pending_permission().map(|p| p.id);
+        // The next card takes the keys over.
+        if std::mem::replace(&mut self.keyed, pending) != pending
+            && self.permission_focus.is_focused(window)
+        {
+            self.reveal = true;
+        }
+        let reveal =
+            std::mem::take(&mut self.reveal)
+                .then(|| {
+                    session.conversation.items().iter().position(
+                        |item| matches!(item, Item::Permission(p) if Some(p.id) == pending),
+                    )
+                })
+                .flatten();
         // The card that had the keys is closed: the prompt takes them back.
         let answered = session.conversation.pending_permission().is_none()
             && self.permission_focus.is_focused(window);
@@ -252,7 +296,11 @@ impl Render for SessionView {
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         // A tool call that opens or closes stays where it is instead: the offset still is that of
         // the layout before it, which was at the end.
-        if std::mem::take(&mut self.toggled) {
+        if let Some(index) = reveal {
+            self.following = false;
+            // The least it takes to show all of the card, or its top when it does not fit.
+            self.scroll.scroll_to_item(index);
+        } else if std::mem::take(&mut self.toggled) {
             self.following = false;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
