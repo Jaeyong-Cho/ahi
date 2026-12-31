@@ -2,16 +2,14 @@
 
 - `src/lib.rs` holds what does not depend on GPUI. `tests/` tests it.
 - `src/main.rs` and the modules it declares are the UI.
+- Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and
+  for checking the screen. `cargo test` builds it, `cargo test --test conversation` alone does not.
 - The words to use are in [GLOSSARY.md](GLOSSARY.md), the decisions in [docs/adr](docs/adr).
 - Every text the user reads goes through `tr(english, korean)` of `src/language.rs`.
 - GPUI is pinned: `gpui-kit =1.1.0`, with `gpui-base`, `gpui-component`, `gpui-component-macros`
   and `gpui-kit-assets` held at 1.1.0 by `Cargo.lock`. A plain `cargo update` moves them to a later
   version. Build and test with `--locked`.
-
-## Release
-
-Raise the version in `Cargo.toml` on `develop`, then `git push origin develop:release`. CI builds the
-assets and publishes them as `v<version>`. The update button runs the install script of that tag.
 
 ## Checking the screen
 
@@ -31,6 +29,9 @@ END
 
 - Each command prints a line of JSON. `find role:button` lists what can be clicked, by the labels of
   the current language. All commands are in the documentation of `gpui_kit::driver`.
+- To give the window an Agent without calling a real one, build with `--bin hai --example fake_agent`
+  and list `target/release/examples/fake_agent` in `<scratch dir>/.hai/config.toml`, with the
+  scenario file as its argument.
 - On macOS and Linux `HOME` keeps the run away from your own `~/.hai`. On macOS, the arguments
   `-AppleLanguages '(ko-KR)'` set the system language.
 - Never publish a build with this feature: any program of the user could control it. CI builds
@@ -52,3 +53,5 @@ once in a clone to turn the hooks on. Tickets follow the global ticket gate.
 ### Release
 
 Raise the version in `Cargo.toml`, merge that into `develop`, then `git push origin develop:release`.
+CI builds the assets and publishes them as `v<version>`. The update button runs the install script of
+that tag.

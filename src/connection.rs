@@ -1,0 +1,172 @@
+//! The one place that speaks ACP: it runs the process of an Agent, passes it the prompts and turns
+//! what it says into [`Event`]s. Independent of GPUI.
+
+use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
+    SessionUpdate,
+};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
+};
+use smol::channel::{self, Receiver, Sender};
+
+use crate::config::Agent;
+
+/// How long after its stdout closes an Agent has to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+const EXITED: &str = "the Agent process exited";
+
+/// What happened in a Session, in the order it happened.
+#[derive(Debug)]
+pub enum Event {
+    /// A prompt of the user is on its way.
+    Prompted(String),
+    ReplyChunk(String),
+    ToolCalled,
+    TurnEnded,
+    /// The turn, or the Agent itself, failed.
+    Failed(String),
+}
+
+/// A running Agent. Dropping it kills the process.
+pub struct Connection {
+    prompts: Sender<String>,
+    events: Sender<Event>,
+    /// Closing the channel stops the thread.
+    running: Option<(Sender<()>, JoinHandle<()>)>,
+}
+
+impl Connection {
+    /// Its Reply, or why there is none, arrives as events.
+    pub fn prompt(&self, text: String) {
+        // Sent from here, so that it shows while the Agent is still starting.
+        let _ = self.events.try_send(Event::Prompted(text.clone()));
+        let _ = self.prompts.try_send(text);
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.running.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts `agent` with a new ACP session in `directory`. A failure to start is an event too.
+pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>) {
+    let (prompts, queued) = channel::unbounded();
+    let (events, received) = channel::unbounded();
+    let (stop, stopped) = channel::bounded::<()>(1);
+    let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
+    let directory = directory.to_path_buf();
+    let sender = events.clone();
+    let thread = thread::spawn(move || {
+        let work = async {
+            let Err(error) = run(process, directory, &queued, &sender).await else {
+                return;
+            };
+            let why = describe(&error);
+            let _ = sender.try_send(Event::Failed(why.clone()));
+            // Whatever is sent to a dead Agent fails the same way.
+            while queued.recv().await.is_ok() {
+                let _ = sender.try_send(Event::Failed(why.clone()));
+            }
+        };
+        smol::block_on(smol::future::or(work, async {
+            let _ = stopped.recv().await;
+        }));
+    });
+    let connection = Connection {
+        prompts,
+        events,
+        running: Some((stop, thread)),
+    };
+    (connection, received)
+}
+
+async fn run(
+    process: AcpAgent,
+    directory: PathBuf,
+    prompts: &Receiver<String>,
+    events: &Sender<Event>,
+) -> Result<(), Error> {
+    Client
+        .v1()
+        .name("hai")
+        .on_receive_notification(
+            {
+                let events = events.clone();
+                async move |notification: SessionNotification, _| {
+                    let event = match notification.update {
+                        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                            ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
+                            _ => None,
+                        },
+                        SessionUpdate::ToolCall(_) => Some(Event::ToolCalled),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = events.try_send(event);
+                    }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(process, async |connection: ConnectionTo<Peer>| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = connection
+                .send_request(NewSessionRequest::new(directory))
+                .block_task()
+                .await?
+                .session_id;
+            loop {
+                let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
+                // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
+                let exit = async {
+                    connection.incoming_closed().await;
+                    // Stdout closes before the exit is seen. A failed exit ends the connection
+                    // meanwhile, with its status and what the Agent wrote to stderr.
+                    smol::Timer::after(EXIT_WAIT).await;
+                    Err(Error::internal_error().data(EXITED))
+                };
+                let Some(text) = smol::future::or(prompt, exit).await? else {
+                    return Ok(());
+                };
+                let turn = connection
+                    .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
+                    .block_task()
+                    .await;
+                let _ = events.try_send(match turn {
+                    Ok(_) => Event::TurnEnded,
+                    // Returned, it becomes the exit status of an Agent that failed.
+                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                    Err(error) => Event::Failed(describe(&error)),
+                });
+            }
+        })
+        .await
+}
+
+/// The error without the JSON around it.
+fn describe(error: &Error) -> String {
+    if is_incoming_transport_closed(error) {
+        return EXITED.to_owned();
+    }
+    match error.data.as_ref().and_then(|data| data.as_str()) {
+        Some(data) => data.to_owned(),
+        None => error.message.clone(),
+    }
+}

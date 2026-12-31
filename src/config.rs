@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::Value;
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::language::Language;
@@ -18,19 +19,77 @@ pub fn directory() -> Option<PathBuf> {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// An Agent the user can start.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Agent {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl Agent {
+    /// What runs when `config.toml` lists no Agent.
+    fn claude_code() -> Agent {
+        Agent {
+            name: "Claude Code".into(),
+            // Windows finds no `npx` without the extension.
+            command: if cfg!(windows) { "npx.cmd" } else { "npx" }.into(),
+            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
     pub language: Option<Language>,
+    /// Empty only when the file is there and lists none that can be read.
+    pub agents: Vec<Agent>,
+    /// What in the file could not be read, for the user to fix.
+    pub problems: Vec<String>,
 }
 
 impl Config {
-    /// The default when `file` is missing, unreadable or malformed.
+    /// Each value of `file` is read on its own, so that a bad one costs only itself.
     pub fn load(file: &Path) -> Config {
-        fs::read_to_string(file)
-            .ok()
-            .and_then(|text| toml_edit::de::from_str(&text).ok())
-            .unwrap_or_default()
+        let mut config = Config {
+            language: None,
+            agents: Vec::new(),
+            problems: Vec::new(),
+        };
+        let values: Value = match fs::read_to_string(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+            read => match read
+                .map_err(|error| error.to_string())
+                .and_then(|text| toml_edit::de::from_str(&text).map_err(|e| e.to_string()))
+            {
+                Ok(values) => values,
+                Err(problem) => {
+                    config.problems.push(problem);
+                    return config;
+                }
+            },
+        };
+        if let Some(language) = values.get("language") {
+            match Language::deserialize(language) {
+                Ok(language) => config.language = Some(language),
+                Err(error) => config.problems.push(format!("language: {error}")),
+            }
+        }
+        match values.get("agents").map(Vec::<Value>::deserialize) {
+            Some(Ok(entries)) if !entries.is_empty() => {
+                for entry in entries {
+                    match Agent::deserialize(entry) {
+                        Ok(agent) => config.agents.push(agent),
+                        Err(error) => config.problems.push(format!("agents: {error}")),
+                    }
+                }
+            }
+            Some(Err(error)) => config.problems.push(format!("agents: {error}")),
+            _ => config.agents.push(Agent::claude_code()),
+        }
+        config
     }
 }
 
