@@ -223,6 +223,24 @@ fn a_damaged_file_costs_only_what_it_held() {
     assert!(sessions[1].join("transcript.jsonl").is_file());
 }
 
+#[test]
+fn a_session_whose_transcript_cannot_be_read_is_left_out_and_untouched() {
+    let (dir, space, _) = temp();
+    let agent = fake(dir.path(), r#"[{"reply": "Hello"}]"#);
+    let store = dir.path().join("store");
+    one_session(&store, space.path(), &agent);
+    let session = std::fs::read_dir(store.join("sessions")).unwrap().next();
+    // A directory in its place fails to read on every platform, as a file without permission does.
+    let transcript = session.unwrap().unwrap().path().join("transcript.jsonl");
+    std::fs::remove_file(&transcript).unwrap();
+    std::fs::create_dir(&transcript).unwrap();
+
+    let (registry, problems) = Registry::load(Store::new(store));
+
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(registry.spaces()[0].sessions.len(), 0);
+}
+
 fn temp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
     let new = || tempfile::tempdir().unwrap();
     (new(), new(), new())
