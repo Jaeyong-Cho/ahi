@@ -4,10 +4,8 @@
 set -euo pipefail
 
 tickets() { # tickets <filter>...: open tickets of this repo as JSON
-  # The Taskwarrior project keeps the old name, `hai`, as does the local folder of the main
-  # checkout: both are renamed later.
   task rc.verbose=nothing rc.context= \
-    '(project.is:hai or project:hai.)' status:pending "$@" export
+    '(project.is:ahi or project:ahi.)' status:pending "$@" export
 }
 
 primary() { # primary: whether this is the main checkout, not a linked worktree
@@ -40,7 +38,7 @@ commit-msg) # git hook: a work branch, and a commit naming a started ticket
     exit 1
   fi
   if [[ $(tickets +ACTIVE "uuid:$id" | jq length) != 1 ]]; then
-    printf 'Ticket %s is not a started hai ticket.\n%s\n' "$id" "$START" >&2
+    printf 'Ticket %s is not a started ahi ticket.\n%s\n' "$id" "$START" >&2
     exit 1
   fi
   ;;
