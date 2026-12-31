@@ -1,10 +1,9 @@
-//! A Session on screen: its conversation and the prompt input under it.
+//! A Session on screen: its conversation and the composer under it.
 
 use std::collections::HashMap;
 
 use gpui_kit::component::{
     ActiveTheme as _,
-    input::{InputEvent, Textarea, TextareaState},
     text::{MarkdownExtensions, TextView},
     v_flex,
 };
@@ -14,15 +13,14 @@ use hai::conversation::{Item, Status};
 use hai::language::tr;
 use hai::registry::{Registry, SessionId};
 
+use crate::composer::{Composer, ComposerEvent};
 use crate::tool_call_view::ToolCallView;
 
 pub struct SessionView {
     /// Holds the Session: its conversation and its Agent.
     registry: Entity<Registry>,
     id: SessionId,
-    prompt: Entity<TextareaState>,
-    /// The one the input shows. Setting it again redraws, so only a change does.
-    placeholder: SharedString,
+    composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
@@ -41,24 +39,36 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-        });
+        let directory = registry
+            .read(cx)
+            .spaces()
+            .iter()
+            .find(|space| space.sessions.iter().any(|session| session.id == id))
+            .map(|space| space.directory.clone())
+            .unwrap_or_default();
+        let composer = cx.new(|cx| Composer::new(directory, window, cx));
         let subscriptions = [
-            cx.subscribe_in(&prompt, window, |this, _, event, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.send(window, cx);
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event, window, cx| match event {
+                    ComposerEvent::Submit(text) => this.send(text, window, cx),
+                    ComposerEvent::Cancel => this.cancel(cx),
+                },
+            ),
+            cx.observe(&registry, |this, registry, cx| {
+                if let Some(session) = registry.read(cx).session(this.id) {
+                    let commands = session.conversation.commands().to_vec();
+                    this.composer
+                        .update(cx, |composer, cx| composer.set_commands(&commands, cx));
                 }
+                cx.notify();
             }),
-            cx.observe(&registry, |_, _, cx| cx.notify()),
         ];
         Self {
             registry,
             id,
-            prompt,
-            placeholder: SharedString::default(),
+            composer,
             scroll: ScrollHandle::new(),
             following: true,
             chosen: HashMap::new(),
@@ -69,13 +79,12 @@ impl SessionView {
 
     /// Puts the cursor in the prompt input.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.prompt
-            .update(cx, |prompt, cx| prompt.focus(window, cx));
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
     /// One turn at a time: what is typed while the Agent works stays in the input.
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.prompt.read(cx).value();
+    fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
@@ -86,9 +95,18 @@ impl SessionView {
             return;
         }
         connection.prompt(text.to_string());
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        self.composer
+            .update(cx, |composer, cx| composer.clear(window, cx));
         self.following = true;
+    }
+
+    fn cancel(&self, cx: &App) {
+        if let Some(session) = self.registry.read(cx).session(self.id)
+            && let Some(connection) = &session.connection
+            && session.conversation.status() == Status::Working
+        {
+            connection.cancel();
+        }
     }
 
     fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
@@ -140,6 +158,10 @@ impl Render for SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return v_flex();
         };
+        // Set here, so that it follows the language.
+        let name = &session.agent;
+        let placeholder: SharedString =
+            tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.conversation.status() == Status::Working;
         let items: Vec<AnyElement> = session
             .conversation
@@ -148,16 +170,9 @@ impl Render for SessionView {
             .enumerate()
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
-        // Set here, so that it follows the language.
-        let name = &session.agent;
-        let placeholder: SharedString =
-            tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
-        if self.placeholder != placeholder {
-            self.placeholder = placeholder.clone();
-            self.prompt.update(cx, |prompt, cx| {
-                prompt.set_placeholder(placeholder, window, cx)
-            });
-        }
+        self.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder, window, cx)
+        });
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         // A tool call that opens or closes stays where it is instead: the offset still is that of
         // the layout before it, which was at the end.
@@ -192,6 +207,6 @@ impl Render for SessionView {
                         )
                     }),
             )
-            .child(div().p_4().pt_0().child(Textarea::new(&self.prompt)))
+            .child(self.composer.clone())
     }
 }
