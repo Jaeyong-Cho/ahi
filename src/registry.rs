@@ -91,6 +91,11 @@ pub enum Change {
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
+    /// A prompt of this window that the Server did not take.
+    Unsent {
+        session: SessionId,
+        text: String,
+    },
 }
 
 pub struct Space {
@@ -209,6 +214,7 @@ impl Registry {
                 }
             }
             Message::Problem(problem) => Change::Problem(problem),
+            Message::Unsent { session, text } => Change::Unsent { session, text },
             Message::Refused(why) => {
                 self.refused = Some(why);
                 Change::Nothing

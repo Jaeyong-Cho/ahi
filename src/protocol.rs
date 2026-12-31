@@ -31,7 +31,7 @@ pub enum Request {
         directory: PathBuf,
         agent: String,
     },
-    /// Nothing happens while a turn is open.
+    /// Comes back as [`Message::Unsent`] unless a turn starts with it.
     Prompt {
         session: SessionId,
         text: String,
@@ -77,6 +77,11 @@ pub enum Message {
     },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
+    /// A [`Request::Prompt`] of this window that started no turn, with its text.
+    Unsent {
+        session: SessionId,
+        text: String,
+    },
     /// Why the directory of an [`Request::AddSpace`] of this window made no Space.
     Refused(String),
 }

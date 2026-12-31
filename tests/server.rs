@@ -408,6 +408,51 @@ fn every_window_sees_a_session_and_a_prompt_during_its_turn_does_nothing() {
     }
 }
 
+#[test]
+fn a_prompt_during_a_turn_comes_back_to_the_window_that_sent_it() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 500}, {"reply": "lo"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+
+    window.prompt(id, "two");
+
+    let mut unsent = Vec::new();
+    while unsent.is_empty() || !window.items(id).contains(&reply("Hello", true)) {
+        if let change @ Change::Unsent { .. } = window.next() {
+            unsent.push(change);
+        }
+    }
+    let text = "two".into();
+    assert_eq!(unsent, [Change::Unsent { session: id, text }]);
+    assert_eq!(window.items(id), [user("one"), reply("Hello", true)]);
+}
+
+#[test]
+fn a_prompt_for_an_agent_that_config_toml_lost_comes_back() {
+    let home = Home::new(r#"[{"load_session": []}, {"reply": "yes"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    std::fs::write(
+        home.directory().join("config.toml"),
+        "[[agents]]\nname = \"Other\"\ncommand = \"true\"\n",
+    )
+    .unwrap();
+
+    window.prompt(id, "on");
+
+    let unsent = Change::Unsent {
+        session: id,
+        text: "on".into(),
+    };
+    while window.next() != unsent {}
+}
+
 /// Where there is no socket, the Server runs in the window's process.
 #[test]
 fn a_server_in_the_process_of_the_window_saves_as_it_closes() {
