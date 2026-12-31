@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagram_view;
 mod session_view;
 mod theme;
 mod update_button;

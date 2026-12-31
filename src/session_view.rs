@@ -1,5 +1,6 @@
 //! The Session on screen: its conversation and the prompt input under it.
 
+use crate::diagram_view::Diagrams;
 use gpui_kit::component::{
     ActiveTheme as _,
     input::{InputEvent, Textarea, TextareaState},
@@ -24,6 +25,7 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    diagrams: Diagrams,
     _subscriptions: [Subscription; 2],
 }
 
@@ -82,6 +84,7 @@ impl SessionView {
             placeholder: SharedString::default(),
             scroll: ScrollHandle::new(),
             following: true,
+            diagrams: Diagrams::new(cx),
             _subscriptions: subscriptions,
         }
     }
@@ -101,7 +104,7 @@ impl SessionView {
         self.following = true;
     }
 
-    fn item(index: usize, item: &Item, cx: &App) -> AnyElement {
+    fn item(index: usize, item: &Item, diagrams: &Diagrams, cx: &App) -> AnyElement {
         match item {
             Item::User(text) => div()
                 .self_end()
@@ -112,8 +115,10 @@ impl SessionView {
                 .bg(cx.theme().muted)
                 .child(text.clone())
                 .into_any_element(),
-            Item::Reply { text, .. } => TextView::markdown(("reply", index), text.clone())
-                .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+            Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
+                .markdown_extensions(
+                    diagrams.extend(MarkdownExtensions::default().raw_html(false), *ended),
+                )
                 .into_any_element(),
             Item::Error(why) => v_flex()
                 .px_3()
@@ -170,7 +175,7 @@ impl Render for SessionView {
                             .items()
                             .iter()
                             .enumerate()
-                            .map(|(index, item)| Self::item(index, item, cx)),
+                            .map(|(index, item)| Self::item(index, item, &self.diagrams, cx)),
                     )
                     .when(working, |this| {
                         this.child(

@@ -1,0 +1,293 @@
+//! The diagrams of a Reply on screen: a placeholder while one is written, then the Scene of
+//! `hai::block` painted, or the source with a warning.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::component::{
+    ActiveTheme as _,
+    text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast},
+    v_flex,
+};
+use gpui_kit::*;
+use hai::block::Block;
+use hai::block::diagram::{self, Align, Color, Command, Mark, Measure, Scene};
+use hai::language::tr;
+
+/// A Scene, or why there is none.
+type Drawn = Result<Arc<Scene>, String>;
+
+/// What draws the diagrams of a Session.
+#[derive(Clone)]
+pub struct Diagrams {
+    measure: Measure,
+    /// By source, so that each diagram is laid out once while its Reply grows.
+    drawn: Arc<Mutex<HashMap<String, Drawn>>>,
+}
+
+impl Diagrams {
+    pub fn new(cx: &App) -> Self {
+        // The layout measures with what paints the labels. It runs off the main thread.
+        let system = Mutex::new(WindowTextSystem::new(cx.text_system().clone()));
+        let family = cx.theme().font_family.clone();
+        Self {
+            measure: Arc::new(move |text, size, bold| {
+                let mut font = font(family.clone());
+                if bold {
+                    font.weight = FontWeight::BOLD;
+                }
+                // The text system takes one line.
+                let text: SharedString = text.replace('\n', " ").into();
+                let run = run(text.len(), font, black());
+                let system = system.lock().unwrap_or_else(|lock| lock.into_inner());
+                f64::from(f32::from(
+                    system
+                        .layout_line(text, px(size as f32), &[run], None)
+                        .width,
+                ))
+            }),
+            drawn: Arc::default(),
+        }
+    }
+
+    /// Has Markdown show its mermaid fences as diagrams. An unclosed one is a placeholder until
+    /// its Reply has `ended`.
+    pub fn extend(&self, markdown: MarkdownExtensions, ended: bool) -> MarkdownExtensions {
+        markdown
+            .plugin(Plugin {
+                diagrams: self.clone(),
+                ended,
+            })
+            .parser_revision(u64::from(ended))
+    }
+
+    fn draw(&self, source: &str) -> Drawn {
+        let mut drawn = self.drawn.lock().unwrap_or_else(|lock| lock.into_inner());
+        drawn
+            .entry(source.to_string())
+            .or_insert_with(|| diagram::build(source, self.measure.clone()).map(Arc::new))
+            .clone()
+    }
+}
+
+struct Plugin {
+    diagrams: Diagrams,
+    ended: bool,
+}
+
+enum Data {
+    Placeholder,
+    Diagram { source: SharedString, drawn: Drawn },
+}
+
+const NAME: &str = "diagram";
+
+impl MarkdownPlugin for Plugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
+        let fence = cx.node_source(node)?;
+        let Block::Diagram { source, closed } =
+            Block::from_fence(code.lang.as_deref(), &code.value, fence)?;
+        let data = if closed || self.ended {
+            Data::Diagram {
+                drawn: self.diagrams.draw(&source),
+                source: source.clone().into(),
+            }
+        } else {
+            Data::Placeholder
+        };
+        Some(
+            MarkdownNode::new(NAME, data)
+                .text(source)
+                .markdown(fence.to_string()),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let frame = v_flex()
+            .w_full()
+            .my_2()
+            .p_3()
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border);
+        match node.data::<Data>() {
+            Some(Data::Diagram { source, drawn }) => match drawn {
+                Ok(scene) => frame.child(picture(source, scene.clone())),
+                Err(why) => frame
+                    .border_color(theme.warning)
+                    .child(div().text_color(theme.warning).child(tr(
+                        "This diagram cannot be drawn",
+                        "이 다이어그램은 그릴 수 없습니다",
+                    )))
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .text_sm()
+                            .child(why.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_sm()
+                            .child(source.clone()),
+                    ),
+            },
+            _ => frame
+                .text_color(theme.muted_foreground)
+                .child(tr("Writing a diagram…", "다이어그램 작성 중…")),
+        }
+    }
+}
+
+/// The Scene at its own size. Where there is less room it shrinks to fit, down to a size that can
+/// still be read, and then scrolls sideways.
+fn picture(source: &str, scene: Arc<Scene>) -> impl IntoElement {
+    const SMALLEST: f32 = 0.7;
+    let (width, height) = (scene.width as f32, scene.height as f32);
+    let mut fitted = div().w_full().max_w(px(width)).min_w(px(width * SMALLEST));
+    fitted.style().aspect_ratio = Some(width / height);
+    let mut scroll = div()
+        .id(("diagram", gpui_kit::hash(&source)))
+        .w_full()
+        .overflow_x_scroll();
+    // A wheel that goes up or down keeps scrolling the conversation.
+    scroll.style().restrict_scroll_to_axis = Some(true);
+    scroll.child(
+        fitted.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| paint(&scene, bounds, window, cx),
+            )
+            .size_full(),
+        ),
+    )
+}
+
+fn run(len: usize, font: Font, color: Hsla) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn themed(color: Color, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match color {
+        Color::Background => theme.background,
+        Color::Foreground => theme.foreground,
+        Color::Muted => theme.muted_foreground,
+        Color::MutedBackground => theme.muted,
+        Color::Border => theme.border.blend(theme.muted_foreground.opacity(0.35)),
+        Color::Primary => theme.primary,
+        Color::PrimaryForeground => theme.primary_foreground,
+        Color::Note => theme.accent.blend(theme.yellow.opacity(0.18)),
+        Color::Rgb(value) => rgb(value).into(),
+    }
+}
+
+fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let scale = f64::from(f32::from(bounds.size.width)) / scene.width;
+    let length = |value: f64| px((value * scale) as f32);
+    let place = |(x, y): (f64, f64)| bounds.origin + point(length(x), length(y));
+    let family = cx.theme().font_family.clone();
+    for mark in &scene.marks {
+        match mark {
+            Mark::Path {
+                commands,
+                fill,
+                stroke,
+            } => {
+                let trace = |mut path: PathBuilder| {
+                    for command in commands {
+                        match *command {
+                            Command::Move(to) => path.move_to(place(to)),
+                            Command::Line(to) => path.line_to(place(to)),
+                            Command::Quad { control, to } => {
+                                path.curve_to(place(to), place(control))
+                            }
+                            Command::Cubic {
+                                control1,
+                                control2,
+                                to,
+                            } => path.cubic_bezier_to(place(to), place(control1), place(control2)),
+                            Command::Arc {
+                                radii,
+                                large,
+                                sweep,
+                                to,
+                            } => path.arc_to(
+                                point(length(radii.0), length(radii.1)),
+                                px(0.),
+                                large,
+                                sweep,
+                                place(to),
+                            ),
+                            Command::Close => path.close(),
+                        }
+                    }
+                    path.build()
+                };
+                if let Some(fill) = fill
+                    && let Ok(path) = trace(PathBuilder::fill())
+                {
+                    window.paint_path(path, themed(*fill, cx));
+                }
+                if let Some(stroke) = stroke {
+                    let mut path = PathBuilder::stroke(length(stroke.width));
+                    if stroke.dashed {
+                        path = path.dash_array(&[px(4.), px(3.)]);
+                    }
+                    if let Ok(path) = trace(path) {
+                        window.paint_path(path, themed(stroke.color, cx));
+                    }
+                }
+            }
+            Mark::Text {
+                at,
+                text,
+                size,
+                color,
+                align,
+            } => {
+                let size = length(*size);
+                let run = run(text.len(), font(family.clone()), themed(*color, cx));
+                let line = window
+                    .text_system()
+                    .shape_line(text.clone().into(), size, &[run], None);
+                let line_height = size * 1.5;
+                let mut origin = place(*at);
+                origin.y -= line_height / 2.;
+                if *align == Align::Center {
+                    origin.x -= line.width / 2.;
+                }
+                // A glyph that cannot be painted leaves the rest of the diagram to be.
+                if let Err(error) =
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                {
+                    eprintln!("could not paint a label: {error}");
+                }
+            }
+        }
+    }
+}

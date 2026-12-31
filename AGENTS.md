@@ -2,6 +2,8 @@
 
 - `src/lib.rs` holds what does not depend on GPUI. `tests/` tests it.
 - `src/main.rs` and the modules it declares are the UI.
+- `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
+  Scene. `src/diagram_view.rs` only paints Scenes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and
   for checking the screen. `cargo test` builds it, `cargo test --test conversation` alone does not.
