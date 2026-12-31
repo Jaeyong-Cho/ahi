@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use ahi::config::Agent;
 use ahi::conversation::{Item, Status};
 use ahi::language::tr;
 use ahi::registry::{Registry, SessionId};
@@ -15,12 +16,15 @@ use gpui_kit::*;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::spaces_view::listen;
 use crate::tool_call_view::ToolCallView;
 
 pub struct SessionView {
     /// Holds the Session: its conversation and its Agent.
     registry: Entity<Registry>,
     id: SessionId,
+    /// That of `config.toml`, to start again for a restored Session. `None` when it has it no more.
+    agent: Option<Agent>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -38,6 +42,7 @@ impl SessionView {
     pub fn new(
         registry: Entity<Registry>,
         id: SessionId,
+        agent: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -70,6 +75,7 @@ impl SessionView {
         Self {
             registry,
             id,
+            agent,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -91,12 +97,26 @@ impl SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        let Some(connection) = &session.connection else {
-            return;
-        };
         if text.trim().is_empty() || session.conversation.status() == Status::Working {
             return;
         }
+        // The Agent of a restored Session starts with the first prompt for it.
+        if session.resumable() {
+            let Some(agent) = &self.agent else {
+                return;
+            };
+            let resumed = self.registry.update(cx, |registry, cx| {
+                cx.notify();
+                registry.resume(self.id, agent)
+            });
+            if let Some(events) = resumed {
+                listen(self.registry.clone(), self.id, events, cx);
+            }
+        }
+        let session = self.registry.read(cx).session(self.id);
+        let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
+            return;
+        };
         connection.prompt(text.to_string());
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
@@ -186,6 +206,18 @@ impl Render for SessionView {
         let placeholder: SharedString =
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.conversation.status() == Status::Working;
+        let read_only = (session.connection.is_none()
+            && !(session.resumable() && self.agent.is_some()))
+        .then(|| match &self.agent {
+            Some(_) => tr(
+                format!("Read only: {name} cannot continue this Session."),
+                format!("읽기 전용: {name}은(는) 이 Session을 이어갈 수 없습니다."),
+            ),
+            None => tr(
+                format!("Read only: config.toml has no Agent named {name}."),
+                format!("읽기 전용: config.toml에 {name} Agent가 없습니다."),
+            ),
+        });
         let items: Vec<AnyElement> = session
             .conversation
             .items()
@@ -230,6 +262,14 @@ impl Render for SessionView {
                         )
                     }),
             )
-            .child(self.composer.clone())
+            .map(|this| match read_only {
+                Some(why) => this.child(
+                    div()
+                        .p_4()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(why),
+                ),
+                None => this.child(self.composer.clone()),
+            })
     }
 }

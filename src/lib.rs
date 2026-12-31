@@ -8,6 +8,7 @@ pub mod guidance;
 pub mod language;
 pub mod registry;
 pub mod search_path;
+pub mod store;
 pub mod update;
 
 /// For a program that is run on Windows: no console flashes up.

@@ -154,3 +154,15 @@ fn reads_what_to_tell_the_user_about_an_agent() {
         })
     );
 }
+
+#[test]
+fn the_directory_of_ahi_is_that_of_the_platform() {
+    let (variable, name) = if cfg!(windows) {
+        ("APPDATA", "ahi")
+    } else {
+        ("HOME", ".ahi")
+    };
+    let base = std::path::PathBuf::from(std::env::var_os(variable).unwrap());
+
+    assert_eq!(ahi::config::directory(), Some(base.join(name)));
+}
