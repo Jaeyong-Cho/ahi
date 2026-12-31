@@ -85,6 +85,11 @@ impl Composer {
             .update(cx, |prompt, cx| prompt.focus(window, cx));
     }
 
+    pub fn is_empty(&self, cx: &App) -> bool {
+        let prompt = self.prompt.read(cx);
+        prompt.value().is_empty() && !prompt.is_composing()
+    }
+
     pub fn set_placeholder(
         &mut self,
         placeholder: SharedString,

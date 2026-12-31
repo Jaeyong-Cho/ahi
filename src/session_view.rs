@@ -1,6 +1,7 @@
 //! A Session on screen: its conversation and the composer under it.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ahi::config::Agent;
 use ahi::conversation::{Item, Status};
@@ -8,6 +9,7 @@ use ahi::language::tr;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
     ActiveTheme as _,
+    input::IndentInline,
     text::{MarkdownExtensions, TextView, TextViewStyle},
     v_flex,
 };
@@ -16,6 +18,7 @@ use gpui_kit::*;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::permission_view::PermissionView;
 use crate::spaces_view::listen;
 use crate::tool_call_view::ToolCallView;
 
@@ -35,6 +38,12 @@ pub struct SessionView {
     chosen: HashMap<String, bool>,
     /// Set by a tool call that the user opens or closes.
     toggled: bool,
+    /// Held by the permission card that the keys answer.
+    permission_focus: FocusHandle,
+    /// The permission request that the keys answer, as last drawn.
+    keyed: Option<u64>,
+    /// Set to scroll that card into view.
+    reveal: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -82,6 +91,9 @@ impl SessionView {
             diagrams: Diagrams::new(cx),
             chosen: HashMap::new(),
             toggled: false,
+            permission_focus: cx.focus_handle(),
+            keyed: None,
+            reveal: false,
             _subscriptions: subscriptions,
         }
     }
@@ -97,7 +109,7 @@ impl SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        if text.trim().is_empty() || session.conversation.status() == Status::Working {
+        if text.trim().is_empty() || session.conversation.status() != Status::Done {
             return;
         }
         // The Agent of a restored Session starts with the first prompt for it.
@@ -126,9 +138,50 @@ impl SessionView {
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
             && let Some(connection) = &session.connection
-            && session.conversation.status() == Status::Working
+            && session.conversation.status() != Status::Done
         {
             connection.cancel();
+        }
+    }
+
+    /// Puts the keys on the permission request that waits, from a prompt with nothing typed.
+    fn focus_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self
+            .registry
+            .read(cx)
+            .session(self.id)
+            .is_some_and(|session| session.conversation.pending_permission().is_some());
+        if pending && self.composer.read(cx).is_empty(cx) {
+            self.permission_focus.focus(window, cx);
+            self.reveal = true;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Whether the user sees what the card at `index` asks: all of it, or from its top when it does
+    /// not fit. Otherwise scrolls it there, so that the next key press can answer.
+    fn see_card(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let view = self.scroll.bounds();
+        let seen = self.scroll.bounds_for_item(index).is_some_and(|card| {
+            let top = card.top() + self.scroll.offset().y;
+            top >= view.top() - px(1.)
+                && (top + card.size.height <= view.bottom() + px(1.)
+                    // The conversation's padding, above the first card.
+                    || top <= view.top() + px(16.))
+        });
+        if !seen {
+            self.reveal = true;
+            cx.notify();
+        }
+        seen
+    }
+
+    fn answer(&self, request: u64, choice: &str, cx: &App) {
+        if let Some(session) = self.registry.read(cx).session(self.id)
+            && let Some(connection) = &session.connection
+        {
+            connection.answer(request, choice.to_string());
         }
     }
 
@@ -180,6 +233,29 @@ impl SessionView {
                 }
                 .into_any_element()
             }
+            Item::Permission(permission) => {
+                let request = permission.id;
+                let keyed = self
+                    .registry
+                    .read(cx)
+                    .session(self.id)
+                    .and_then(|session| session.conversation.pending_permission())
+                    .is_some_and(|pending| pending.id == request);
+                let view = cx.entity();
+                let entity = view.clone();
+                PermissionView {
+                    permission: permission.clone(),
+                    focus: keyed.then(|| self.permission_focus.clone()),
+                    on_choose: Rc::new(move |choice, _, cx| {
+                        view.read(cx).answer(request, choice, cx)
+                    }),
+                    seen: Box::new(move |_, cx| {
+                        entity.update(cx, |this, cx| this.see_card(index, cx))
+                    }),
+                    on_cancel: Box::new(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                }
+                .into_any_element()
+            }
             Item::Error(why) => v_flex()
                 .px_3()
                 .py_2()
@@ -214,6 +290,25 @@ impl Render for SessionView {
         let placeholder: SharedString =
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.conversation.status() == Status::Working;
+        let pending = session.conversation.pending_permission().map(|p| p.id);
+        // The next card takes the keys over.
+        if std::mem::replace(&mut self.keyed, pending) != pending
+            && self.permission_focus.is_focused(window)
+        {
+            self.reveal = true;
+        }
+        let reveal = std::mem::take(&mut self.reveal)
+            .then(|| {
+                session
+                    .conversation
+                    .items()
+                    .iter()
+                    .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
+            })
+            .flatten();
+        // The card that had the keys is closed: the prompt takes them back.
+        let answered = session.conversation.pending_permission().is_none()
+            && self.permission_focus.is_focused(window);
         let read_only = (session.connection.is_none()
             && !(session.resumable() && self.agent.is_some()))
         .then(|| match &self.agent {
@@ -234,12 +329,19 @@ impl Render for SessionView {
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
         self.composer.update(cx, |composer, cx| {
-            composer.set_placeholder(placeholder, window, cx)
+            composer.set_placeholder(placeholder, window, cx);
+            if answered {
+                composer.focus(window, cx);
+            }
         });
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         // A tool call that opens or closes stays where it is instead: the offset still is that of
         // the layout before it, which was at the end.
-        if std::mem::take(&mut self.toggled) {
+        if let Some(index) = reveal {
+            self.following = false;
+            // The least it takes to show all of the card, or its top when it does not fit.
+            self.scroll.scroll_to_item(index);
+        } else if std::mem::take(&mut self.toggled) {
             self.following = false;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
@@ -251,6 +353,9 @@ impl Render for SessionView {
         v_flex()
             .flex_1()
             .min_h_0()
+            .capture_action(
+                cx.listener(|this, _: &IndentInline, window, cx| this.focus_permission(window, cx)),
+            )
             .child(
                 v_flex()
                     .id("conversation")
