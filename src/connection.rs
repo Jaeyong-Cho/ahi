@@ -8,8 +8,8 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
-    SessionUpdate,
+    ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest, PromptRequest,
+    SessionNotification, SessionUpdate,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -17,6 +17,7 @@ use agent_client_protocol::{
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
+use crate::guidance::{Guidance, Need};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -33,6 +34,8 @@ pub enum Event {
     TurnEnded,
     /// The turn, or the Agent itself, failed.
     Failed(String),
+    /// The user has to do something about that failure.
+    Needs(Guidance),
 }
 
 /// A running Agent. Dropping it kills the process.
@@ -69,16 +72,20 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
     let directory = directory.to_path_buf();
     let sender = events.clone();
+    let agent = agent.clone();
     let thread = thread::spawn(move || {
         let work = async {
-            let Err(error) = run(process, directory, &queued, &sender).await else {
+            let mut started = false;
+            let outcome = run(&agent, process, directory, &queued, &sender, &mut started);
+            let Err(error) = outcome.await else {
                 return;
             };
-            let why = describe(&error);
-            let _ = sender.try_send(Event::Failed(why.clone()));
+            // An Agent that never had a session is not set up.
+            let need = need(&error).or((!started).then_some(Need::Setup));
+            report(&sender, &agent, describe(&error), need);
             // Whatever is sent to a dead Agent fails the same way.
             while queued.recv().await.is_ok() {
-                let _ = sender.try_send(Event::Failed(why.clone()));
+                report(&sender, &agent, describe(&error), need);
             }
         };
         smol::block_on(smol::future::or(work, async {
@@ -94,10 +101,12 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
 }
 
 async fn run(
+    agent: &Agent,
     process: AcpAgent,
     directory: PathBuf,
     prompts: &Receiver<String>,
     events: &Sender<Event>,
+    started: &mut bool,
 ) -> Result<(), Error> {
     Client
         .v1()
@@ -132,6 +141,7 @@ async fn run(
                 .block_task()
                 .await?
                 .session_id;
+            *started = true;
             loop {
                 let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
                 // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
@@ -149,15 +159,31 @@ async fn run(
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task()
                     .await;
-                let _ = events.try_send(match turn {
-                    Ok(_) => Event::TurnEnded,
+                match turn {
+                    Ok(_) => {
+                        let _ = events.try_send(Event::TurnEnded);
+                    }
                     // Returned, it becomes the exit status of an Agent that failed.
                     Err(error) if is_incoming_transport_closed(&error) => return Err(error),
-                    Err(error) => Event::Failed(describe(&error)),
-                });
+                    Err(error) => report(events, agent, describe(&error), need(&error)),
+                }
             }
         })
         .await
+}
+
+fn need(error: &Error) -> Option<Need> {
+    (error.code == ErrorCode::AuthRequired).then_some(Need::Login)
+}
+
+fn report(events: &Sender<Event>, agent: &Agent, why: String, need: Option<Need>) {
+    let _ = events.try_send(Event::Failed(why));
+    if let Some(need) = need {
+        let _ = events.try_send(Event::Needs(Guidance {
+            need,
+            agent: agent.clone(),
+        }));
+    }
 }
 
 /// The error without the JSON around it.

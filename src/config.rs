@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use toml_edit::{DocumentMut, Item, value};
 
-use crate::language::Language;
+use crate::language::{Language, tr};
 
 /// `~/.hai`, or `%APPDATA%\hai` on Windows. `None` when the OS has no such place.
 pub fn directory() -> Option<PathBuf> {
@@ -26,6 +26,30 @@ pub struct Agent {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// What to tell the user when the Agent does not start.
+    #[serde(default)]
+    pub setup: Option<Hint>,
+    /// What to tell the user when the Agent wants them to sign in.
+    #[serde(default)]
+    pub login: Option<Hint>,
+}
+
+/// A Markdown text of `config.toml`: one for both languages, or `{ en = "…", ko = "…" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Hint {
+    Same(String),
+    Each { en: String, ko: String },
+}
+
+impl Hint {
+    /// In the current language.
+    pub fn text(&self) -> &str {
+        match self {
+            Hint::Same(text) => text,
+            Hint::Each { en, ko } => tr(en, ko),
+        }
+    }
 }
 
 impl Agent {
@@ -36,6 +60,22 @@ impl Agent {
             // Windows finds no `npx` without the extension.
             command: if cfg!(windows) { "npx.cmd" } else { "npx" }.into(),
             args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
+            setup: Some(Hint::Each {
+                en: "Claude Code needs Node.js 22 or later. Install it from \
+                     <https://nodejs.org>, then restart hai."
+                    .into(),
+                ko: "Claude Code를 실행하려면 Node.js 22 이상이 필요합니다. \
+                     <https://nodejs.org>에서 설치한 뒤 hai를 다시 시작하세요."
+                    .into(),
+            }),
+            login: Some(Hint::Each {
+                en: "Sign in to Claude Code, then send your message again. In a terminal, run:\n\n\
+                     ```sh\nnpx @agentclientprotocol/claude-agent-acp --cli auth login\n```"
+                    .into(),
+                ko: "Claude Code에 로그인한 뒤 메시지를 다시 보내세요. 터미널에서 다음을 실행하세요.\n\n\
+                     ```sh\nnpx @agentclientprotocol/claude-agent-acp --cli auth login\n```"
+                    .into(),
+            }),
         }
     }
 }

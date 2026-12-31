@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use hai::config::{Agent, Config, save_language};
+use hai::config::{Agent, Config, Hint, save_language};
 use hai::language::Language;
 
 #[test]
@@ -92,6 +92,8 @@ fn reads_the_agents_in_their_order() {
             name: "Gemini".into(),
             command: "gemini".into(),
             args: vec!["--acp".into()],
+            setup: None,
+            login: None,
         }
     );
     assert!(config.problems.is_empty());
@@ -106,6 +108,7 @@ fn claude_code_is_the_agent_when_none_is_listed() {
             config.agents[0].args,
             ["-y", "@agentclientprotocol/claude-agent-acp"]
         );
+        assert!(config.agents[0].setup.is_some() && config.agents[0].login.is_some());
         assert!(config.problems.is_empty(), "{:?}", config.problems);
     }
 }
@@ -133,4 +136,21 @@ fn does_not_start_another_agent_in_place_of_unreadable_ones() {
         assert!(config.agents.is_empty(), "{text:?}: {:?}", config.agents);
         assert_eq!(config.problems.len(), 1, "{text:?}: {:?}", config.problems);
     }
+}
+
+#[test]
+fn reads_what_to_tell_the_user_about_an_agent() {
+    let config = load(&format!(
+        "{CODEX}setup = \"install codex\"\nlogin = {{ en = \"sign in\", ko = \"로그인\" }}\n"
+    ));
+
+    let agent = &config.agents[0];
+    assert_eq!(agent.setup, Some(Hint::Same("install codex".into())));
+    assert_eq!(
+        agent.login,
+        Some(Hint::Each {
+            en: "sign in".into(),
+            ko: "로그인".into()
+        })
+    );
 }

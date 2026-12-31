@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hai::config::Agent;
+use hai::config::{Agent, Config, Hint};
 use hai::connection::{self, Connection, Event};
 use hai::conversation::{Conversation, Item, Status};
+use hai::guidance::{Guidance, Need};
 use smol::channel::Receiver;
 
 struct Session {
@@ -33,6 +34,8 @@ fn fake(dir: &Path, scenario: &str) -> Agent {
         name: "Fake".into(),
         command: program.to_str().unwrap().into(),
         args: vec![file.to_str().unwrap().into()],
+        setup: None,
+        login: None,
     }
 }
 
@@ -139,13 +142,15 @@ fn each_turn_has_its_own_reply() {
     );
 }
 
-/// The error that ends the items, after a prompt to a Session that cannot answer it.
+/// The last error, after a prompt to a Session that cannot answer it.
 fn failure(session: &mut Session) -> String {
     session.prompt_and_finish("hi");
-    match session.conversation.items().last() {
-        Some(Item::Error(why)) => why.clone(),
-        _ => panic!("no error, at {:?}", session.conversation.items()),
-    }
+    let items = session.conversation.items();
+    let error = items.iter().rev().find_map(|item| match item {
+        Item::Error(why) => Some(why.clone()),
+        _ => None,
+    });
+    error.unwrap_or_else(|| panic!("no error, at {items:?}"))
 }
 
 #[test]
@@ -185,11 +190,13 @@ fn a_command_that_does_not_exist_is_an_error() {
         name: "Missing".into(),
         command: "hai-no-such-agent".into(),
         args: Vec::new(),
+        setup: None,
+        login: None,
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
     assert!(failure(&mut session).contains("No such file"));
-    assert_eq!(session.conversation.items().len(), 2);
+    session.until(|c| c.items().len() == 3);
 }
 
 #[test]
@@ -223,6 +230,99 @@ fn the_session_runs_in_the_directory() {
     assert_eq!(session.conversation.items()[1], reply(&directory, true));
 }
 
+/// What the user is told to do, after the items of a Session.
+fn guidance(session: &Session) -> &Guidance {
+    let items = session.conversation.items();
+    match items.last() {
+        Some(Item::Guidance(guidance)) => guidance,
+        _ => panic!("no guidance, at {items:?}"),
+    }
+}
+
+#[test]
+fn an_agent_that_asks_for_a_login_says_how_to_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent {
+        login: Some(Hint::Same("run `fake login`".into())),
+        ..fake(dir.path(), r#"["auth_required"]"#)
+    };
+    let mut session = Session::of(agent, dir);
+
+    for turn in 1..=2 {
+        session.prompt_and_finish("hi");
+        // The guidance follows its error.
+        session.until(|c| c.items().len() == 3 * turn);
+        assert_eq!(guidance(&session).need, Need::Login);
+        assert_eq!(guidance(&session).text(), "run `fake login`");
+    }
+    assert_eq!(session.conversation.status(), Status::Done);
+}
+
+#[test]
+fn an_agent_that_does_not_start_says_how_to_set_it_up() {
+    let agent = Agent {
+        name: "Missing".into(),
+        command: "hai-no-such-agent".into(),
+        args: Vec::new(),
+        setup: Some(Hint::Same("install it".into())),
+        login: None,
+    };
+    let mut session = Session::of(agent, tempfile::tempdir().unwrap());
+
+    // Without a prompt: the app starts its Agent when it opens.
+    session.until(|c| c.items().len() == 2);
+    assert_eq!(guidance(&session).need, Need::Setup);
+    assert_eq!(guidance(&session).text(), "install it");
+
+    // A later prompt is answered with both again, each once.
+    session.prompt_and_finish("hi");
+    session.until(|c| c.items().len() == 5);
+    assert_eq!(guidance(&session).need, Need::Setup);
+}
+
+#[test]
+fn an_agent_without_hints_is_guided_by_its_name_and_command() {
+    let agent = Agent {
+        name: "Missing".into(),
+        command: "hai-no-such-agent".into(),
+        args: Vec::new(),
+        setup: None,
+        login: None,
+    };
+    let text = |need| {
+        Guidance {
+            need,
+            agent: agent.clone(),
+        }
+        .text()
+    };
+
+    assert!(text(Need::Setup).contains("`hai-no-such-agent`"));
+    assert!(text(Need::Setup).contains("config.toml"));
+    assert!(text(Need::Login).contains("Missing"));
+}
+
+#[test]
+fn an_agent_needs_only_an_entry_in_config_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake(dir.path(), r#"[{"reply": "I am another Agent."}]"#);
+    let file = dir.path().join("config.toml");
+    let entry = format!(
+        "[[agents]]\nname = \"Other\"\ncommand = '{}'\nargs = ['{}']\n",
+        fake.command, fake.args[0]
+    );
+    std::fs::write(&file, entry).unwrap();
+    let agent = Config::load(&file).agents.remove(0);
+    let mut session = Session::of(agent, dir);
+
+    session.prompt_and_finish("hi");
+
+    assert_eq!(
+        session.conversation.items()[1],
+        reply("I am another Agent.", true)
+    );
+}
+
 #[cfg(unix)]
 mod process {
     use super::*;
@@ -252,6 +352,8 @@ mod process {
             name: "Broken".into(),
             command: "sh".into(),
             args: vec!["-c".into(), "echo no such package >&2; exit 2".into()],
+            setup: None,
+            login: None,
         };
         let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -259,6 +361,8 @@ mod process {
 
         assert!(why.contains("exit status: 2"), "{why}");
         assert!(why.contains("no such package"), "{why}");
+        session.until(|c| matches!(c.items().last(), Some(Item::Guidance(_))));
+        assert_eq!(guidance(&session).need, Need::Setup);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! connection. Independent of GPUI.
 
 use crate::connection::Event;
+use crate::guidance::Guidance;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -11,6 +12,8 @@ pub enum Item {
     Reply { text: String, ended: bool },
     /// Why a turn, or the Agent itself, failed, in the words of whoever reported it.
     Error(String),
+    /// What the user has to do about the error before it.
+    Guidance(Guidance),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +75,18 @@ impl Conversation {
                 }
                 let error = Item::Error(why);
                 // A dead Agent reports the same thing for its death and for a prompt it never got.
-                if self.items.last() != Some(&error) {
+                let last = self
+                    .items
+                    .iter()
+                    .rfind(|item| !matches!(item, Item::Guidance(_)));
+                if last != Some(&error) {
                     self.items.push(error);
+                }
+            }
+            Event::Needs(guidance) => {
+                let guidance = Item::Guidance(guidance);
+                if self.items.last() != Some(&guidance) {
+                    self.items.push(guidance);
                 }
             }
         }
