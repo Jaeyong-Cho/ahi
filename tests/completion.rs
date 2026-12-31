@@ -63,6 +63,18 @@ fn candidates_that_start_with_the_query_come_first() {
 }
 
 #[test]
+fn a_name_typed_in_full_comes_before_those_that_start_with_it() {
+    assert_eq!(
+        completion::matches("PR", &["pr-comments", "pr"]),
+        ["pr", "pr-comments"]
+    );
+    assert_eq!(
+        completion::matches("main.rs", &["app/main.rs", "main.rs"]),
+        ["main.rs", "app/main.rs"]
+    );
+}
+
+#[test]
 fn a_choice_replaces_the_word() {
     let accept = |prompt: &str, choice: &str| {
         let (text, cursor) = at(prompt);
