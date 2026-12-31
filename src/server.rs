@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,7 +37,8 @@ enum Input {
 
 struct Window {
     messages: Sender<Message>,
-    /// Whether it said hello, and so has a snapshot to apply changes to.
+    /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
+    /// them. A client that only commands the Server says none, and is no window.
     greeted: bool,
 }
 
@@ -352,11 +354,19 @@ impl Server {
     }
 
     fn record(&mut self, session: SessionId, event: Event) {
-        self.registry.apply(session, event.clone());
+        let needs_you = self.registry.apply(session, event.clone());
         self.broadcast(|_| Message::Event {
             session,
             event: event.clone(),
         });
+        // A window that got the event notifies of it itself.
+        if needs_you && !self.windows.values().any(|window| window.greeted) {
+            // In the language that `config.toml` now says.
+            self.config();
+            if let Some((title, body)) = self.registry.needs_you_notice(session) {
+                notify(&title, &body);
+            }
+        }
     }
 
     fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
@@ -376,4 +386,29 @@ impl Server {
             }
         }
     }
+}
+
+/// Has the system's notifier show `title` and `body`. They are its arguments, never part of the
+/// script.
+fn notify(title: &str, body: &str) {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut osascript = Command::new("osascript");
+        for line in [
+            "on run argv",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "end run",
+        ] {
+            osascript.args(["-e", line]);
+        }
+        osascript
+    } else {
+        Command::new("notify-send")
+    };
+    command.args(["--", title, body]);
+    // Waited for elsewhere: the loop takes every client and Agent.
+    thread::spawn(move || match command.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("the notifier failed: {status}"),
+        Err(error) => eprintln!("could not notify: {error}"),
+    });
 }
