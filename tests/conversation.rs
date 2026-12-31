@@ -249,7 +249,9 @@ fn a_dying_agent_ends_the_reply_with_an_error() {
         );
         assert_eq!(items.len(), 3, "exit {status}: {items:?}");
         if status != 0 {
-            let why = format!("exit status: {status}");
+            // What Rust calls an exit status differs between platforms.
+            let kind = if cfg!(windows) { "code" } else { "status" };
+            let why = format!("exit {kind}: {status}");
             assert!(
                 matches!(&items[2], Item::Error(error) if error.contains(&why)),
                 "{items:?}"
@@ -273,7 +275,12 @@ fn a_command_that_does_not_exist_is_an_error() {
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
-    assert!(failure(&mut session).contains("No such file"));
+    // In the words of the system, which differ between platforms.
+    let why = std::process::Command::new("ahi-no-such-agent")
+        .spawn()
+        .unwrap_err()
+        .to_string();
+    assert!(failure(&mut session).contains(&why));
     session.until(|c| c.items().len() == 3);
 }
 
