@@ -266,6 +266,7 @@ dependencies = [
  "agent-client-protocol",
  "dirs 6.0.0",
  "embed-resource",
+ "glob",
  "gpui-kit",
  "ignore",
  "markdown",

@@ -1,15 +1,18 @@
 //! Below the title bar: the sidebar of Spaces and Sessions, and the Session that it selected.
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
+use ahi::machines::{self, Machine};
 use ahi::protocol::{Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
@@ -27,17 +30,18 @@ use smol::channel::{self, Receiver, Sender};
 use crate::session_view::SessionView;
 use crate::update_button::{restart, warning};
 
-/// The machine of a Server that is not this one.
-struct Remote {
-    host: String,
-    /// Where the user types the directory of a new Space, as no folder picker shows those of
-    /// another machine.
-    path: Entity<InputState>,
-}
-
 pub struct SpacesView {
-    /// `None` when the Server is that of this computer.
-    remote: Option<Remote>,
+    /// The machine of the Server. `None` is this computer.
+    machine: Option<Machine>,
+    /// Those that can be attached to beside this computer.
+    machines: Vec<Machine>,
+    /// Where the user types the directory of a new Space on another machine, as no folder picker
+    /// shows those of one.
+    path: Entity<InputState>,
+    /// Detaches from the Server when dropped or taken, with what listens to it.
+    attachment: Option<Attachment>,
+    /// Reaching the Server. Dropped for one that another machine was chosen over.
+    attaching: Option<Task<()>>,
     /// The window's copy of what the Server holds.
     registry: Entity<Registry>,
     /// To the Server.
@@ -52,12 +56,21 @@ pub struct SpacesView {
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
+}
+
+/// What holds a window to a Server.
+struct Attachment {
+    /// Shared with the app, which closes it as it quits: closing the window releases the views
+    /// before that.
+    client: Rc<RefCell<Option<Client>>>,
+    _listening: Task<()>,
+    _quit: Subscription,
 }
 
 impl SpacesView {
-    /// Attaches to the Server, of `host` if there is one, and shows the Space of the current
-    /// directory.
+    /// Attaches to the Server of `host`, or else of the machine chosen last, and shows the Space
+    /// of the current directory.
     pub fn new(
         config: Config,
         host: Option<String>,
@@ -65,8 +78,18 @@ impl SpacesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let problems: Vec<String> = config.shown_problems().collect();
+        // Over `ssh`, which Windows has no socket to carry through.
+        let machines = match std::env::home_dir() {
+            Some(home) if cfg!(unix) => machines::list(&home, &config),
+            _ => Vec::new(),
+        };
+        let chosen = |name: &str| machines.iter().find(|m| m.name == name).cloned();
+        let machine = match &host {
+            Some(host) => Some(chosen(host).unwrap_or_else(|| Machine::of(host.clone()))),
+            None => config.machine.as_deref().and_then(chosen),
+        };
         let registry = cx.new(|_| Registry::default());
-        let subscription = cx.observe(&registry, |_, _, cx| cx.notify());
+        let observed = cx.observe(&registry, |_, _, cx| cx.notify());
         let (view, handle) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
             cx.activate(true);
@@ -83,22 +106,22 @@ impl SpacesView {
                 });
             });
         });
-        let remote = host.map(|host| {
-            let path = cx.new(|cx| InputState::new(window, cx));
-            cx.subscribe(&path, |this, path, event, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    let typed = path.read(cx).value();
-                    let directory = PathBuf::from(typed.trim());
-                    if !directory.as_os_str().is_empty() {
-                        this.send(Request::AddSpace { directory });
-                    }
+        let path = cx.new(|cx| InputState::new(window, cx));
+        let typed = cx.subscribe(&path, |this, path, event, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let typed = path.read(cx).value();
+                let directory = PathBuf::from(typed.trim());
+                if !directory.as_os_str().is_empty() {
+                    this.send(Request::AddSpace { directory });
                 }
-            })
-            .detach();
-            Remote { host, path }
+            }
         });
-        let this = Self {
-            remote,
+        let mut this = Self {
+            machine,
+            machines,
+            path,
+            attachment: None,
+            attaching: None,
             registry,
             // Nobody takes from it, until the Server is there.
             requests: channel::unbounded().0,
@@ -108,22 +131,60 @@ impl SpacesView {
             connecting: true,
             views: HashMap::new(),
             selected: None,
-            _subscription: subscription,
+            _subscriptions: [observed, typed],
         };
         this.attach(window, cx);
         this
     }
 
+    /// Leaves the Server for that of `machine`, and remembers the choice. The Agents go on where
+    /// they are. Nothing of the Server before stays.
+    fn switch(&mut self, machine: Option<Machine>, window: &mut Window, cx: &mut Context<Self>) {
+        // The same one again only when it is lost.
+        if machine == self.machine && (self.connecting || !self.requests.is_closed()) {
+            return;
+        }
+        if let Some(file) = crate::config_file()
+            && let Err(error) =
+                config::save_machine(&file, machine.as_ref().map(|m| m.name.as_str()))
+        {
+            eprintln!("could not save {}: {error}", file.display());
+        }
+        // Closing waits for what was sent to be on its way.
+        if let Some(client) = self
+            .attachment
+            .take()
+            .and_then(|attachment| attachment.client.take())
+        {
+            cx.background_spawn(async move { client.close() }).detach();
+        }
+        self.machine = machine;
+        self.requests = channel::unbounded().0;
+        self.registry.update(cx, |registry, cx| {
+            *registry = Registry::default();
+            cx.notify();
+        });
+        self.agents.clear();
+        self.problems.clear();
+        self.mismatch = None;
+        self.connecting = true;
+        self.views.clear();
+        self.selected = None;
+        self.path
+            .update(cx, |path, cx| path.set_value("", window, cx));
+        self.attach(window, cx);
+        cx.notify();
+    }
+
     /// Reaches the Server without holding up the window, as `ssh` may take long.
-    fn attach(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = self.host().map(str::to_owned);
-        let connected = cx.background_spawn(async move { connect(host.as_deref()) });
-        cx.spawn_in(window, async move |this, cx| {
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let machine = self.machine.clone();
+        let connected = cx.background_spawn(async move { connect(machine.as_ref()) });
+        self.attaching = Some(cx.spawn_in(window, async move |this, cx| {
             let connected = connected.await;
             // Fails only once the window is gone.
             let _ = this.update_in(cx, |this, window, cx| this.attached(connected, window, cx));
-        })
-        .detach();
+        }));
     }
 
     fn attached(
@@ -143,8 +204,13 @@ impl SpacesView {
                     self.report(problem, cx);
                 }
                 let host = self.host().map(str::to_owned);
-                listen(client.messages(), self.requests.clone(), host, window, cx);
-                close_on_quit(client, cx);
+                let listening = listen(client.messages(), self.requests.clone(), host, window, cx);
+                let client = Rc::new(RefCell::new(Some(client)));
+                self.attachment = Some(Attachment {
+                    _quit: close_on_quit(client.clone(), cx),
+                    _listening: listening,
+                    client,
+                });
                 self.registry.update(cx, |registry, cx| {
                     *registry = Registry::mirror(snapshot.spaces);
                     cx.notify();
@@ -159,7 +225,7 @@ impl SpacesView {
             },
         }
         // The current directory is one of this computer.
-        match self.remote.is_none().then(std::env::current_dir) {
+        match self.machine.is_none().then(std::env::current_dir) {
             // An app opened from Finder runs in `/`, which is no project.
             Some(Ok(directory)) if directory.parent().is_some() => {
                 self.add_space(directory, window, cx)
@@ -175,13 +241,13 @@ impl SpacesView {
 
     /// The machine of the Server, unless it is this one.
     pub fn host(&self) -> Option<&str> {
-        self.remote.as_ref().map(|remote| remote.host.as_str())
+        self.machine.as_ref().map(|machine| machine.host.as_str())
     }
 
     /// How many Sessions a restart of the app would stop: those with a turn open in the Server of
     /// this computer, attached to or not.
     pub fn working(&self, cx: &App) -> usize {
-        if self.remote.is_some() {
+        if self.machine.is_some() {
             return 0;
         }
         match &self.mismatch {
@@ -252,12 +318,9 @@ impl SpacesView {
                 directory,
                 yours: true,
             } => {
-                if let Some(remote) = &self.remote {
-                    // Kept until now, to be mended when it names no directory.
-                    remote
-                        .path
-                        .update(cx, |path, cx| path.set_value("", window, cx));
-                }
+                // Kept until now, to be mended when it names no directory.
+                self.path
+                    .update(cx, |path, cx| path.set_value("", window, cx));
                 self.add_space(directory, window, cx)
             }
             Change::SessionOpened {
@@ -325,7 +388,7 @@ impl SpacesView {
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
             let space = registry.read(cx).space_of(id);
             let directory = space
-                .filter(|_| self.remote.is_none())
+                .filter(|_| self.machine.is_none())
                 .map(|space| space.directory.clone());
             cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
         });
@@ -352,15 +415,16 @@ impl SpacesView {
             .border_color(cx.theme().border)
             .p_2()
             .gap_3()
+            .children(self.machine_list(cx))
             .children(spaces)
-            .child(match &self.remote {
-                Some(remote) => v_flex()
+            .child(match self.host() {
+                Some(host) => v_flex()
                     .gap_1()
                     .child(div().text_xs().child(tr(
-                        format!("Add Space: a path on {}", remote.host),
-                        format!("Space 추가: {}의 경로", remote.host),
+                        format!("Add Space: a path on {host}"),
+                        format!("Space 추가: {host}의 경로"),
                     )))
-                    .child(Input::new(&remote.path).small().disabled(unattached))
+                    .child(Input::new(&self.path).small().disabled(unattached))
                     .into_any_element(),
                 None => Button::new("add-space")
                     .ghost()
@@ -371,6 +435,49 @@ impl SpacesView {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx)))
                     .into_any_element(),
             })
+    }
+
+    /// This computer and the others, when there are others.
+    fn machine_list(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.machines.is_empty() && self.machine.is_none() {
+            return None;
+        }
+        // One that `--connect` named is listed while it is attached to.
+        let unlisted = self
+            .machine
+            .as_ref()
+            .filter(|machine| !self.machines.contains(machine));
+        let machines = std::iter::once(None)
+            .chain(unlisted.map(Some))
+            .chain(self.machines.iter().map(Some));
+        let rows =
+            machines.enumerate().map(|(index, machine)| {
+                let name: SharedString = match machine {
+                    Some(machine) => machine.name.clone().into(),
+                    None => tr("This computer", "이 컴퓨터").into(),
+                };
+                let machine = machine.cloned();
+                Button::new(("machine", index))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .selected(machine == self.machine)
+                    .accessibility_label(name.clone())
+                    .child(div().w_full().truncate().child(name))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch(machine.clone(), window, cx)
+                    }))
+            });
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tr("Machines", "머신")),
+                )
+                .children(rows),
+        )
     }
 
     fn space(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
@@ -440,10 +547,10 @@ impl SpacesView {
     }
 }
 
-/// Attaches to the Server of `host`, or to that of this computer, which is started unless it runs.
-fn connect(host: Option<&str>) -> io::Result<(Client, Snapshot)> {
-    if let Some(host) = host {
-        return client::remote(host);
+/// Attaches to the Server of `machine`, or to that of this computer, which is started unless it runs.
+fn connect(machine: Option<&Machine>) -> io::Result<(Client, Snapshot)> {
+    if let Some(machine) = machine {
+        return client::remote(machine);
     }
     let directory = config::directory().ok_or_else(|| io::Error::other(crate::no_home()))?;
     let mut server = Command::new(std::env::current_exe()?);
@@ -457,7 +564,7 @@ fn listen(
     host: Option<String>,
     window: &mut Window,
     cx: &mut Context<SpacesView>,
-) {
+) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         while let Ok(message) = messages.recv().await {
             let followed = this.update_in(cx, |this, window, cx| {
@@ -496,21 +603,17 @@ fn listen(
             this.report(stopped, cx);
         });
     })
-    .detach();
 }
 
 /// Detaches when the app quits, with all that was sent on its way. A Server in this process saves
-/// and ends the Agents. The app holds this, not a view: closing the window releases the views
-/// before the app quits.
-fn close_on_quit(client: Client, cx: &mut App) {
-    let mut client = Some(client);
+/// and ends the Agents.
+fn close_on_quit(client: Rc<RefCell<Option<Client>>>, cx: &mut App) -> Subscription {
     cx.on_app_quit(move |_| {
         if let Some(client) = client.take() {
             client.close();
         }
         async {}
     })
-    .detach();
 }
 
 /// The OS notification that a Session needs the user.
