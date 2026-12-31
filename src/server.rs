@@ -5,7 +5,7 @@
 //! Everything that happens goes through one channel that one loop takes from, so that the snapshot
 //! a window gets and the changes after it neither lose nor repeat anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,11 +120,21 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     fs::remove_file(socket)
 }
 
+/// What one Session sent to another, as long as no turn of the latter started with it.
+struct Letter {
+    /// As `ahi` names the Session.
+    from: String,
+    text: String,
+}
+
 struct Server {
     directory: PathBuf,
     registry: Registry,
     /// What went wrong that belongs to no Session, for every window that attaches.
     problems: Vec<String>,
+    /// By the Session they are for, the oldest first. Only one with a turn open has any, and they
+    /// end with the Server.
+    inboxes: HashMap<SessionId, VecDeque<Letter>>,
     clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
@@ -142,6 +152,7 @@ async fn serve(
         directory,
         registry,
         problems,
+        inboxes: HashMap::new(),
         clients: HashMap::new(),
         inputs,
     };
@@ -253,6 +264,7 @@ impl Server {
                 title,
                 directory,
             } => self.start_child(client, &parent, &task, agent, title, directory),
+            Request::Send { from, to, text } => self.send(client, from, &to, text),
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
@@ -303,11 +315,7 @@ impl Server {
         directory: Option<PathBuf>,
     ) {
         let Some(parent) = self.registry.keyed(parent) else {
-            let why = tr(
-                format!("There is no Session {parent}."),
-                format!("{parent} Session이 없습니다."),
-            );
-            return self.tell(client, Message::Refused(why));
+            return self.tell(client, Message::Refused(no_session(parent)));
         };
         let name = agent.unwrap_or_else(|| parent.agent.clone());
         let directory = directory.unwrap_or_else(|| parent.directory.clone());
@@ -325,6 +333,48 @@ impl Server {
         self.prompt(client, id, task);
         let session = self.registry.key(id).expect("just opened").to_owned();
         self.tell(client, Message::Started { session });
+    }
+
+    fn send(&mut self, client: ClientId, from: String, to: &str, text: String) {
+        if self.registry.keyed(&from).is_none() {
+            return self.tell(client, Message::Refused(no_session(&from)));
+        }
+        let Some(receiver) = self.registry.keyed(to) else {
+            return self.tell(client, Message::Refused(no_session(to)));
+        };
+        let (id, queued) = (receiver.id, receiver.conversation.status() != Status::Done);
+        let letter = Letter { from, text };
+        if queued {
+            self.inboxes.entry(id).or_default().push_back(letter);
+        } else if !self.prompt(client, id, &self.wrapped(&letter)) {
+            let why = tr(
+                format!("The Session {to} takes no prompt."),
+                format!("{to} Session은 프롬프트를 받을 수 없습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        }
+        self.tell(client, Message::Sent { queued });
+    }
+
+    /// The prompt that delivers `letter`, which tells the Agent who says it.
+    fn wrapped(&self, letter: &Letter) -> String {
+        let Letter { from, text } = letter;
+        let sender = self.registry.keyed(from);
+        let title = sender.and_then(|session| session.title()).unwrap_or("");
+        format!("<ahi from=\"{from} {title}\">{text}</ahi>")
+    }
+
+    /// Starts a turn of `id` with the oldest letter for it.
+    fn deliver(&mut self, id: SessionId) {
+        let Some(letter) = self.inboxes.get(&id).and_then(VecDeque::front) else {
+            return;
+        };
+        let text = self.wrapped(letter);
+        if self.start_turn(id, &text)
+            && let Some(inbox) = self.inboxes.get_mut(&id)
+        {
+            inbox.pop_front();
+        }
     }
 
     /// One turn at a time. The Agent of a restored Session starts with the first prompt for it.
@@ -345,6 +395,11 @@ impl Server {
                 self.forward(id, events);
             }
         }
+        self.start_turn(id, text)
+    }
+
+    /// Prompts the Agent of `id`, which has no turn open. Whether it has one to prompt.
+    fn start_turn(&mut self, id: SessionId, text: &str) -> bool {
         let session = self.registry.session(id);
         let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
             return false;
@@ -405,6 +460,11 @@ impl Server {
     }
 
     fn record(&mut self, session: SessionId, event: Event) {
+        let open = |registry: &Registry| {
+            let session = registry.session(session);
+            session.is_some_and(|session| session.conversation.status() != Status::Done)
+        };
+        let was_open = open(&self.registry);
         let needs_you = self.registry.apply(session, event.clone());
         self.broadcast(|_| Message::Event {
             session,
@@ -417,6 +477,10 @@ impl Server {
             if let Some((title, body)) = self.registry.needs_you_notice(session) {
                 notify(&title, &body);
             }
+        }
+        // However the turn ended.
+        if was_open && !open(&self.registry) {
+            self.deliver(session);
         }
     }
 
@@ -437,6 +501,13 @@ impl Server {
             }
         }
     }
+}
+
+fn no_session(key: &str) -> String {
+    tr(
+        format!("There is no Session {key}."),
+        format!("{key} Session이 없습니다."),
+    )
 }
 
 fn not_a_directory(directory: &Path) -> String {

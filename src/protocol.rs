@@ -56,6 +56,14 @@ pub enum Request {
         /// Absolute. `None` is that of the Parent.
         directory: Option<PathBuf>,
     },
+    /// `ahi send`, which the Agent of the Session `from` runs: `to` is prompted with `text`, after
+    /// the turn it has open and what else was sent to it. Answered with [`Message::Sent`], or why
+    /// not.
+    Send {
+        from: String,
+        to: String,
+        text: String,
+    },
     /// Saves, ends every Agent and exits.
     Stop,
 }
@@ -97,8 +105,13 @@ pub enum Message {
     Started {
         session: String,
     },
-    /// Why the directory of an [`Request::AddSpace`] of this window made no Space, or why a
-    /// [`Request::Start`] made no Session.
+    /// The Server took the text of a [`Request::Send`] of this client.
+    Sent {
+        /// Whether it waits for a turn of the Session to end.
+        queued: bool,
+    },
+    /// Why the directory of an [`Request::AddSpace`] of this window made no Space, why a
+    /// [`Request::Start`] made no Session, or why a [`Request::Send`] was not taken.
     Refused(String),
 }
 

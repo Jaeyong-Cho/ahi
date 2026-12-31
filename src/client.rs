@@ -146,17 +146,17 @@ pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
     client.greet()
 }
 
-/// Says `request`, a [`Request::Start`], to the Server that runs for `directory`, and returns the
-/// Child Session that it started.
+/// Says `request`, a [`Request::Start`] or [`Request::Send`], to the Server that runs for
+/// `directory`, and returns its [`Message::Started`] or [`Message::Sent`].
 #[cfg(unix)]
-pub fn start_child(directory: &Path, request: Request) -> io::Result<String> {
+pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
     let no_server = || io::Error::other(tr("no Server runs", "실행 중인 Server가 없습니다"));
     // No hello, as it is no window.
     let client = unix::attach(directory)?.ok_or_else(no_server)?;
     client.send(request);
     loop {
         match client.messages.recv_blocking() {
-            Ok(Message::Started { session }) => return Ok(session),
+            Ok(answer @ (Message::Started { .. } | Message::Sent { .. })) => return Ok(answer),
             Ok(Message::Refused(why) | Message::Problem(why)) => {
                 return Err(io::Error::other(why));
             }

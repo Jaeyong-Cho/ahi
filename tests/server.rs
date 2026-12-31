@@ -820,3 +820,125 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
     }
     assert_eq!(window.sessions().count(), 1);
 }
+
+/// Lets an Agent start a Child that is prompted with the id of its Parent, and returns both, each
+/// with its id as `ahi` knows it.
+fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2] {
+    let parent = window.open_session(home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| !s.conversation.items().is_empty() && done(s));
+    let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+    let child_key = printed["session"].as_str().unwrap().to_owned();
+    let Item::User(parent_key) = &window.items(child)[0] else {
+        panic!("{:?}", window.items(child))
+    };
+    [(parent, parent_key.clone()), (child, child_key)]
+}
+
+/// Starts the Child of [`parent_and_child`].
+const START: &str = r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}"#;
+
+#[test]
+fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child, which reports after its Parent is done.
+    home.play(r#"[{"wait": 1000}, {"ahi": ["send", "$PROMPT", "all done"]}]"#);
+
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    assert_eq!(window.reply_of(child), "{\"queued\":false}\n");
+    let printed: serde_json::Value = match &window.items(parent)[2] {
+        Item::Reply { text, .. } => serde_json::from_str(text).unwrap(),
+        item => panic!("{item:?}"),
+    };
+    let from = printed["session"].as_str().unwrap();
+    let title = window.session(child).title().unwrap();
+    assert_eq!(window.items(parent)[1], user("go"));
+    assert_eq!(
+        window.items(parent)[3],
+        user(&format!("<ahi from=\"{from} {title}\">all done</ahi>"))
+    );
+}
+
+impl Home {
+    /// What `ahi send` prints when the Session `from` runs it.
+    fn send(&self, from: &str, to: &str, text: &str) -> String {
+        let mut command = self.command(&["send", to, text]);
+        let output = command.env("AHI_SESSION", from).output().unwrap();
+        let printed = [output.stdout, output.stderr].concat();
+        String::from_utf8(printed).unwrap()
+    }
+}
+
+#[test]
+fn ahi_send_to_a_busy_session_is_queued_for_the_turns_after() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["end", [{{"wait": 1000}}]]}},
+            {{"when": ["fail", [{{"wait": 1000}}, {{"fail": "boom"}}]]}},
+            {{"when": ["cancel", [{{"wait": 60000}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
+    let title = window
+        .sessions()
+        .nth(1)
+        .unwrap()
+        .title()
+        .unwrap()
+        .to_owned();
+    let wrapped = |text: &str| user(&format!("<ahi from=\"{from} {title}\">{text}</ahi>"));
+    let queued = "{\"queued\":true}\n";
+
+    for turn in ["end", "fail", "cancel"] {
+        let before = window.items(parent).len();
+        window.prompt(parent, turn);
+        window.until(parent, |s| s.conversation.status() == Status::Working);
+        assert_eq!(home.send(&from, &to, "one"), queued);
+        assert_eq!(home.send(&from, &to, "two"), queued);
+        if turn == "cancel" {
+            window.client.send(Request::Cancel { session: parent });
+        }
+        window.until(parent, |s| {
+            s.conversation.items()[before..].contains(&wrapped("two")) && done(s)
+        });
+
+        // Each a turn of its own, in the order sent.
+        let said: Vec<&Item> = window.items(parent)[before..]
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .collect();
+        assert_eq!(said, [&user(turn), &wrapped("one"), &wrapped("two")]);
+    }
+}
+
+#[test]
+fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let [(_, parent), (_, child)] = parent_and_child(&mut window, &home);
+
+    assert!(home.send(&child, "nobody", "hi").contains("nobody"));
+    assert!(home.send("nobody", &parent, "hi").contains("nobody"));
+    assert!(
+        home.send(&child, &parent, " ")
+            .contains("ahi send <session>")
+    );
+    // Restored, and their Agent cannot load what it had.
+    home.stop();
+    let window = home.window();
+    let said = home.send(&child, &parent, "hi");
+
+    assert!(said.contains(&parent) && !said.contains("queued"), "{said}");
+    assert!(window.sessions().all(|s| s.conversation.items().len() <= 2));
+}
