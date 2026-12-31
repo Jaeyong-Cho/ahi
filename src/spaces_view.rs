@@ -35,7 +35,7 @@ pub struct SpacesView {
     problems: Vec<String>,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
-    _subscriptions: [Subscription; 2],
+    _subscription: Subscription,
 }
 
 impl SpacesView {
@@ -46,23 +46,11 @@ impl SpacesView {
             None => Default::default(),
         };
         let registry = cx.new(|_| restored);
-        let subscriptions = [
-            cx.observe(&registry, |this, _, cx| {
-                this.save_later(cx);
-                cx.notify();
-            }),
-            // Quitting drops no view, and no Agent may outlive the app.
-            cx.on_app_quit(|this, cx| {
-                this.registry.update(cx, |registry, _| {
-                    // Nothing is left to show them in.
-                    for problem in registry.save() {
-                        eprintln!("could not save: {problem}");
-                    }
-                    registry.disconnect();
-                });
-                async {}
-            }),
-        ];
+        let subscription = cx.observe(&registry, |this, _, cx| {
+            this.save_later(cx);
+            cx.notify();
+        });
+        save_on_quit(registry.clone(), cx);
         let (view, handle) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
             cx.activate(true);
@@ -89,7 +77,7 @@ impl SpacesView {
                 .collect(),
             views: HashMap::new(),
             selected: None,
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         };
         match std::env::current_dir() {
             // An app opened from Finder runs in `/`, which is no project.
@@ -180,7 +168,7 @@ impl SpacesView {
         self.saving = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            // Fails only once the window is gone, and quitting has saved by then.
+            // Fails only once the window is gone, and quitting saves then.
             let _ = this.update(cx, |this, cx| {
                 this.saving = false;
                 let problems = this.registry.update(cx, |registry, _| registry.save());
@@ -288,6 +276,22 @@ impl SpacesView {
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
     }
+}
+
+/// Saves and ends the Agents when the app quits. The app holds this, not a view: closing the window
+/// releases the views before the app quits.
+fn save_on_quit(registry: Entity<Registry>, cx: &mut App) {
+    cx.on_app_quit(move |cx| {
+        registry.update(cx, |registry, _| {
+            // Nothing is left to show them in.
+            for problem in registry.save() {
+                eprintln!("could not save: {problem}");
+            }
+            registry.disconnect();
+        });
+        async {}
+    })
+    .detach();
 }
 
 /// Passes what the Agent of the Session says to the Registry.
