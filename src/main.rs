@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod session_view;
+mod spaces_view;
 mod theme;
 mod tool_call_view;
 mod update_button;
@@ -17,13 +18,13 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use hai::config::{self, Config};
 use hai::language::{Language, tr};
-use session_view::SessionView;
+use spaces_view::SpacesView;
 use update_button::UpdateButton;
 
 actions!(hai, [Quit]);
 
 struct Hai {
-    session: Entity<SessionView>,
+    spaces: Entity<SpacesView>,
     update: Entity<UpdateButton>,
 }
 
@@ -56,7 +57,7 @@ impl Render for Hai {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
-            .child(self.session.clone())
+            .child(self.spaces.clone())
     }
 }
 
@@ -97,10 +98,12 @@ fn main() {
                 app_id: Some("hai".into()),
                 ..TitleBar::window_options()
             };
+            // Windows shows no system notification of an app without one.
+            cx.set_app_identity("io.github.jaeyong-cho.hai", "hai");
             gpui_kit::open_window(options, cx, |window, cx| {
-                let session = cx.new(|cx| SessionView::new(config, window, cx));
+                let spaces = cx.new(|cx| SpacesView::new(config, window, cx));
                 cx.new(|cx| Hai {
-                    session,
+                    spaces,
                     update: cx.new(|cx| UpdateButton::new(window, cx)),
                 })
             })
