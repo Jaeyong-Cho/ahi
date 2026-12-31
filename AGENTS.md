@@ -5,6 +5,8 @@
 - `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
   Scene. `src/diagram_view.rs` only paints Scenes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
+  Blocks that ahi draws: keep them in step with `src/block.rs`.
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
   stored as soon as it derives serde.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and

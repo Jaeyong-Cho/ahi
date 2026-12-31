@@ -10,9 +10,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, LoadSessionRequest,
-    NewSessionRequest, PromptRequest, SessionId, SessionNotification, SessionUpdate,
-    ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
+    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
+    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PromptRequest, SessionId,
+    SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -22,6 +22,7 @@ use smol::channel::{self, Receiver, Sender};
 use crate::config::Agent;
 use crate::conversation::{ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus};
 use crate::guidance::{Guidance, Need};
+use crate::mcp;
 use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
@@ -90,20 +91,27 @@ impl Drop for Connection {
     }
 }
 
-/// Starts `agent` with a new ACP session in `directory`. A failure to start is an event too.
-pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, None)
+/// Starts `agent` with a new ACP session in `directory`, for the Session that `id` names. A
+/// failure to start is an event too.
+pub fn connect(agent: &Agent, directory: &Path, id: &str) -> (Connection, Receiver<Event>) {
+    spawn(agent, directory, id, None)
 }
 
-/// Starts `agent` with the session it knows as `session`. The history it replays is not passed on:
-/// whoever resumes has it already.
-pub fn resume(agent: &Agent, directory: &Path, session: &str) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, Some(session.to_owned()))
+/// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
+/// history it replays is not passed on: whoever resumes has it already.
+pub fn resume(
+    agent: &Agent,
+    directory: &Path,
+    id: &str,
+    session: &str,
+) -> (Connection, Receiver<Event>) {
+    spawn(agent, directory, id, Some(session.to_owned()))
 }
 
 fn spawn(
     agent: &Agent,
     directory: &Path,
+    id: &str,
     resumed: Option<String>,
 ) -> (Connection, Receiver<Event>) {
     let (prompts, queued) = channel::unbounded();
@@ -112,7 +120,8 @@ fn spawn(
     let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
-    let directory = directory.to_path_buf();
+    let directory = directory.to_owned();
+    let servers = mcp_servers(id);
     let sender = events.clone();
     let agent = agent.clone();
     let thread = thread::spawn(move || {
@@ -121,7 +130,7 @@ fn spawn(
             let outcome = run(
                 &agent,
                 process,
-                (directory, resumed),
+                (directory, servers, resumed),
                 &queued,
                 &cancelled,
                 &sender,
@@ -155,7 +164,7 @@ fn spawn(
 async fn run(
     agent: &Agent,
     process: AcpAgent,
-    (directory, resumed): (PathBuf, Option<String>),
+    (directory, servers, resumed): (PathBuf, Vec<McpServer>, Option<String>),
     prompts: &Receiver<String>,
     cancels: &Receiver<()>,
     events: &Sender<Event>,
@@ -231,7 +240,7 @@ async fn run(
             let session = match resumed {
                 None => {
                     connection
-                        .send_request(NewSessionRequest::new(directory))
+                        .send_request(NewSessionRequest::new(directory).mcp_servers(servers))
                         .block_task()
                         .await?
                         .session_id
@@ -242,7 +251,9 @@ async fn run(
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
                     connection
-                        .send_request(LoadSessionRequest::new(id.clone(), directory))
+                        .send_request(
+                            LoadSessionRequest::new(id.clone(), directory).mcp_servers(servers),
+                        )
                         .block_task()
                         .await?;
                     replaying.store(false, Ordering::Relaxed);
@@ -288,6 +299,21 @@ async fn run(
             }
         })
         .await
+}
+
+/// What an Agent is to run for the Session `id`: the MCP mode of this program. Empty when the
+/// system cannot say where this program is, and the Agent then does without it.
+fn mcp_servers(id: &str) -> Vec<McpServer> {
+    std::env::current_exe()
+        .into_iter()
+        .map(|program| {
+            McpServer::Stdio(
+                McpServerStdio::new("ahi", program)
+                    .args(vec![mcp::COMMAND.into()])
+                    .env(vec![EnvVariable::new(mcp::SESSION, id)]),
+            )
+        })
+        .collect()
 }
 
 fn need(error: &Error) -> Option<Need> {

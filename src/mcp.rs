@@ -1,0 +1,53 @@
+//! The MCP server of ahi: `ahi mcp`, which an Agent runs over stdio. Its instructions tell the
+//! Agent how to write Blocks, so that the files of the user's project need not (ADR 0002).
+
+use std::error::Error;
+
+use rmcp::model::ServerConfig;
+use rmcp::transport::stdio;
+use rmcp::{ServerHandler, ServiceExt};
+
+/// What makes the ahi binary this server.
+pub const COMMAND: &str = "mcp";
+
+/// Names the Session that a server is of, in its environment.
+pub const SESSION: &str = "AHI_SESSION";
+
+/// Claude Code keeps 4096 characters of it, and before 2.1.296 only 2048.
+const INSTRUCTIONS: &str = "\
+The user reads your replies in ahi, a desktop app that draws Markdown visually. Explain with short \
+text plus visuals: when you describe a structure, a flow, an interaction, a comparison or numbers, \
+draw it without being asked, and keep the prose around it to a few sentences.
+
+Write the visuals in the reply itself, not in a file:
+
+- Structure, dependencies or a process: a ```mermaid fenced block with a flowchart, such as \
+`flowchart TD`.
+- Calls or messages between parts over time: a ```mermaid fenced block with a sequenceDiagram.
+- Shares of a whole: a ```mermaid fenced block with a pie chart.
+- Numbers to compare, or a trend: a ```mermaid fenced block with an xychart-beta (bar or line).
+- Items compared by several properties: a Markdown table.
+
+Other mermaid diagram types are not drawn. Keep labels short and diagrams small; split a large one \
+into several. A short factual answer needs no visual.
+";
+
+struct Server;
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::default().with_instructions(INSTRUCTIONS)
+    }
+}
+
+/// Serves on stdin and stdout until the Agent closes them.
+pub fn serve() -> Result<(), Box<dyn Error>> {
+    tokio::runtime::Builder::new_current_thread()
+        // For the wait on closing the transport.
+        .enable_time()
+        .build()?
+        .block_on(async {
+            Server.serve(stdio()).await?.waiting().await?;
+            Ok(())
+        })
+}

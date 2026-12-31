@@ -164,7 +164,7 @@ impl Registry {
             Some((&space.directory, session))
         })?;
         let acp = session.acp.as_ref().filter(|_| session.resumable())?;
-        let (connection, events) = connection::resume(agent, space, &acp.id);
+        let (connection, events) = connection::resume(agent, space, &session.key, &acp.id);
         session.connection = Some(connection);
         Some(events)
     }
@@ -190,18 +190,19 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let space = &mut self.spaces[space];
-        let (connection, events) = connection::connect(agent, &space.directory);
         self.opened += 1;
         let id = SessionId(self.opened);
         let now = now();
+        // Unlike the id, never that of an earlier run, or of another window of the app.
+        let key = format!("{now}-{}-{}", std::process::id(), id);
+        let (connection, events) = connection::connect(agent, &space.directory, &key);
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
             conversation: Conversation::default(),
             connection: Some(connection),
             acp: None,
-            // Unlike the id, never that of an earlier run, or of another window of the app.
-            key: format!("{now}-{}-{}", std::process::id(), id),
+            key,
             created: now,
             changed: now,
             unsaved: false,

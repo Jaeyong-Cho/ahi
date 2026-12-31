@@ -149,6 +149,35 @@ fn a_session_goes_on_after_a_restart_without_repeating_the_replayed_history() {
 }
 
 #[test]
+fn a_resumed_session_gets_the_mcp_server_under_the_same_name() {
+    let (dir, space, _) = temp();
+    let agent = fake(dir.path(), r#"[{"load_session": []}, "mcp_servers"]"#);
+    let store = dir.path().join("store");
+    one_session(&store, space.path(), &agent);
+    let mut registry = load(&store);
+    let id = only(&registry);
+
+    let events = registry.resume(id, &agent).unwrap();
+    prompt(&registry, id, "again");
+    finish(&mut registry, id, &events);
+
+    let items = items(&registry);
+    let (Item::Reply { text: before, .. }, Item::Reply { text: after, .. }) =
+        (&items[1], &items[3])
+    else {
+        panic!("{items:?}");
+    };
+    assert_eq!(after, before);
+    let servers: serde_json::Value = serde_json::from_str(after).unwrap();
+    assert_eq!(servers[0]["name"], "ahi");
+    let stored = std::fs::read_dir(store.join("sessions")).unwrap().next();
+    assert_eq!(
+        servers[0]["env"][0]["value"],
+        stored.unwrap().unwrap().file_name().to_str().unwrap()
+    );
+}
+
+#[test]
 fn a_session_of_an_agent_that_cannot_load_is_read_only() {
     let (dir, space, _) = temp();
     let agent = fake(dir.path(), r#"[{"reply": "Hello"}]"#);
