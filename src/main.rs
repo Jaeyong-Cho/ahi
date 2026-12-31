@@ -76,6 +76,36 @@ fn config_file() -> Option<PathBuf> {
     Some(config::directory()?.join("config.toml"))
 }
 
+/// `ahi server`, which a window starts, and `ahi server stop`.
+#[cfg(unix)]
+fn server_command() -> ExitCode {
+    let Some(directory) = config::directory() else {
+        eprintln!("no home directory");
+        return ExitCode::FAILURE;
+    };
+    let done = match std::env::args_os().nth(2) {
+        None => ahi::server::run(directory),
+        Some(arg) if arg == "stop" => ahi::client::stop(&directory),
+        Some(_) => {
+            eprintln!("usage: ahi server [stop]");
+            return ExitCode::FAILURE;
+        }
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn server_command() -> ExitCode {
+    eprintln!("ahi server is not available on this system: the window owns the Sessions");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     // Run by an Agent, not by the user: no window.
     if std::env::args_os()
@@ -94,6 +124,12 @@ fn main() -> ExitCode {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: no other thread has started yet.
         unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "server")
+    {
+        return server_command();
     }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)

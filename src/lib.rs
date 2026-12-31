@@ -1,4 +1,5 @@
 pub mod block;
+pub mod client;
 pub mod completion;
 pub mod config;
 pub mod connection;
@@ -7,8 +8,10 @@ pub mod diff;
 pub mod guidance;
 pub mod language;
 pub mod mcp;
+pub mod protocol;
 pub mod registry;
 pub mod search_path;
+pub mod server;
 pub mod store;
 pub mod update;
 

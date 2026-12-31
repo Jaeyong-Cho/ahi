@@ -60,7 +60,7 @@ impl ToolCall {
 }
 
 /// What changed about the [`ToolCall`] of `id`. `None` keeps what it was.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallUpdate {
     pub id: String,
     pub title: Option<String>,
@@ -157,7 +157,7 @@ pub enum Status {
     Done,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Conversation {
     items: Vec<Item>,
     commands: Vec<Command>,
