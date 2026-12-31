@@ -158,8 +158,8 @@ fn main() -> ExitCode {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let spaces = cx.new(|cx| SpacesView::new(config, window, cx));
                 cx.new(|cx| Ahi {
+                    update: cx.new(|cx| UpdateButton::new(spaces.clone(), window, cx)),
                     spaces,
-                    update: cx.new(|cx| UpdateButton::new(window, cx)),
                 })
             })
             .detach_and_log_err(cx);

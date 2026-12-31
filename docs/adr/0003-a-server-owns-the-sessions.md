@@ -11,4 +11,4 @@ Closing the window ended every Agent, so a long task could not be left to run. `
 
 - On Windows, closing the window still ends the Agents.
 - A window reads `config.toml` for what it shows, and the Server reads it again whenever it starts an Agent. An Agent gets the environment of the window that started the Server, not of the one that is open.
-- A Server outlives the window that started it, so after an update an old one can answer a new window.
+- A Server outlives the window that started it, so after an update an old one can answer a new window. The hello tells the version of each, so the window then offers to restart the Server, and the CLI fails. The hellos and `stop` keep their shape across versions for that, and the Server says in its hello how many Sessions a restart would stop.

@@ -6,11 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ahi::client::{self, Client};
+use ahi::client::{self, Client, Mismatch};
 use ahi::config::{self, Agent, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
-use ahi::protocol::{Request, Snapshot};
+use ahi::protocol::{Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -23,6 +23,7 @@ use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
 use crate::session_view::SessionView;
+use crate::update_button::{restart, warning};
 
 pub struct SpacesView {
     /// The window's copy of what the Server holds.
@@ -33,6 +34,8 @@ pub struct SpacesView {
     agents: Vec<Agent>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
+    /// The Server, when it is of another version and so was not attached to.
+    mismatch: Option<Mismatch>,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
     _subscription: Subscription,
@@ -46,6 +49,7 @@ impl SpacesView {
             .into_iter()
             .map(|problem| format!("config.toml: {problem}"))
             .collect();
+        let mut mismatch = None;
         let (mirror, requests) = match connect() {
             Ok((client, snapshot)) => {
                 let requests = client.requests();
@@ -55,10 +59,13 @@ impl SpacesView {
                 (Registry::mirror(snapshot.spaces), requests)
             }
             Err(error) => {
-                problems.push(tr(
-                    format!("Could not reach the Server: {error}"),
-                    format!("Server에 연결할 수 없습니다: {error}"),
-                ));
+                match error.get_ref().and_then(|e| e.downcast_ref::<Mismatch>()) {
+                    Some(found) => mismatch = Some(found.clone()),
+                    None => problems.push(tr(
+                        format!("Could not reach the Server: {error}"),
+                        format!("Server에 연결할 수 없습니다: {error}"),
+                    )),
+                }
                 // Nobody takes from it.
                 (Registry::default(), channel::unbounded().0)
             }
@@ -86,6 +93,7 @@ impl SpacesView {
             requests,
             agents: config.agents,
             problems,
+            mismatch,
             views: HashMap::new(),
             selected: None,
             _subscription: subscription,
@@ -101,6 +109,39 @@ impl SpacesView {
             Err(error) => this.problems.push(error.to_string()),
         }
         this
+    }
+
+    /// How many Sessions have a turn open in the Server, attached to or not.
+    pub fn working(&self, cx: &App) -> usize {
+        match &self.mismatch {
+            Some(mismatch) => mismatch.working,
+            None => self.registry.read(cx).working(),
+        }
+    }
+
+    /// The offer to restart a Server of another version.
+    fn offer_restart(&self, mismatch: &Mismatch, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let server = &mismatch.version;
+        v_flex()
+            .items_start()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .child(tr(
+                format!("The Server is ahi {server}, and this window is ahi {VERSION}. Restart the Server to go on."),
+                format!("Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. 계속하려면 Server를 다시 시작하세요."),
+            ))
+            .children(
+                warning(mismatch.working)
+                    .map(|warning| div().text_color(cx.theme().danger).child(warning)),
+            )
+            .child(
+                Button::new("restart-server")
+                    .primary()
+                    .small()
+                    .label(tr("Restart Server", "Server 다시 시작"))
+                    .on_click(|_, _, cx| restart(None, cx)),
+            )
     }
 
     /// Shows the last Session of the Space of `directory`, which is added, and given a Session,
@@ -401,7 +442,12 @@ impl Render for SpacesView {
                             .text_color(cx.theme().danger)
                             .child(problem.clone())
                     }))
-                    .when(view.is_none(), |this| {
+                    .children(
+                        self.mismatch
+                            .as_ref()
+                            .map(|mismatch| self.offer_restart(mismatch, cx)),
+                    )
+                    .when(view.is_none() && self.mismatch.is_none(), |this| {
                         this.child(
                             div()
                                 .p_4()

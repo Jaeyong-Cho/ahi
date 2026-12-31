@@ -1,4 +1,5 @@
 //! The button that installs a newer release and restarts into it, and what is said when that fails.
+//! And the restart of the Server, so that the one that answers is of the app's version.
 
 use std::io;
 use std::path::PathBuf;
@@ -15,6 +16,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::spaces_view::SpacesView;
+
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Where the update to a newer release stands.
@@ -29,8 +32,47 @@ enum Update {
 
 pub struct UpdateButton {
     update: Update,
+    /// Knows what a restart would end.
+    spaces: Entity<SpacesView>,
     /// Replaced, and so dropped, when the window is activated again.
     check: Task<()>,
+}
+
+/// What restarting the Server would end, to be said before it is done.
+pub fn warning(working: usize) -> Option<SharedString> {
+    (working > 0).then(|| {
+        tr(
+            format!("Working Sessions: {working}. Restarting stops their turns."),
+            format!("작업 중인 Session이 {working}개 있습니다. 다시 시작하면 작업이 끊깁니다."),
+        )
+        .into()
+    })
+}
+
+/// Ends the Server, and with it every Agent, and restarts the app, from `path` when a release was
+/// installed there. The app then starts a Server of its own version.
+pub fn restart(path: Option<PathBuf>, cx: &mut App) {
+    let stopped = cx.background_spawn(async {
+        // Elsewhere the Server is in this process, and ends with it.
+        #[cfg(unix)]
+        if let Some(directory) = ahi::config::directory() {
+            ahi::client::stop(&directory)?;
+        }
+        io::Result::Ok(())
+    });
+    cx.spawn(async move |cx| {
+        // The restarted app offers to restart a Server that is still there.
+        if let Err(error) = stopped.await {
+            eprintln!("{}: {error}", tr("Server restart", "Server 다시 시작"));
+        }
+        cx.update(|cx| {
+            if let Some(path) = path {
+                cx.set_restart_path(path);
+            }
+            cx.restart();
+        });
+    })
+    .detach();
 }
 
 /// Checks now and then at every interval, until dropped.
@@ -49,7 +91,7 @@ fn check(cx: &Context<UpdateButton>) -> Task<()> {
 }
 
 impl UpdateButton {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(spaces: Entity<SpacesView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check = check(cx);
@@ -58,6 +100,7 @@ impl UpdateButton {
         .detach();
         Self {
             update: Update::None,
+            spaces,
             check: check(cx),
         }
     }
@@ -119,25 +162,24 @@ impl Render for UpdateButton {
                 button
                     .label(tr("Restart", "다시 시작"))
                     .tooltip(tr("Restart into the new version", "새 버전으로 다시 시작"))
-                    .on_click(move |_, _, cx| {
-                        cx.set_restart_path(path.clone());
-                        cx.restart();
-                    })
+                    .on_click(move |_, _, cx| restart(Some(path.clone()), cx))
             }
         };
-        let failure = match &self.update {
-            Update::Available(_, Some(error)) => Some(error),
-            _ => None,
-        };
-        row.child(div().occlude().child(button))
-            .children(failure.map(|error| {
-                let said: SharedString = tr(
+        let said: Option<SharedString> = match &self.update {
+            Update::Available(_, Some(error)) => Some(
+                tr(
                     format!("The update could not be installed: {error}"),
                     format!("업데이트를 설치하지 못했습니다: {error}"),
                 )
-                .into();
+                .into(),
+            ),
+            Update::Installed(_) => warning(self.spaces.read(cx).working(cx)),
+            _ => None,
+        };
+        row.child(div().occlude().child(button))
+            .children(said.map(|said| {
                 div()
-                    .id("update-problem")
+                    .id("update-note")
                     .occlude()
                     .max_w(px(480.))
                     .truncate()
