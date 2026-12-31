@@ -1,16 +1,16 @@
 //! The one place that speaks ACP: it runs the process of an Agent, passes it the prompts and turns
 //! what it says into [`Event`]s. Independent of GPUI.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
-    PromptRequest, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
-    ToolKind as AcpToolKind,
+    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest, McpServer,
+    McpServerStdio, NewSessionRequest, PromptRequest, SessionNotification, SessionUpdate,
+    ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -20,6 +20,7 @@ use smol::channel::{self, Receiver, Sender};
 use crate::config::Agent;
 use crate::conversation::{ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus};
 use crate::guidance::{Guidance, Need};
+use crate::mcp;
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -85,15 +86,16 @@ impl Drop for Connection {
     }
 }
 
-/// Starts `agent` with a new ACP session in `directory`. A failure to start is an event too.
-pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>) {
+/// Starts `agent` with a new ACP session in `directory`, for the Session that `id` names. A
+/// failure to start is an event too.
+pub fn connect(agent: &Agent, directory: &Path, id: &str) -> (Connection, Receiver<Event>) {
     let (prompts, queued) = channel::unbounded();
     let (events, received) = channel::unbounded();
     let (cancels, cancelled) = channel::unbounded();
     let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
-    let directory = directory.to_path_buf();
+    let session = NewSessionRequest::new(directory).mcp_servers(mcp_servers(id));
     let sender = events.clone();
     let agent = agent.clone();
     let thread = thread::spawn(move || {
@@ -102,7 +104,7 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
             let outcome = run(
                 &agent,
                 process,
-                directory,
+                session,
                 &queued,
                 &cancelled,
                 &sender,
@@ -136,7 +138,7 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
 async fn run(
     agent: &Agent,
     process: AcpAgent,
-    directory: PathBuf,
+    session: NewSessionRequest,
     prompts: &Receiver<String>,
     cancels: &Receiver<()>,
     events: &Sender<Event>,
@@ -196,7 +198,7 @@ async fn run(
                 .block_task()
                 .await?;
             let session = connection
-                .send_request(NewSessionRequest::new(directory))
+                .send_request(session)
                 .block_task()
                 .await?
                 .session_id;
@@ -235,6 +237,21 @@ async fn run(
             }
         })
         .await
+}
+
+/// What an Agent is to run for the Session `id`: the MCP mode of this program. Empty when the
+/// system cannot say where this program is, and the Agent then does without it.
+fn mcp_servers(id: &str) -> Vec<McpServer> {
+    std::env::current_exe()
+        .into_iter()
+        .map(|program| {
+            McpServer::Stdio(
+                McpServerStdio::new("ahi", program)
+                    .args(vec![mcp::COMMAND.into()])
+                    .env(vec![EnvVariable::new(mcp::SESSION, id)]),
+            )
+        })
+        .collect()
 }
 
 fn need(error: &Error) -> Option<Need> {

@@ -36,6 +36,8 @@ enum Step {
     Cwd,
     /// Replies with the process id.
     Pid,
+    /// Replies with the MCP servers of the session, as ACP writes them.
+    McpServers,
 }
 
 fn main() -> Result<()> {
@@ -44,6 +46,7 @@ fn main() -> Result<()> {
     let steps: Vec<Step> = serde_json::from_str(&text).expect("a list of steps");
 
     let directory = Arc::new(Mutex::new(PathBuf::new()));
+    let servers = Arc::new(Mutex::new(String::new()));
     let commands: Vec<AvailableCommand> = steps
         .iter()
         .filter_map(|step| match step {
@@ -69,8 +72,10 @@ fn main() -> Result<()> {
             .on_receive_request(
                 {
                     let directory = directory.clone();
+                    let servers = servers.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
+                        *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         responder.respond(NewSessionResponse::new("session"))?;
                         if commands.is_empty() {
                             return Ok(());
@@ -93,6 +98,7 @@ fn main() -> Result<()> {
                     while cancelled.try_recv().is_ok() {}
                     let cancelled = cancelled.clone();
                     let directory = directory.lock().unwrap().display().to_string();
+                    let servers = servers.lock().unwrap().clone();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
                         let update = |update: SessionUpdate| {
@@ -137,6 +143,7 @@ fn main() -> Result<()> {
                                 }
                                 Step::Cwd => reply(directory.clone())?,
                                 Step::Pid => reply(std::process::id().to_string())?,
+                                Step::McpServers => reply(servers.clone())?,
                             }
                         }
                         responder.respond(PromptResponse::new(StopReason::EndTurn))

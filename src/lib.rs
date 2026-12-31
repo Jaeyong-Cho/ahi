@@ -6,6 +6,7 @@ pub mod conversation;
 pub mod diff;
 pub mod guidance;
 pub mod language;
+pub mod mcp;
 pub mod registry;
 pub mod search_path;
 pub mod update;

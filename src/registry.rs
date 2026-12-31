@@ -74,9 +74,9 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let space = &mut self.spaces[space];
-        let (connection, events) = connection::connect(agent, &space.directory);
         self.opened += 1;
         let id = SessionId(self.opened);
+        let (connection, events) = connection::connect(agent, &space.directory, &id.to_string());
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
