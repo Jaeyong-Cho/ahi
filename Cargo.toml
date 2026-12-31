@@ -22,6 +22,9 @@ sys-locale = "0.3"
 # Reads config.toml, and writes it keeping what the user wrote there.
 toml_edit = { version = "0.25", features = ["serde"] }
 
+[build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 # `examples/fake_agent.rs` is the Agent side.
 agent-client-protocol = { version = "5.10", features = ["stdio"] }

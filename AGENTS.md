@@ -36,3 +36,22 @@ END
   `-AppleLanguages '(ko-KR)'` set the system language.
 - Never publish a build with this feature: any program of the user could control it. CI builds
   without it.
+
+## Branches and releases
+
+`develop` is the default branch, where work is integrated. Run `git config core.hooksPath .githooks`
+once in a clone to turn the hooks on. Tickets follow the global ticket gate.
+
+| Rule | Enforced by |
+| --- | --- |
+| Work in a worktree of your own: `git worktree add .claude/worktrees/<name> -b feat/<name> develop` (or `fix/`, `refactor/`, `perf/`, `test/`, `docs/`, `chore/`, `ci/`). The main checkout stays on `develop` and only merges. | `.githooks/commit-msg` refuses commits there and on other branches. |
+| Every commit names its started ticket in a `Ticket: <uuid>` trailer. | `.githooks/commit-msg`. CI runs `scripts/ticket-gate.sh history`. |
+| Build in the worktree's own `target`, with `--release`. It starts with the compiled dependencies of the main checkout. Never share a target directory between checkouts: they get the binary of each other. | `.githooks/post-checkout` copies them. |
+| Merge the work branch into `develop` from the main checkout, after `cargo test --release --locked` passes. | Your judgment. |
+| Its worktree and branch go once merged. | `.githooks/post-merge` removes a clean, merged one. |
+
+### Release
+
+Raise the version in `Cargo.toml`, merge that into `develop`, then `git push origin develop:release`.
+CI builds the assets and publishes them as `v<version>`. The update button runs the install script of
+that tag.
