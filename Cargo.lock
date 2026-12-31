@@ -3409,6 +3409,7 @@ dependencies = [
  "gpui-kit",
  "serde",
  "serde_json",
+ "similar",
  "smol",
  "sys-locale",
  "tempfile",

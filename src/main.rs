@@ -3,6 +3,7 @@
 
 mod session_view;
 mod theme;
+mod tool_call_view;
 mod update_button;
 
 use std::path::PathBuf;

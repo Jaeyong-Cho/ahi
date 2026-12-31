@@ -1,16 +1,88 @@
 //! What one Session holds: the items of its conversation, changed only by the [`Event`]s of its
 //! connection. Independent of GPUI.
 
+use std::path::PathBuf;
+
 use crate::connection::Event;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     /// What the user sent.
     User(String),
-    /// The Markdown the Agent wrote in one turn. It grows until `ended`.
-    Reply { text: String, ended: bool },
+    /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
+    Reply {
+        text: String,
+        ended: bool,
+    },
+    ToolCall(ToolCall),
     /// Why a turn, or the Agent itself, failed, in the words of whoever reported it.
     Error(String),
+}
+
+/// A tool the Agent used, as far as it has reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub title: String,
+    pub kind: ToolKind,
+    pub status: ToolStatus,
+    pub content: Vec<ToolContent>,
+}
+
+impl ToolCall {
+    /// Whether it shows in full until the user folds it: what changed, what failed and what runs
+    /// in a terminal. The rest is one line.
+    pub fn expands_by_default(&self) -> bool {
+        self.status == ToolStatus::Failed
+            || self
+                .content
+                .iter()
+                .any(|c| matches!(c, ToolContent::Diff { .. } | ToolContent::Terminal(_)))
+    }
+}
+
+/// What changed about the [`ToolCall`] of `id`. `None` keeps what it was.
+#[derive(Debug)]
+pub struct ToolCallUpdate {
+    pub id: String,
+    pub title: Option<String>,
+    pub kind: Option<ToolKind>,
+    pub status: Option<ToolStatus>,
+    pub content: Option<Vec<ToolContent>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolContent {
+    Text(String),
+    /// A change of the file at `path`. `old` is `None` for a new file.
+    Diff {
+        path: PathBuf,
+        old: Option<String>,
+        new: String,
+    },
+    /// The id of a terminal that shows the output.
+    Terminal(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +95,8 @@ pub enum Status {
 #[derive(Debug, Default)]
 pub struct Conversation {
     items: Vec<Item>,
+    /// A turn is open from its prompt until its end or failure.
+    working: bool,
 }
 
 impl Conversation {
@@ -30,17 +104,20 @@ impl Conversation {
         &self.items
     }
 
-    /// A turn is open while its prompt has no answer yet or its Reply has not ended.
     pub fn status(&self) -> Status {
-        match self.items.last() {
-            Some(Item::User(_) | Item::Reply { ended: false, .. }) => Status::Working,
-            _ => Status::Done,
+        if self.working {
+            Status::Working
+        } else {
+            Status::Done
         }
     }
 
     pub fn apply(&mut self, event: Event) {
         match event {
-            Event::Prompted(text) => self.items.push(Item::User(text)),
+            Event::Prompted(text) => {
+                self.working = true;
+                self.items.push(Item::User(text));
+            }
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),
                 _ => self.items.push(Item::Reply {
@@ -48,28 +125,32 @@ impl Conversation {
                     ended: false,
                 }),
             },
-            // What the Agent writes next is apart from what it wrote before the tool call. Markdown
-            // would otherwise read the two as one line, and miss a heading that starts the second.
-            Event::ToolCalled => {
-                if let Some(Item::Reply { text, ended: false }) = self.items.last_mut()
-                    && !text.ends_with("\n\n")
-                {
-                    text.push_str("\n\n");
+            Event::ToolCalled(call) => match self.tool_call(&call.id) {
+                Some(known) => *known = call,
+                None => {
+                    self.end_reply();
+                    self.items.push(Item::ToolCall(call));
+                }
+            },
+            Event::ToolCallUpdated(update) => {
+                if let Some(call) = self.tool_call(&update.id) {
+                    call.title = update
+                        .title
+                        .unwrap_or_else(|| std::mem::take(&mut call.title));
+                    call.kind = update.kind.unwrap_or(call.kind);
+                    call.status = update.status.unwrap_or(call.status);
+                    if let Some(content) = update.content {
+                        call.content = content;
+                    }
                 }
             }
-            Event::TurnEnded => match self.items.last_mut() {
-                Some(Item::Reply { ended, .. }) => *ended = true,
-                // The Agent ended its turn without a word.
-                Some(Item::User(_)) => self.items.push(Item::Reply {
-                    text: String::new(),
-                    ended: true,
-                }),
-                _ => {}
-            },
+            Event::TurnEnded => {
+                self.working = false;
+                self.end_reply();
+            }
             Event::Failed(why) => {
-                if let Some(Item::Reply { ended, .. }) = self.items.last_mut() {
-                    *ended = true;
-                }
+                self.working = false;
+                self.end_reply();
                 let error = Item::Error(why);
                 // A dead Agent reports the same thing for its death and for a prompt it never got.
                 if self.items.last() != Some(&error) {
@@ -77,5 +158,18 @@ impl Conversation {
                 }
             }
         }
+    }
+
+    fn end_reply(&mut self) {
+        if let Some(Item::Reply { ended, .. }) = self.items.last_mut() {
+            *ended = true;
+        }
+    }
+
+    fn tool_call(&mut self, id: &str) -> Option<&mut ToolCall> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::ToolCall(call) if call.id == id => Some(call),
+            _ => None,
+        })
     }
 }
