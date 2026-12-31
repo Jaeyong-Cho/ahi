@@ -17,8 +17,10 @@ use serde::Deserialize;
 enum Step {
     /// A chunk of the Reply.
     Reply(String),
-    /// A call of a tool, between chunks of the Reply.
-    Tool,
+    /// A call of a tool, as ACP writes its `tool_call`.
+    Tool(ToolCall),
+    /// A change of an earlier call, as ACP writes its `tool_call_update`.
+    ToolUpdate(ToolCallUpdate),
     /// Milliseconds.
     Wait(u64),
     /// The process dies with this status. What it has not flushed by then is lost.
@@ -65,20 +67,23 @@ fn main() -> Result<()> {
                     let directory = directory.lock().unwrap().display().to_string();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
-                        let reply = |text: String| {
+                        let update = |update: SessionUpdate| {
                             connection.send_notification(SessionNotification::new(
                                 request.session_id.clone(),
-                                SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into())),
+                                update,
                             ))
+                        };
+                        let reply = |text: String| {
+                            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                text.into(),
+                            )))
                         };
                         for step in steps {
                             match step {
                                 Step::Reply(text) => reply(text)?,
-                                Step::Tool => {
-                                    connection.send_notification(SessionNotification::new(
-                                        request.session_id.clone(),
-                                        SessionUpdate::ToolCall(ToolCall::new("tool", "Read")),
-                                    ))?;
+                                Step::Tool(call) => update(SessionUpdate::ToolCall(call))?,
+                                Step::ToolUpdate(change) => {
+                                    update(SessionUpdate::ToolCallUpdate(change))?
                                 }
                                 Step::Wait(milliseconds) => {
                                     smol::Timer::after(Duration::from_millis(milliseconds)).await;
