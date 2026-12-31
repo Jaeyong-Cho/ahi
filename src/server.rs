@@ -213,7 +213,10 @@ impl Server {
                 if let Some(window) = self.windows.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let _ = window.messages.try_send(Message::Hello { version });
+                    let working = self.registry.working();
+                    let _ = window
+                        .messages
+                        .try_send(Message::Hello { version, working });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
             }

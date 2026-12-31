@@ -275,6 +275,14 @@ impl Registry {
                 || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty()))
     }
 
+    /// How many Sessions have a turn open, whether or not it waits for the user.
+    pub fn working(&self) -> usize {
+        let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
+        sessions
+            .filter(|session| session.conversation.status() != Status::Done)
+            .count()
+    }
+
     /// The Session that changed last.
     pub fn latest(&self) -> Option<SessionId> {
         let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
