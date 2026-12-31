@@ -5,6 +5,9 @@
 - `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
   Scene. `src/diagram_view.rs` only paints Scenes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
+  client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
+  `Request` of `src/protocol.rs`.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
   Blocks that ahi draws: keep them in step with `src/block.rs`.
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
@@ -33,6 +36,8 @@ quit
 END
 ```
 
+- The window starts a Server that outlives it, and that a later build would attach to. End it with
+  `HOME=<scratch dir> target/release/ahi server stop`.
 - Each command prints a line of JSON. `find role:button` lists what can be clicked, by the labels of
   the current language. All commands are in the documentation of `gpui_kit::driver`.
 - To give the window an Agent without calling a real one, build with `--bin ahi --example fake_agent`
