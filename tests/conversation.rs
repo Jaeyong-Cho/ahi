@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hai::config::{Agent, Config, Hint};
 use hai::connection::{self, Connection, Event};
-use hai::conversation::{Conversation, Item, Status};
+use hai::conversation::{Conversation, Item, Status, ToolCall, ToolContent, ToolKind, ToolStatus};
 use hai::guidance::{Guidance, Need};
 use smol::channel::Receiver;
 
@@ -110,17 +110,111 @@ fn the_reply_streams_and_the_turn_ends() {
     );
 }
 
+fn call(id: &str, title: &str, kind: ToolKind, status: ToolStatus) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        title: title.into(),
+        kind,
+        status,
+        content: Vec::new(),
+    }
+}
+
 #[test]
-fn text_after_a_tool_call_starts_a_new_paragraph() {
+fn a_tool_call_splits_the_reply_and_is_updated_by_its_id() {
     let mut session = Session::start(
-        r###"["tool", {"reply": "I will read it."}, "tool", "tool", {"reply": "## Result"}]"###,
+        r###"[
+            {"reply": "I will read it."},
+            {"tool": {"toolCallId": "1", "title": "Read", "kind": "read"}},
+            {"tool": {"toolCallId": "2", "title": "ls", "kind": "execute", "status": "in_progress"}},
+            {"tool_update": {"toolCallId": "1", "title": "Read a.rs", "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "fn a() {}"}}]}},
+            {"reply": "## Result"}
+        ]"###,
     );
 
     session.prompt_and_finish("hi");
 
+    let mut read = call("1", "Read a.rs", ToolKind::Read, ToolStatus::Completed);
+    read.content = vec![ToolContent::Text("fn a() {}".into())];
     assert_eq!(
         session.conversation.items(),
-        [user("hi"), reply("I will read it.\n\n## Result", true)]
+        [
+            user("hi"),
+            reply("I will read it.", true),
+            Item::ToolCall(read),
+            Item::ToolCall(call("2", "ls", ToolKind::Execute, ToolStatus::InProgress)),
+            reply("## Result", true),
+        ]
+    );
+}
+
+#[test]
+fn an_update_in_the_middle_of_a_reply_does_not_split_it() {
+    let mut session = Session::start(
+        r#"[
+            {"tool": {"toolCallId": "1", "title": "ls"}},
+            {"reply": "Hel"},
+            {"tool_update": {"toolCallId": "1", "status": "completed"}},
+            {"reply": "lo"}
+        ]"#,
+    );
+
+    session.prompt_and_finish("hi");
+
+    assert_eq!(session.conversation.items().len(), 3);
+    assert_eq!(session.conversation.items()[2], reply("Hello", true));
+}
+
+#[test]
+fn a_turn_is_working_after_a_tool_call_until_it_ends() {
+    let mut session =
+        Session::start(r#"[{"tool": {"toolCallId": "1", "title": "ls"}}, {"wait": 200}]"#);
+
+    session.connection.prompt("hi".into());
+
+    session.until(|c| c.items().len() == 2);
+    assert_eq!(session.conversation.status(), Status::Working);
+    session.until(|c| c.status() == Status::Done);
+    assert_eq!(session.conversation.items().len(), 2);
+}
+
+#[test]
+fn diffs_failures_and_terminals_start_expanded_and_the_rest_as_one_line() {
+    let mut session = Session::start(
+        r#"[
+            {"tool": {"toolCallId": "diff", "title": "Edit a.rs", "kind": "edit", "content": [
+                {"type": "diff", "path": "/a.rs", "oldText": "a\n", "newText": "b\n"}]}},
+            {"tool": {"toolCallId": "failed", "title": "cargo test", "kind": "execute"}},
+            {"tool_update": {"toolCallId": "failed", "status": "failed"}},
+            {"tool": {"toolCallId": "terminal", "title": "top", "kind": "execute", "content": [
+                {"type": "terminal", "terminalId": "t1"}]}},
+            {"tool": {"toolCallId": "read", "title": "Read", "kind": "read", "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "x"}}]}},
+            {"tool": {"toolCallId": "passed", "title": "ls", "kind": "execute", "status": "completed"}}
+        ]"#,
+    );
+
+    session.prompt_and_finish("hi");
+
+    let expanded: Vec<(&str, bool)> = session
+        .conversation
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::ToolCall(call) => Some((call.id.as_str(), call.expands_by_default())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        expanded,
+        [
+            ("diff", true),
+            ("failed", true),
+            ("terminal", true),
+            ("read", false),
+            ("passed", false),
+        ]
     );
 }
 

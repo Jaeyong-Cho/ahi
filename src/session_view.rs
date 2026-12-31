@@ -1,5 +1,8 @@
 //! The Session on screen: its conversation and the prompt input under it.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::component::{
     ActiveTheme as _,
     input::{InputEvent, Textarea, TextareaState},
@@ -13,6 +16,8 @@ use hai::connection::{self, Connection, Event};
 use hai::conversation::{Conversation, Item, Status};
 use hai::language::tr;
 
+use crate::tool_call_view::ToolCallView;
+
 pub struct SessionView {
     conversation: Conversation,
     /// The name of the Agent and its process. `None` when `config.toml` has no Agent to start, and
@@ -24,6 +29,8 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    /// Set by a tool call that the user opens or closes.
+    toggled: Rc<Cell<bool>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -82,6 +89,7 @@ impl SessionView {
             placeholder: SharedString::default(),
             scroll: ScrollHandle::new(),
             following: true,
+            toggled: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -101,7 +109,7 @@ impl SessionView {
         self.following = true;
     }
 
-    fn item(index: usize, item: &Item, cx: &App) -> AnyElement {
+    fn item(index: usize, item: &Item, toggled: &Rc<Cell<bool>>, cx: &App) -> AnyElement {
         match item {
             Item::User(text) => div()
                 .self_end()
@@ -132,6 +140,11 @@ impl SessionView {
                         .selectable(true),
                 )
                 .into_any_element(),
+            Item::ToolCall(call) => ToolCallView {
+                call: call.clone(),
+                toggled: toggled.clone(),
+            }
+            .into_any_element(),
             Item::Error(why) => v_flex()
                 .px_3()
                 .py_2()
@@ -164,7 +177,13 @@ impl Render for SessionView {
         }
         let working = self.conversation.status() == Status::Working;
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
-        self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
+        // A tool call that opens or closes stays where it is instead: the offset still is that of
+        // the layout before it, which was at the end.
+        if self.toggled.take() {
+            self.following = false;
+        } else {
+            self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
+        }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
         if self.following {
             self.scroll.scroll_to_bottom();
@@ -187,7 +206,7 @@ impl Render for SessionView {
                             .items()
                             .iter()
                             .enumerate()
-                            .map(|(index, item)| Self::item(index, item, cx)),
+                            .map(|(index, item)| Self::item(index, item, &self.toggled, cx)),
                     )
                     .when(working, |this| {
                         this.child(
