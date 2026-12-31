@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use toml_edit::{DocumentMut, Item, value};
 
@@ -20,7 +20,7 @@ pub fn directory() -> Option<PathBuf> {
 }
 
 /// An Agent the user can start.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     pub name: String,
     pub command: String,
@@ -35,7 +35,7 @@ pub struct Agent {
 }
 
 /// A Markdown text of `config.toml`: one for both languages, or `{ en = "…", ko = "…" }`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Hint {
     Same(String),

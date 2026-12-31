@@ -5,6 +5,8 @@
 - `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
   Scene. `src/diagram_view.rs` only paints Scenes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
+  stored as soon as it derives serde.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and
   for checking the screen. `cargo test` builds it, `cargo test --test conversation` alone does not.
 - The words to use are in [GLOSSARY.md](GLOSSARY.md), the decisions in [docs/adr](docs/adr).

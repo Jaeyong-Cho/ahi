@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ahi::config::{Agent, Config};
+use ahi::config::{self, Agent, Config};
+use ahi::connection::Event;
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::registry::{Registry, Session, SessionId, Space};
+use ahi::store::Store;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -15,13 +18,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use smol::channel::Receiver;
 
 use crate::session_view::SessionView;
 
+/// How long a change waits for more of them before it is saved: a Reply grows many times a second.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
 pub struct SpacesView {
     registry: Entity<Registry>,
-    /// The Agent that a new Session starts. `None` when `config.toml` has no Agent to start.
-    agent: Option<Agent>,
+    /// Those of `config.toml`. A new Session starts the first one.
+    agents: Vec<Agent>,
+    /// Whether a save is on its way.
+    saving: bool,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
     views: HashMap<SessionId, Entity<SessionView>>,
@@ -30,15 +39,27 @@ pub struct SpacesView {
 }
 
 impl SpacesView {
-    /// Opens a Session of the first Agent of `config` in the current directory.
+    /// Restores what was saved, and shows the Space of the current directory.
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let registry = cx.new(|_| Registry::default());
+        let (restored, unread) = match config::directory() {
+            Some(directory) => Registry::load(Store::new(directory)),
+            None => Default::default(),
+        };
+        let registry = cx.new(|_| restored);
         let subscriptions = [
-            cx.observe(&registry, |_, _, cx| cx.notify()),
+            cx.observe(&registry, |this, _, cx| {
+                this.save_later(cx);
+                cx.notify();
+            }),
             // Quitting drops no view, and no Agent may outlive the app.
             cx.on_app_quit(|this, cx| {
-                this.registry
-                    .update(cx, |registry, _| registry.disconnect());
+                this.registry.update(cx, |registry, _| {
+                    // Nothing is left to show them in.
+                    for problem in registry.save() {
+                        eprintln!("could not save: {problem}");
+                    }
+                    registry.disconnect();
+                });
                 async {}
             }),
         ];
@@ -58,11 +79,13 @@ impl SpacesView {
         });
         let mut this = Self {
             registry,
-            agent: config.agents.into_iter().next(),
+            agents: config.agents,
+            saving: false,
             problems: config
                 .problems
                 .into_iter()
                 .map(|problem| format!("config.toml: {problem}"))
+                .chain(unread)
                 .collect(),
             views: HashMap::new(),
             selected: None,
@@ -71,7 +94,11 @@ impl SpacesView {
         match std::env::current_dir() {
             // An app opened from Finder runs in `/`, which is no project.
             Ok(directory) if directory.parent().is_some() => this.add_space(directory, window, cx),
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(id) = this.registry.read(cx).latest() {
+                    this.select(id, window, cx);
+                }
+            }
             Err(error) => this.problems.push(error.to_string()),
         }
         this
@@ -121,34 +148,51 @@ impl SpacesView {
     }
 
     fn open_session(&mut self, space: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = &self.agent else {
+        let Some(agent) = self.agents.first() else {
             return;
         };
         let (id, events) = self.registry.update(cx, |registry, cx| {
             cx.notify();
             registry.open_session(space, agent)
         });
-        let registry = self.registry.clone();
-        cx.spawn(async move |_, cx| {
-            while let Ok(event) = events.recv().await {
-                registry.update(cx, |registry, cx| {
-                    if registry.apply(id, event) {
-                        notify_needs_you(registry, id, cx);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-        let view = cx.new(|cx| SessionView::new(self.registry.clone(), id, window, cx));
-        self.views.insert(id, view);
+        listen(self.registry.clone(), id, events, cx);
         self.select(id, window, cx);
     }
 
     fn select(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        self.views[&id].update(cx, |view, cx| view.focus(window, cx));
+        let view = self.views.entry(id).or_insert_with(|| {
+            let session = self.registry.read(cx).session(id);
+            let name = session.map(|session| session.agent.as_str());
+            let agent = self.agents.iter().find(|a| Some(a.name.as_str()) == name);
+            let agent = agent.cloned();
+            cx.new(|cx| SessionView::new(self.registry.clone(), id, agent, window, cx))
+        });
+        view.update(cx, |view, cx| view.focus(window, cx));
         cx.notify();
+    }
+
+    /// Saves what changed, soon.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        if self.saving || !self.registry.read(cx).unsaved() {
+            return;
+        }
+        self.saving = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            // Fails only once the window is gone, and quitting has saved by then.
+            let _ = this.update(cx, |this, cx| {
+                this.saving = false;
+                let problems = this.registry.update(cx, |registry, _| registry.save());
+                for problem in problems {
+                    if !this.problems.contains(&problem) {
+                        this.problems.push(problem);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -198,7 +242,7 @@ impl SpacesView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .disabled(self.agent.is_none())
+                            .disabled(self.agents.is_empty())
                             .accessibility_label(tr(
                                 format!("New Session in {name}"),
                                 format!("{name}에 새 Session"),
@@ -246,6 +290,21 @@ impl SpacesView {
     }
 }
 
+/// Passes what the Agent of the Session says to the Registry.
+pub fn listen(registry: Entity<Registry>, id: SessionId, events: Receiver<Event>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while let Ok(event) = events.recv().await {
+            registry.update(cx, |registry, cx| {
+                if registry.apply(id, event) {
+                    notify_needs_you(registry, id, cx);
+                }
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
 /// What a Space is called: the name of its directory.
 fn space_name(directory: &Path) -> String {
     directory
@@ -276,7 +335,7 @@ fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
 impl Render for SpacesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.selected.map(|id| self.views[&id].clone());
-        let empty = match self.agent {
+        let empty = match self.agents.first() {
             Some(_) => tr(
                 "Add a directory as a Space to start.",
                 "디렉터리를 Space로 추가해 시작하세요.",

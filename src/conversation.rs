@@ -3,10 +3,15 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// As stored, one on a line of a transcript: a kind that a version does not know is left out of
+/// what it reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Item {
     /// What the user sent.
     User(String),
@@ -23,7 +28,7 @@ pub enum Item {
 }
 
 /// A tool the Agent used, as far as it has reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub title: String,
@@ -63,7 +68,7 @@ pub struct ToolCallUpdate {
     pub content: Option<Vec<ToolContent>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKind {
     Read,
     Edit,
@@ -76,7 +81,7 @@ pub enum ToolKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Pending,
     InProgress,
@@ -84,7 +89,7 @@ pub enum ToolStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolContent {
     Text(String),
     /// A change of the file at `path`. `old` is `None` for a new file.
@@ -97,7 +102,7 @@ pub enum ToolContent {
     Terminal(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Working,
     NeedsYou,
@@ -113,6 +118,19 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// What a transcript held. Nothing of it grows any further.
+    pub fn restored(mut items: Vec<Item>) -> Self {
+        for item in &mut items {
+            if let Item::Reply { ended, .. } = item {
+                *ended = true;
+            }
+        }
+        Self {
+            items,
+            ..Self::default()
+        }
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -133,6 +151,8 @@ impl Conversation {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Commands(commands) => self.commands = commands,
+            // The Registry's to keep.
+            Event::Started(_) => {}
             Event::Prompted(text) => {
                 self.working = true;
                 self.items.push(Item::User(text));
