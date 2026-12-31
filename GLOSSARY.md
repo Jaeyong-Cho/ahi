@@ -1,0 +1,37 @@
+# Hai
+
+Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them visually, so the user reads diagrams, tables and charts instead of long text, and answers in the same place.
+
+## Language
+
+**Agent**:
+An AI coding program, such as Claude Code or Codex, that the app starts and converses with.
+_Avoid_: AI, assistant, model, bot
+
+**Space**:
+A project directory on this computer, taken together with its **Sessions**.
+_Avoid_: Workspace, project, folder
+
+**Session**:
+One conversation with one **Agent** in a **Space**.
+_Avoid_: Chat, thread, pane, tab
+
+**Status**:
+Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), or done (the **Agent** finished its turn).
+_Avoid_: State, activity
+
+**Reply**:
+The Markdown that an **Agent** writes in one turn of a **Session**, made of prose and **Blocks**.
+_Avoid_: Explanation, message, response, answer
+
+**Block**:
+A visual element inside a **Reply** or a **Question**, such as a diagram, chart, table, diff or choice, written as a fenced block of its kind.
+_Avoid_: Widget, component
+
+**Question**:
+Markdown that an **Agent** puts to the user and then waits on until the user gives an **Answer**.
+_Avoid_: Prompt, form, ask
+
+**Answer**:
+What the user chose or entered for a **Question**, returned to the **Agent**.
+_Avoid_: Response, reply, result
