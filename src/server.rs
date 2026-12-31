@@ -364,24 +364,18 @@ impl Server {
         let Some(receiver) = self.registry.keyed(to) else {
             return self.tell(client, Message::Refused(no_session(to)));
         };
-        let (id, idle) = (receiver.id, receiver.conversation.status() == Status::Done);
-        let inbox = self.inboxes.entry(id).or_default();
-        inbox.push_back(Letter { from, text });
-        // The oldest goes first, also to one that has no turn open.
-        if idle {
-            let first = inbox[0].clone();
-            if !self.prompt(client, id, &self.wrapped(&first)) {
-                self.inboxes.entry(id).or_default().pop_back();
-                let why = tr(
-                    format!("The Session {to} takes no prompt."),
-                    format!("{to} Session은 프롬프트를 받을 수 없습니다."),
-                );
-                return self.tell(client, Message::Refused(why));
-            }
-            self.inboxes.entry(id).or_default().pop_front();
+        let (id, queued) = (receiver.id, receiver.conversation.status() != Status::Done);
+        let letter = Letter { from, text };
+        if queued {
+            self.inboxes.entry(id).or_default().push_back(letter);
+            self.settle();
+        } else if !self.prompt(client, id, &self.wrapped(&letter)) {
+            let why = tr(
+                format!("The Session {to} takes no prompt."),
+                format!("{to} Session은 프롬프트를 받을 수 없습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
         }
-        let queued = !self.inboxes.entry(id).or_default().is_empty();
-        self.settle();
         self.tell(client, Message::Sent { queued });
     }
 

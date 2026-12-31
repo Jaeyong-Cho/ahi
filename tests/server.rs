@@ -808,6 +808,25 @@ fn ahi_start_takes_the_first_line_of_a_title_and_ignores_an_empty_one() {
 }
 
 #[test]
+fn ahi_start_takes_a_task_that_starts_with_a_dash() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "- first\n- second"]},
+            {"ahi": ["start", "-5 degrees: why?"]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    for task in ["- first\n- second", "-5 degrees: why?"] {
+        let child = window.child();
+        window.until(child, |s| !s.conversation.items().is_empty());
+        assert_eq!(window.items(child)[0], user(task));
+    }
+}
+
+#[test]
 fn ahi_start_names_the_agent_of_the_child() {
     let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "task", "--agent", "Other"]}]]}]"#);
     let config = home.directory().join("config.toml");

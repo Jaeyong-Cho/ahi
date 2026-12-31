@@ -79,7 +79,10 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
                 let absolute = std::path::absolute(PathBuf::from(value()?));
                 directory = Some(absolute.map_err(|error| error.to_string())?);
             }
-            Some(option) if option.starts_with('-') => return Err(usage()),
+            // With whitespace it is a task, such as a list, not a mistyped option.
+            Some(option) if option.starts_with('-') && !option.contains(char::is_whitespace) => {
+                return Err(usage());
+            }
             _ if task.is_none() => task = Some(text(arg)?),
             _ => return Err(usage()),
         }
