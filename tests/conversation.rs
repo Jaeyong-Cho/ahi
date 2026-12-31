@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::time::Duration;
 
 use ahi::config::{Agent, Config, Hint};
@@ -30,7 +31,7 @@ impl Session {
     }
 
     fn of(agent: Agent, dir: tempfile::TempDir) -> Self {
-        let (connection, events) = connection::connect(&agent, dir.path());
+        let (connection, events) = connection::connect(&agent, dir.path(), "7");
         Self {
             connection,
             events,
@@ -305,6 +306,25 @@ fn the_session_runs_in_the_directory() {
 
     let directory = session._dir.path().display().to_string();
     assert_eq!(session.conversation.items()[1], reply(&directory, true));
+}
+
+#[test]
+fn the_session_gets_the_mcp_server_of_ahi() {
+    let mut session = Session::start(r#"["mcp_servers"]"#);
+
+    session.prompt_and_finish("hi");
+
+    let Item::Reply { text, .. } = &session.conversation.items()[1] else {
+        panic!("no reply: {:?}", session.conversation.items());
+    };
+    let servers: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(servers[0]["name"], "ahi");
+    assert!(Path::new(servers[0]["command"].as_str().unwrap()).is_absolute());
+    assert_eq!(servers[0]["args"], serde_json::json!(["mcp"]));
+    assert_eq!(
+        servers[0]["env"],
+        serde_json::json!([{"name": "AHI_SESSION", "value": "7"}])
+    );
 }
 
 /// What the user is told to do, after the items of a Session.
@@ -672,4 +692,44 @@ fn a_card_shows_what_the_tool_call_keeps_folded_and_not_what_it_has_open() {
 
     let plan = ToolContent::Text("1. Read".into());
     assert_eq!(card_content(plan.clone()), [plan]);
+}
+
+#[test]
+fn a_restored_request_is_closed_and_a_later_one_of_the_same_id_leaves_it_so() {
+    let asked = || {
+        Event::PermissionRequested(PermissionRequest {
+            id: 1,
+            tool_call: ToolCallUpdate {
+                id: "1".into(),
+                title: Some("rm a".into()),
+                kind: None,
+                status: None,
+                content: None,
+            },
+            choices: Vec::new(),
+        })
+    };
+    let mut before = Conversation::default();
+    before.apply(asked());
+    let mut conversation = Conversation::restored(before.items().to_vec());
+    assert_eq!(conversation.pending_permission(), None);
+
+    conversation.apply(asked());
+    conversation.apply(Event::PermissionClosed {
+        id: 1,
+        outcome: Outcome::Chosen("once".into()),
+    });
+
+    let outcomes: Vec<_> = conversation
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Permission(permission) => permission.outcome.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [Outcome::Cancelled, Outcome::Chosen("once".into())]
+    );
 }

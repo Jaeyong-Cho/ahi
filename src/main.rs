@@ -11,9 +11,11 @@ mod tool_call_view;
 mod update_button;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use ahi::config::{self, Config};
 use ahi::language::{Language, tr};
+use ahi::mcp;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar,
@@ -74,7 +76,20 @@ fn config_file() -> Option<PathBuf> {
     Some(config::directory()?.join("config.toml"))
 }
 
-fn main() {
+fn main() -> ExitCode {
+    // Run by an Agent, not by the user: no window.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == mcp::COMMAND)
+    {
+        return match mcp::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if cfg!(target_os = "macos") {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: no other thread has started yet.
@@ -114,4 +129,5 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    ExitCode::SUCCESS
 }

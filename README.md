@@ -21,6 +21,9 @@ command = "gemini"
 args = ["--experimental-acp"]
 ```
 
+ahi gives each conversation an MCP server of its own, `ahi mcp`, whose instructions have the Agent
+explain with diagrams, charts and tables. It adds nothing to the files of your project.
+
 When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
 
