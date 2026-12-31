@@ -48,6 +48,15 @@ impl Conversation {
                     ended: false,
                 }),
             },
+            // What the Agent writes next is apart from what it wrote before the tool call. Markdown
+            // would otherwise read the two as one line, and miss a heading that starts the second.
+            Event::ToolCalled => {
+                if let Some(Item::Reply { text, ended: false }) = self.items.last_mut()
+                    && !text.ends_with("\n\n")
+                {
+                    text.push_str("\n\n");
+                }
+            }
             Event::TurnEnded => match self.items.last_mut() {
                 Some(Item::Reply { ended, .. }) => *ended = true,
                 // The Agent ended its turn without a word.

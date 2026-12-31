@@ -29,6 +29,7 @@ pub enum Event {
     /// A prompt of the user is on its way.
     Prompted(String),
     ReplyChunk(String),
+    ToolCalled,
     TurnEnded,
     /// The turn, or the Agent itself, failed.
     Failed(String),
@@ -105,10 +106,16 @@ async fn run(
             {
                 let events = events.clone();
                 async move |notification: SessionNotification, _| {
-                    if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
-                        && let ContentBlock::Text(text) = chunk.content
-                    {
-                        let _ = events.try_send(Event::ReplyChunk(text.text));
+                    let event = match notification.update {
+                        SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                            ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
+                            _ => None,
+                        },
+                        SessionUpdate::ToolCall(_) => Some(Event::ToolCalled),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = events.try_send(event);
                     }
                     Ok(())
                 }
