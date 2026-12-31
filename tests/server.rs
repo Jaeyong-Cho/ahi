@@ -378,7 +378,7 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
 }
 
 #[test]
-fn every_window_sees_a_session_and_a_prompt_during_its_turn_does_nothing() {
+fn every_window_sees_a_session_and_a_prompt_during_its_turn_starts_none() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 300}, {"reply": "lo"}]"#);
     let mut first = home.window();
     let mut second = home.window();

@@ -119,6 +119,19 @@ impl Composer {
         self.dismissed = None;
     }
 
+    /// Has the input hold `text` again, ahead of what was typed since it was submitted.
+    pub fn put_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.update(cx, |prompt, cx| {
+            let typed = prompt.value();
+            let value = if typed.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}\n{typed}")
+            };
+            prompt.set_value(value, window, cx);
+        });
+    }
+
     fn token(&self, cx: &App) -> Option<Token> {
         let prompt = self.prompt.read(cx);
         completion::token(&prompt.value(), prompt.cursor())

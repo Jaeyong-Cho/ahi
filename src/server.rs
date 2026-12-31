@@ -252,7 +252,11 @@ impl Server {
                     yours: window == client,
                 });
             }
-            Request::Prompt { session, text } => self.prompt(client, session, text),
+            Request::Prompt { session, text } => {
+                if !self.prompt(client, session, &text) {
+                    self.tell(client, Message::Unsent { session, text });
+                }
+            }
             Request::Cancel { session } => {
                 if let Some(session) = self.registry.session(session)
                     && let Some(connection) = &session.connection
@@ -277,17 +281,18 @@ impl Server {
     }
 
     /// One turn at a time. The Agent of a restored Session starts with the first prompt for it.
-    fn prompt(&mut self, client: ClientId, id: SessionId, text: String) {
+    /// Whether a turn started.
+    fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
         let Some(session) = self.registry.session(id) else {
-            return;
+            return false;
         };
         if session.conversation.status() != Status::Done {
-            return;
+            return false;
         }
         if session.resumable() {
             let name = session.agent.clone();
             let Some(agent) = self.agent(client, &name) else {
-                return;
+                return false;
             };
             if let Some(events) = self.registry.resume(id, &agent) {
                 self.forward(id, events);
@@ -295,10 +300,11 @@ impl Server {
         }
         let session = self.registry.session(id);
         let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
-            return;
+            return false;
         };
-        connection.prompt(text.clone());
-        self.record(id, Event::Prompted(text));
+        connection.prompt(text.to_owned());
+        self.record(id, Event::Prompted(text.to_owned()));
+        true
     }
 
     /// The directory that the user means by `typed`, which may start with `~` or be relative to the

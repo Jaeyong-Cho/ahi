@@ -132,6 +132,12 @@ impl SessionView {
         self.following = true;
     }
 
+    /// Puts a prompt that the Server did not take back into the input.
+    pub fn take_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.put_back(text, window, cx));
+    }
+
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
             && session.conversation.status() != Status::Done

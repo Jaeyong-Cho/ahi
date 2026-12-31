@@ -268,6 +268,11 @@ impl SpacesView {
                 session,
                 yours: true,
             } => self.select(session, window, cx),
+            Change::Unsent { session, text } => {
+                if let Some(view) = self.views.get(&session) {
+                    view.update(cx, |view, cx| view.take_back(&text, window, cx));
+                }
+            }
             Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),
             Change::Problem(problem) => self.report(problem, cx),
             _ => {}
