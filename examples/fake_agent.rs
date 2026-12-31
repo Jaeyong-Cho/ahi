@@ -52,7 +52,8 @@ enum Step {
     /// Plays these steps, only for a prompt of this text.
     When(String, Vec<Step>),
     /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
-    /// shell, and replies with what it prints.
+    /// shell, and replies with what it prints. `$AHI_SESSION` in them is that of the environment,
+    /// and `$PROMPT` is the prompt.
     Ahi(Vec<String>),
     /// The Agent can load a session, and replays these steps as its history: replies, tool calls,
     /// or a failure to load.
@@ -220,7 +221,14 @@ fn main() -> Result<()> {
                                 Step::Commands(_) | Step::LoadSession(_) | Step::When(..) => {}
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")
-                                        .args(args)
+                                        .args(args.iter().map(|arg| {
+                                            let session = std::env::var("AHI_SESSION");
+                                            arg.replace(
+                                                "$AHI_SESSION",
+                                                &session.unwrap_or_default(),
+                                            )
+                                            .replace("$PROMPT", &prompt)
+                                        }))
                                         .current_dir(&directory)
                                         .output()
                                         .await

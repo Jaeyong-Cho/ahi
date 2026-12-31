@@ -36,6 +36,10 @@ Child Session, which the user sees under yours and can type into, and prints \
 {\"session\": \"<id>\"}. The child knows only the task, so make it complete. Options: \
 `--title <text>` to name it for the user, `--directory <dir>` for where it works, such as a \
 worktree of its own, and `--agent <name>` of ahi's config.toml. Both default to yours.
+
+To talk to another Session, such as your child or parent, run `ahi send <id> \"<text>\"`. It \
+reaches its agent once its turn ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that \
+form is another agent, not the user. For a child to report, give it your $AHI_SESSION in the task.
 ";
 
 struct Server;

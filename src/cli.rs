@@ -7,13 +7,27 @@ use std::process::ExitCode;
 
 use crate::language::tr;
 use crate::mcp;
-use crate::protocol::Request;
+use crate::protocol::{Message, Request};
 
 /// `ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>]`.
 pub fn start(args: impl Iterator<Item = OsString>) -> ExitCode {
-    match started(args) {
-        Ok(session) => {
-            println!("{}", serde_json::json!({ "session": session }));
+    print(started(args))
+}
+
+/// `ahi send <session> <text>`.
+pub fn send(args: impl Iterator<Item = OsString>) -> ExitCode {
+    print(sent(args))
+}
+
+fn print(answer: Result<Message, String>) -> ExitCode {
+    let printed = answer.map(|answer| match answer {
+        Message::Started { session } => serde_json::json!({ "session": session }),
+        Message::Sent { queued } => serde_json::json!({ "queued": queued }),
+        answer => unreachable!("no answer to a command: {answer:?}"),
+    });
+    match printed {
+        Ok(printed) => {
+            println!("{printed}");
             ExitCode::SUCCESS
         }
         Err(why) => {
@@ -23,11 +37,23 @@ pub fn start(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn started(mut args: impl Iterator<Item = OsString>) -> Result<String, String> {
-    let usage = || {
-        let usage = "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>]";
-        tr(format!("usage: {usage}"), format!("사용법: {usage}"))
-    };
+fn usage(usage: &str) -> String {
+    tr(format!("usage: {usage}"), format!("사용법: {usage}"))
+}
+
+/// The Session of the Agent that runs this.
+fn caller() -> Result<String, String> {
+    std::env::var(mcp::SESSION).map_err(|_| {
+        tr(
+            "only an Agent that ahi runs can do this",
+            "ahi가 실행한 Agent만 할 수 있습니다",
+        )
+        .to_owned()
+    })
+}
+
+fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
+    let usage = || usage("ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>]");
     let (mut task, mut agent, mut title, mut directory) = (None, None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
@@ -48,15 +74,8 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<String, String> {
     let task = task
         .filter(|task| !task.trim().is_empty())
         .ok_or_else(usage)?;
-    let parent = std::env::var(mcp::SESSION).map_err(|_| {
-        tr(
-            "only an Agent that ahi runs can start a Session",
-            "ahi가 실행한 Agent만 Session을 시작할 수 있습니다",
-        )
-        .to_owned()
-    })?;
     ask(Request::Start {
-        parent,
+        parent: caller()?,
         task,
         agent,
         title,
@@ -64,18 +83,29 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<String, String> {
     })
 }
 
+fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
+    let usage = || usage("ahi send <session> <text>");
+    let args: Result<Vec<String>, _> = args.map(OsString::into_string).collect();
+    let [to, text] = <[String; 2]>::try_from(args.map_err(|_| usage())?).map_err(|_| usage())?;
+    if text.trim().is_empty() {
+        return Err(usage());
+    }
+    let from = caller()?;
+    ask(Request::Send { from, to, text })
+}
+
 #[cfg(unix)]
-fn ask(request: Request) -> Result<String, String> {
+fn ask(request: Request) -> Result<Message, String> {
     let directory = crate::config::directory()
         .ok_or_else(|| tr("no home directory", "홈 디렉터리가 없습니다"))?;
-    crate::client::start_child(&directory, request).map_err(|error| error.to_string())
+    crate::client::ask(&directory, request).map_err(|error| error.to_string())
 }
 
 #[cfg(not(unix))]
-fn ask(_: Request) -> Result<String, String> {
+fn ask(_: Request) -> Result<Message, String> {
     Err(tr(
-        "ahi start is not available on this system",
-        "이 시스템에서는 ahi start를 사용할 수 없습니다",
+        "this command is not available on this system",
+        "이 시스템에서는 이 명령을 사용할 수 없습니다",
     )
     .to_owned())
 }
