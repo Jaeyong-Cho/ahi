@@ -1,8 +1,5 @@
 //! A tool call in the conversation: one line, which a click opens to what the tool reported.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -17,23 +14,30 @@ use hai::conversation::{ToolCall, ToolContent, ToolKind, ToolStatus};
 use hai::diff::{self, DiffLine};
 use hai::language::tr;
 
+/// Takes whether the call is to be open.
+pub type OnToggle = Box<dyn Fn(&bool, &mut Window, &mut App)>;
+
 #[derive(IntoElement)]
 pub struct ToolCallView {
     pub call: ToolCall,
-    /// Set on a click, so that the conversation does not scroll with what opens.
-    pub toggled: Rc<Cell<bool>>,
+    /// What the user chose, once they clicked. Until then the call decides, as it changes.
+    pub chosen: Option<bool>,
+    /// Called on a click.
+    pub on_toggle: OnToggle,
 }
 
 impl RenderOnce for ToolCallView {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { call, toggled } = self;
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            call,
+            chosen,
+            on_toggle,
+        } = self;
         let id = SharedString::from(format!("tool-{}", call.id));
-        // What the user chose, once they clicked. Until then the call decides, as it changes.
-        let chosen = window.use_keyed_state(id.clone(), cx, |_, _| None::<bool>);
         let (label, whole) = call.heading();
         let whole = whole.map(str::to_owned);
         let opens = whole.is_some() || !call.content.is_empty();
-        let open = opens && chosen.read(cx).unwrap_or_else(|| call.expands_by_default());
+        let open = opens && chosen.unwrap_or_else(|| call.expands_by_default());
 
         let title = if opens {
             Button::new(id.clone())
@@ -45,13 +49,7 @@ impl RenderOnce for ToolCallView {
                     IconName::ChevronRight
                 })
                 .label(label)
-                .on_click(move |_, _, cx| {
-                    toggled.set(true);
-                    chosen.update(cx, |chosen, cx| {
-                        *chosen = Some(!open);
-                        cx.notify();
-                    });
-                })
+                .on_click(move |_, window, cx| on_toggle(&!open, window, cx))
                 .into_any_element()
         } else {
             div().px_2().child(label).into_any_element()

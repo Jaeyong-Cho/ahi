@@ -1,7 +1,6 @@
-//! The Session on screen: its conversation and the prompt input under it.
+//! A Session on screen: its conversation and the prompt input under it.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::collections::HashMap;
 
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -11,19 +10,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hai::config::Config;
-use hai::connection::{self, Connection, Event};
-use hai::conversation::{Conversation, Item, Status};
+use hai::conversation::{Item, Status};
 use hai::language::tr;
+use hai::registry::{Registry, SessionId};
 
 use crate::diagram_view::Diagrams;
 use crate::tool_call_view::ToolCallView;
 
 pub struct SessionView {
-    conversation: Conversation,
-    /// The name of the Agent and its process. `None` when `config.toml` has no Agent to start, and
-    /// once the app quits.
-    agent: Option<(String, Connection)>,
+    /// Holds the Session: its conversation and its Agent.
+    registry: Entity<Registry>,
+    id: SessionId,
     prompt: Entity<TextareaState>,
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
@@ -31,79 +28,64 @@ pub struct SessionView {
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
     diagrams: Diagrams,
+    /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
+    /// forgets what it does not draw.
+    chosen: HashMap<String, bool>,
     /// Set by a tool call that the user opens or closes.
-    toggled: Rc<Cell<bool>>,
+    toggled: bool,
     _subscriptions: [Subscription; 2],
 }
 
 impl SessionView {
-    /// Starts the first Agent of `config` in the current directory.
-    pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut conversation = Conversation::default();
-        for problem in config.problems {
-            conversation.apply(Event::Failed(format!("config.toml: {problem}")));
-        }
-        let agent = config.agents.into_iter().next().and_then(|agent| {
-            let directory = match std::env::current_dir() {
-                Ok(directory) => directory,
-                Err(error) => {
-                    conversation.apply(Event::Failed(error.to_string()));
-                    return None;
-                }
-            };
-            let (connection, events) = connection::connect(&agent, &directory);
-            cx.spawn(async move |this, cx| {
-                while let Ok(event) = events.recv().await {
-                    let applied = this.update(cx, |this, cx| {
-                        this.conversation.apply(event);
-                        cx.notify();
-                    });
-                    if applied.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            Some((agent.name, connection))
-        });
+    pub fn new(
+        registry: Entity<Registry>,
+        id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
-        prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
         let subscriptions = [
             cx.subscribe_in(&prompt, window, |this, _, event, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send(window, cx);
                 }
             }),
-            // Quitting drops no view, and the Agent must not outlive the app.
-            cx.on_app_quit(|this, _| {
-                this.agent = None;
-                async {}
-            }),
+            cx.observe(&registry, |_, _, cx| cx.notify()),
         ];
         Self {
-            conversation,
-            agent,
+            registry,
+            id,
             prompt,
             placeholder: SharedString::default(),
             scroll: ScrollHandle::new(),
             following: true,
             diagrams: Diagrams::new(cx),
-            toggled: Rc::default(),
+            chosen: HashMap::new(),
+            toggled: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Puts the cursor in the prompt input.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.prompt
+            .update(cx, |prompt, cx| prompt.focus(window, cx));
     }
 
     /// One turn at a time: what is typed while the Agent works stays in the input.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.prompt.read(cx).value();
-        let Some((_, connection)) = &self.agent else {
+        let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        if text.trim().is_empty() || self.conversation.status() == Status::Working {
+        let Some(connection) = &session.connection else {
+            return;
+        };
+        if text.trim().is_empty() || session.conversation.status() == Status::Working {
             return;
         }
         connection.prompt(text.to_string());
@@ -112,13 +94,7 @@ impl SessionView {
         self.following = true;
     }
 
-    fn item(
-        index: usize,
-        item: &Item,
-        diagrams: &Diagrams,
-        toggled: &Rc<Cell<bool>>,
-        cx: &App,
-    ) -> AnyElement {
+    fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
         match item {
             Item::User(text) => div()
                 .self_end()
@@ -131,14 +107,23 @@ impl SessionView {
                 .into_any_element(),
             Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
                 .markdown_extensions(
-                    diagrams.extend(MarkdownExtensions::default().raw_html(false), *ended),
+                    self.diagrams
+                        .extend(MarkdownExtensions::default().raw_html(false), *ended),
                 )
                 .into_any_element(),
-            Item::ToolCall(call) => ToolCallView {
-                call: call.clone(),
-                toggled: toggled.clone(),
+            Item::ToolCall(call) => {
+                let id = call.id.clone();
+                ToolCallView {
+                    call: call.clone(),
+                    chosen: self.chosen.get(&call.id).copied(),
+                    on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
+                        this.chosen.insert(id.clone(), open);
+                        this.toggled = true;
+                        cx.notify();
+                    })),
+                }
+                .into_any_element()
             }
-            .into_any_element(),
             Item::Error(why) => v_flex()
                 .px_3()
                 .py_2()
@@ -158,22 +143,31 @@ impl SessionView {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Set here, so that it follows the language.
-        let placeholder: SharedString = match &self.agent {
-            Some((name, _)) => tr(format!("Message {name}"), format!("{name}에게 메시지")).into(),
-            None => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
+        let Some(session) = self.registry.read(cx).session(self.id) else {
+            return v_flex();
         };
+        let working = session.conversation.status() == Status::Working;
+        let items: Vec<AnyElement> = session
+            .conversation
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(index, item)| self.item(index, item, cx))
+            .collect();
+        // Set here, so that it follows the language.
+        let name = &session.agent;
+        let placeholder: SharedString =
+            tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         if self.placeholder != placeholder {
             self.placeholder = placeholder.clone();
             self.prompt.update(cx, |prompt, cx| {
                 prompt.set_placeholder(placeholder, window, cx)
             });
         }
-        let working = self.conversation.status() == Status::Working;
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         // A tool call that opens or closes stays where it is instead: the offset still is that of
         // the layout before it, which was at the end.
-        if self.toggled.take() {
+        if std::mem::take(&mut self.toggled) {
             self.following = false;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
@@ -195,15 +189,7 @@ impl Render for SessionView {
                     .on_scroll(cx.listener(|this, _, _, _| this.following = false))
                     .p_4()
                     .gap_4()
-                    .children(
-                        self.conversation
-                            .items()
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| {
-                                Self::item(index, item, &self.diagrams, &self.toggled, cx)
-                            }),
-                    )
+                    .children(items)
                     .when(working, |this| {
                         this.child(
                             div()
