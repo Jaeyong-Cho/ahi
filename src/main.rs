@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod composer;
+mod diagram_view;
 mod session_view;
 mod spaces_view;
 mod theme;

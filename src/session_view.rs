@@ -14,6 +14,7 @@ use hai::language::tr;
 use hai::registry::{Registry, SessionId};
 
 use crate::composer::{Composer, ComposerEvent};
+use crate::diagram_view::Diagrams;
 use crate::tool_call_view::ToolCallView;
 
 pub struct SessionView {
@@ -24,6 +25,7 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    diagrams: Diagrams,
     /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
     /// forgets what it does not draw.
     chosen: HashMap<String, bool>,
@@ -71,6 +73,7 @@ impl SessionView {
             composer,
             scroll: ScrollHandle::new(),
             following: true,
+            diagrams: Diagrams::new(cx),
             chosen: HashMap::new(),
             toggled: false,
             _subscriptions: subscriptions,
@@ -120,8 +123,11 @@ impl SessionView {
                 .bg(cx.theme().muted)
                 .child(text.clone())
                 .into_any_element(),
-            Item::Reply { text, .. } => TextView::markdown(("reply", index), text.clone())
-                .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+            Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
+                .markdown_extensions(
+                    self.diagrams
+                        .extend(MarkdownExtensions::default().raw_html(false), *ended),
+                )
                 .into_any_element(),
             Item::Guidance(guidance) => v_flex()
                 .px_3()

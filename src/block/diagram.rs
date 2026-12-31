@@ -1,0 +1,504 @@
+//! A diagram as what to paint and where.
+
+mod flowchart;
+mod sequence;
+
+use std::sync::Arc;
+
+use merman::model::SemanticDiagramModel;
+use merman::svg::SvgEnvironment;
+use merman::{
+    MermaidEngine, OperationControl, RenderOutput, RenderRequest, Renderer, SemanticParser,
+    SourcePresentationConfig, SvgRequest,
+};
+use serde::Deserialize;
+
+/// The width of one line of text at (size, bold), in the font that will paint it.
+pub type Measure = Arc<dyn Fn(&str, f64, bool) -> f64 + Send + Sync>;
+
+pub type Point = (f64, f64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A node of a flowchart, or a participant of a sequence diagram.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub id: String,
+    pub bounds: Rect,
+}
+
+/// An edge of a flowchart, or a message of a sequence diagram.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub points: Vec<Point>,
+}
+
+/// Which color of the theme, unless the diagram names its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
+    Background,
+    Foreground,
+    Muted,
+    MutedBackground,
+    Border,
+    Primary,
+    PrimaryForeground,
+    Note,
+    Rgb(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Move(Point),
+    Line(Point),
+    Quad {
+        control: Point,
+        to: Point,
+    },
+    Cubic {
+        control1: Point,
+        control2: Point,
+        to: Point,
+    },
+    /// An arc of an ellipse, as in SVG.
+    Arc {
+        radii: Point,
+        large: bool,
+        sweep: bool,
+        to: Point,
+    },
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub color: Color,
+    pub width: f64,
+    pub dashed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    Path {
+        commands: Vec<Command>,
+        fill: Option<Color>,
+        stroke: Option<Stroke>,
+    },
+    /// One line of text. `at` is its middle, or the middle of its left end.
+    Text {
+        at: Point,
+        text: String,
+        size: f64,
+        color: Color,
+        align: Align,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    pub width: f64,
+    pub height: f64,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    /// Back to front.
+    pub marks: Vec<Mark>,
+}
+
+/// The Scene of a mermaid flowchart or sequence diagram, or why there is none.
+pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
+    // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
+    let site = SourcePresentationConfig::from_value(serde_json::json!({
+        "fontSize": TEXT,
+        "themeVariables": {"fontSize": format!("{TEXT}px")},
+        "flowchart": {"wrappingWidth": 200},
+    }));
+    let measured = measure.clone();
+    let environment = SvgEnvironment::default().with_line_width_measurer(move |text, style| {
+        let bold = style
+            .font_weight
+            .as_deref()
+            .is_some_and(|w| w == "bold" || w >= "600");
+        Some(measured(text, style.font_size, bold))
+    });
+    let output = Renderer::new()
+        .with_presentation_engine(MermaidEngine::new().with_site_config(site))
+        .render(RenderRequest::layout_json(
+            source,
+            OperationControl::new(),
+            SvgRequest::default().with_environment(environment),
+        ))
+        .map_err(|error| error.to_string())?;
+    let RenderOutput::LayoutJson(Some(output)) = output else {
+        return Err("no layout".into());
+    };
+    let mut json = Vec::new();
+    output
+        .layout()
+        .write_json_pretty(&mut json)
+        .map_err(|error| error.to_string())?;
+    let output: Output = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
+    // The layout holds coordinates only. Labels and arrow styles are in the semantic model.
+    let model = SemanticParser::new()
+        .parse_diagram_sync(source)
+        .map_err(|error| error.to_string())?
+        .model;
+    let mut draft = Draft {
+        scene: Scene::default(),
+        measure,
+    };
+    match (&output.layout, &model) {
+        (Layout::FlowchartV2(layout), SemanticDiagramModel::Flowchart(model)) => {
+            flowchart::draw(&mut draft, layout, model)
+        }
+        (Layout::SequenceDiagram(layout), SemanticDiagramModel::Sequence(model)) => {
+            sequence::draw(&mut draft, layout, model)
+        }
+        _ => return Err("only flowcharts and sequence diagrams are drawn".into()),
+    }
+    Ok(draft.finish())
+}
+
+const TEXT: f64 = 16.0;
+
+#[derive(Deserialize)]
+struct Output {
+    layout: Layout,
+}
+
+#[derive(Deserialize)]
+enum Layout {
+    FlowchartV2(flowchart::Layout),
+    SequenceDiagram(sequence::Layout),
+}
+
+/// A point as the layout writes it.
+#[derive(Clone, Copy, Deserialize)]
+struct Xy {
+    x: f64,
+    y: f64,
+}
+
+/// A box as the layout writes it: around its middle for a node, from its corner for the rest.
+#[derive(Clone, Copy, Deserialize)]
+struct Placed {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Placed {
+    fn around_middle(self) -> Rect {
+        Rect {
+            x: self.x - self.width / 2.0,
+            y: self.y - self.height / 2.0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn at_corner(self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+fn stroke(color: Color, width: f64) -> Option<Stroke> {
+    Some(Stroke {
+        color,
+        width,
+        dashed: false,
+    })
+}
+
+enum Head {
+    Point,
+    Open,
+    Circle,
+    Cross,
+}
+
+/// A Scene being drawn, back to front.
+struct Draft {
+    scene: Scene,
+    measure: Measure,
+}
+
+impl Draft {
+    fn path(&mut self, commands: Vec<Command>, fill: Option<Color>, stroke: Option<Stroke>) {
+        if !commands.is_empty() {
+            self.scene.marks.push(Mark::Path {
+                commands,
+                fill,
+                stroke,
+            });
+        }
+    }
+
+    fn polyline(&mut self, points: &[Point], stroke: Option<Stroke>) {
+        self.path(through(points), None, stroke);
+    }
+
+    fn polygon(&mut self, points: &[Point], fill: Option<Color>, stroke: Option<Stroke>) {
+        let mut commands = through(points);
+        commands.push(Command::Close);
+        self.path(commands, fill, stroke);
+    }
+
+    fn rect(&mut self, rect: Rect, radius: f64, fill: Option<Color>, stroke: Option<Stroke>) {
+        self.path(rounded(rect, radius), fill, stroke);
+    }
+
+    fn circle(&mut self, middle: Point, radius: f64, fill: Option<Color>, stroke: Option<Stroke>) {
+        self.ellipse(middle, (radius, radius), fill, stroke);
+    }
+
+    fn ellipse(
+        &mut self,
+        (x, y): Point,
+        (rx, ry): Point,
+        fill: Option<Color>,
+        stroke: Option<Stroke>,
+    ) {
+        let half = |to| Command::Arc {
+            radii: (rx, ry),
+            large: false,
+            sweep: true,
+            to,
+        };
+        let commands = vec![
+            Command::Move((x - rx, y)),
+            half((x + rx, y)),
+            half((x - rx, y)),
+            Command::Close,
+        ];
+        self.path(commands, fill, stroke);
+    }
+
+    /// The head of an arrow that reaches `tip` from the direction of `from`.
+    fn head(&mut self, head: Head, from: Point, tip: Point, color: Color) {
+        let (dx, dy) = (tip.0 - from.0, tip.1 - from.1);
+        let length = dx.hypot(dy).max(0.001);
+        let (x, y) = (dx / length, dy / length);
+        let at = |back: f64, side: f64| (tip.0 - x * back - y * side, tip.1 - y * back + x * side);
+        match head {
+            Head::Point => self.polygon(&[tip, at(9.0, 5.0), at(9.0, -5.0)], Some(color), None),
+            Head::Open => self.polyline(&[at(9.0, 5.0), tip, at(9.0, -5.0)], stroke(color, 1.5)),
+            Head::Circle => self.circle(at(4.0, 0.0), 4.0, Some(color), None),
+            Head::Cross => {
+                self.polyline(&[at(10.0, 5.0), at(0.0, -5.0)], stroke(color, 1.5));
+                self.polyline(&[at(10.0, -5.0), at(0.0, 5.0)], stroke(color, 1.5));
+            }
+        }
+    }
+
+    fn line_of_text(&mut self, at: Point, text: &str, size: f64, color: Color, align: Align) {
+        self.scene.marks.push(Mark::Text {
+            at,
+            text: text.to_string(),
+            size,
+            color,
+            align,
+        });
+    }
+
+    /// `lines`, `line_height` apart, the middle of the first one at `first`.
+    fn paragraph(&mut self, lines: &[String], first: Point, line_height: f64, color: Color) {
+        for (index, line) in lines.iter().enumerate() {
+            let at = (first.0, first.1 + index as f64 * line_height);
+            self.line_of_text(at, line, TEXT, color, Align::Center);
+        }
+    }
+
+    /// `text` in lines no wider than `width`, centred on `middle`.
+    fn label(&mut self, middle: Point, text: &str, width: f64, line_height: f64, color: Color) {
+        let lines = self.wrap(text, width);
+        let above = (lines.len() as f64 - 1.0) / 2.0 * line_height;
+        self.paragraph(&lines, (middle.0, middle.1 - above), line_height, color);
+    }
+
+    /// The lines of `text`, broken where it says to and between words where it is wider than
+    /// `width`. A word that is too wide on its own is broken between characters.
+    fn wrap(&self, text: &str, width: f64) -> Vec<String> {
+        // The layout measured the same text to get `width`, so allow for rounding.
+        let fits = |line: &str| (self.measure)(line, TEXT, false) <= width + 2.0;
+        let text = text
+            .replace("<br />", "\n")
+            .replace("<br/>", "\n")
+            .replace("<br>", "\n");
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut line = String::new();
+            for word in paragraph.split_whitespace() {
+                let longer = if line.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{line} {word}")
+                };
+                if fits(&longer) {
+                    line = longer;
+                    continue;
+                }
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                for character in word.chars() {
+                    line.push(character);
+                    if !fits(&line) && line.chars().count() > 1 {
+                        line.pop();
+                        lines.push(std::mem::replace(&mut line, character.to_string()));
+                    }
+                }
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// Moves everything so that the Scene starts at its origin, with a margin around it.
+    fn finish(self) -> Scene {
+        const MARGIN: f64 = 8.0;
+        let Draft { mut scene, measure } = self;
+        let mut extent: Vec<Point> = Vec::new();
+        for Node { bounds: b, .. } in &scene.nodes {
+            extent.extend([(b.x, b.y), (b.x + b.width, b.y + b.height)]);
+        }
+        for mark in &mut scene.marks {
+            match mark {
+                Mark::Path { commands, .. } => {
+                    for command in commands {
+                        extent.extend(command.points().map(|point| *point));
+                    }
+                }
+                Mark::Text {
+                    at,
+                    text,
+                    size,
+                    align,
+                    ..
+                } => {
+                    let width = measure(text, *size, false);
+                    let left = match align {
+                        Align::Left => at.0,
+                        Align::Center => at.0 - width / 2.0,
+                    };
+                    extent.extend([(left, at.1 - *size), (left + width, at.1 + *size)]);
+                }
+            }
+        }
+        let Some(&first) = extent.first() else {
+            return scene;
+        };
+        let (min, max) = extent.iter().fold((first, first), |(min, max), p| {
+            (
+                (min.0.min(p.0), min.1.min(p.1)),
+                (max.0.max(p.0), max.1.max(p.1)),
+            )
+        });
+        let shift = |point: &mut Point| {
+            point.0 += MARGIN - min.0;
+            point.1 += MARGIN - min.1;
+        };
+        for node in &mut scene.nodes {
+            node.bounds.x += MARGIN - min.0;
+            node.bounds.y += MARGIN - min.1;
+        }
+        scene
+            .edges
+            .iter_mut()
+            .flat_map(|e| &mut e.points)
+            .for_each(shift);
+        for mark in &mut scene.marks {
+            match mark {
+                Mark::Path { commands, .. } => commands
+                    .iter_mut()
+                    .flat_map(Command::points)
+                    .for_each(shift),
+                Mark::Text { at, .. } => shift(at),
+            }
+        }
+        scene.width = max.0 - min.0 + 2.0 * MARGIN;
+        scene.height = max.1 - min.1 + 2.0 * MARGIN;
+        scene
+    }
+}
+
+impl Command {
+    fn points(&mut self) -> impl Iterator<Item = &mut Point> {
+        let points = match self {
+            Self::Move(to) | Self::Line(to) | Self::Arc { to, .. } => [Some(to), None, None],
+            Self::Quad { control, to } => [Some(control), Some(to), None],
+            Self::Cubic {
+                control1,
+                control2,
+                to,
+            } => [Some(control1), Some(control2), Some(to)],
+            Self::Close => [None, None, None],
+        };
+        points.into_iter().flatten()
+    }
+}
+
+/// Straight lines from each point to the next.
+fn through(points: &[Point]) -> Vec<Command> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(index, &point)| match index {
+            0 => Command::Move(point),
+            _ => Command::Line(point),
+        })
+        .collect()
+}
+
+fn rounded(rect: Rect, radius: f64) -> Vec<Command> {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = rect;
+    let (right, bottom) = (x + width, y + height);
+    let r = radius.min(width / 2.0).min(height / 2.0);
+    if r <= 0.0 {
+        let mut commands = through(&[(x, y), (right, y), (right, bottom), (x, bottom)]);
+        commands.push(Command::Close);
+        return commands;
+    }
+    let corner = |to| Command::Arc {
+        radii: (r, r),
+        large: false,
+        sweep: true,
+        to,
+    };
+    vec![
+        Command::Move((x + r, y)),
+        Command::Line((right - r, y)),
+        corner((right, y + r)),
+        Command::Line((right, bottom - r)),
+        corner((right - r, bottom)),
+        Command::Line((x + r, bottom)),
+        corner((x, bottom - r)),
+        Command::Line((x, y + r)),
+        corner((x + r, y)),
+        Command::Close,
+    ]
+}
