@@ -5,6 +5,7 @@
 mod common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -17,7 +18,8 @@ use ahi::protocol::{ReadOnly, Request, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
 
-/// A HOME whose `config.toml` lists the fake Agent. Dropping it stops its Server.
+/// A HOME whose `config.toml` lists the fake Agent, with a notifier that only writes down what it
+/// is asked to show. Dropping it stops its Server.
 struct Home(tempfile::TempDir);
 
 impl Home {
@@ -25,6 +27,17 @@ impl Home {
         // Short, as macOS limits the path of a socket to 104 bytes.
         let home = Self(tempfile::tempdir_in("/tmp").unwrap());
         std::fs::create_dir(home.directory()).unwrap();
+        std::fs::create_dir(home.0.path().join("bin")).unwrap();
+        // The one of macOS and the one of Linux. An argument a line.
+        for name in ["osascript", "notify-send"] {
+            let notifier = home.0.path().join("bin").join(name);
+            std::fs::write(
+                &notifier,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >>\"$HOME/notified\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         home.play(scenario);
         home
     }
@@ -46,8 +59,29 @@ impl Home {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
-        command.args(args).env("HOME", self.0.path());
+        let path = std::env::var("PATH").unwrap();
         command
+            .args(args)
+            .env("HOME", self.0.path())
+            .env("PATH", format!("{}/bin:{path}", self.0.path().display()));
+        command
+    }
+
+    /// The arguments of the notifier, once it has shown `text`.
+    fn notified(&self, text: &str) -> Vec<String> {
+        for _ in 0..1000 {
+            let written = std::fs::read_to_string(self.0.path().join("notified"));
+            let lines: Vec<String> = written
+                .iter()
+                .flat_map(|w| w.lines())
+                .map(Into::into)
+                .collect();
+            if lines.iter().any(|line| line == text) {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no notification of {text:?}")
     }
 
     fn window(&self) -> Window {
@@ -305,6 +339,42 @@ fn a_permission_request_waits_for_a_window_to_answer_it() {
     window.until(id, done);
 
     assert_eq!(window.items(id).last(), Some(&reply("once", true)));
+}
+
+#[test]
+fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_attached() {
+    let home = Home::new(
+        r#"[{"wait": 500}, {"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"}, "options": [
+            {"optionId": "once", "name": "Allow", "kind": "allow_once"}
+        ]}}]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+
+    // The window tells of this one itself.
+    let mut window = home.window();
+    let watched = window.open_session(&home);
+    window.prompt(watched, "watched");
+    while window.next() != Change::NeedsYou(watched) {}
+
+    let unwatched = window.open_session(&home);
+    let title = r#"-e "quoted" $(title)"#;
+    window.prompt(unwatched, title);
+    window.until(unwatched, |s| s.conversation.items().len() == 1);
+    window.client.close();
+    // Connected and saying nothing, as a client that is no window.
+    let _other = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
+
+    let arguments = home.notified(&format!("확인 필요: {title}"));
+
+    let space = home.0.path().file_name().unwrap().to_str().unwrap();
+    assert!(arguments.ends_with(&[space.into(), format!("확인 필요: {title}")]));
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument.contains("watched"))
+    );
 }
 
 #[test]

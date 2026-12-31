@@ -126,7 +126,7 @@ pub fn stop(directory: &Path) -> io::Result<()> {
     let Some(client) = unix::attach(directory)? else {
         return Ok(());
     };
-    // With no hello first: one of another version is stopped too.
+    // No hello, as it is no window, and so one of another version is stopped too.
     client.send(Request::Stop);
     // Closed once it has ended them.
     while client.messages.recv_blocking().is_ok() {}

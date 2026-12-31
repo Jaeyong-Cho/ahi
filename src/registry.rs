@@ -10,6 +10,7 @@ use smol::channel::Receiver;
 use crate::config::Agent;
 use crate::connection::{self, Connection, Event};
 use crate::conversation::{Conversation, Item, Status};
+use crate::language::tr;
 use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
 use crate::store::{AcpSession, Record, Store};
 
@@ -372,12 +373,30 @@ impl Registry {
         became_needs_you(before, session.conversation.status())
     }
 
+    /// The title and body of the OS notification that the Session needs the user.
+    pub fn needs_you_notice(&self, id: SessionId) -> Option<(String, String)> {
+        let mut spaces = self.spaces.iter();
+        let space = spaces.find(|space| space.sessions.iter().any(|session| session.id == id))?;
+        let title = self.session(id).and_then(Session::title).unwrap_or("");
+        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
+        Some((space_name(&space.directory), body))
+    }
+
     /// Ends the processes of all Agents.
     pub fn disconnect(&mut self) {
         for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
             session.connection = None;
         }
     }
+}
+
+/// What a Space is called: the name of its directory.
+pub fn space_name(directory: &Path) -> String {
+    directory
+        .file_name()
+        .unwrap_or(directory.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Milliseconds since the Unix epoch.
