@@ -76,6 +76,9 @@ pub enum Message {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub spaces: Vec<SpaceSnapshot>,
+    /// The names of those of the `config.toml` of the Server, which starts them.
+    #[serde(default)]
+    pub agents: Vec<String>,
     pub problems: Vec<String>,
 }
 

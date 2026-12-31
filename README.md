@@ -42,6 +42,19 @@ When the Agent asks for permission, choose on the card. To use the keys (y: allo
 allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card
 that you can see, from its top when it does not fit. Otherwise it first scrolls to the card.
 
+## Another machine
+
+A window can show the Sessions of the ahi on another computer, with macOS or Linux on both:
+
+```sh
+ahi --connect <host>
+```
+
+`<host>` is what you give `ssh`. Sign in with a key, as the window asks for no password. There,
+`ssh <host> ahi connect` must find `ahi`: on the `PATH` of a command that `ssh` runs, which on a Mac
+is not where the app is installed. The Agents are those of the `config.toml` on that computer, and a
+Space is added by typing its path there. Closing the window leaves them running.
+
 ## Install
 
 The releases are for Macs with Apple silicon, and for Linux and Windows on x86_64.

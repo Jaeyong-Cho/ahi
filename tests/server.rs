@@ -351,3 +351,70 @@ fn a_server_in_the_process_of_the_window_saves_as_it_closes() {
     assert_eq!(window.items(id), [user("hi"), reply("yes", true)]);
     window.client.close();
 }
+
+/// A window on another machine: `ahi connect`, which `ssh` would run there.
+#[test]
+fn a_window_through_ahi_connect_has_the_same_conversation_as_one_on_the_socket() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 500}, {"reply": "lo"}]"#);
+    let connect = || Window::of(client::through(home.command(&["connect"])).unwrap());
+    // It starts the Server, as none answers.
+    let mut remote = connect();
+    let id = remote.open_session(&home);
+    let mut local = home.window();
+    remote.prompt(id, "hi");
+    local.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    remote.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    assert_eq!(remote.items(id), [user("hi"), reply("Hello", true)]);
+    assert_eq!(local.items(id), remote.items(id));
+
+    remote.client.close();
+
+    assert_eq!(connect().items(id), local.items(id));
+}
+
+#[test]
+fn ahi_connect_that_fails_says_why() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo 'sh: ahi: command not found' >&2; exit 127"]);
+    let error = client::through(command).err().unwrap().to_string();
+    assert!(error.contains("ahi: command not found"), "{error}");
+}
+
+#[test]
+fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
+    let home = Home::new("[]");
+    std::fs::create_dir(home.0.path().join("proj")).unwrap();
+    let (client, snapshot) = client::through(home.command(&["connect"])).unwrap();
+    assert_eq!(snapshot.agents, ["Fake"]);
+    let mut window = Window::of((client, snapshot));
+    let mut add = |directory: &str| {
+        window.client.send(Request::AddSpace {
+            directory: directory.into(),
+        });
+        window.next()
+    };
+    let added = Change::SpaceAdded {
+        directory: home.0.path().join("proj"),
+        yours: true,
+    };
+
+    assert_eq!(add("~/proj/"), added);
+    assert_eq!(add("proj"), added);
+    assert!(matches!(add("~/porj"), Change::Problem(why) if why.contains("porj")));
+    assert_eq!(window.registry.spaces().len(), 1);
+}
+
+/// A window on another machine cannot read that file.
+#[test]
+fn a_window_is_told_what_is_wrong_in_the_config_of_the_server() {
+    let home = Home::new("[]");
+    std::fs::write(home.directory().join("config.toml"), "language = 1").unwrap();
+
+    let (_client, snapshot) = client::through(home.command(&["connect"])).unwrap();
+
+    assert!(
+        snapshot.problems[0].starts_with("config.toml: language"),
+        "{:?}",
+        snapshot.problems
+    );
+}

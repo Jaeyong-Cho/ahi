@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ahi::client::{self, Client};
-use ahi::config::{self, Agent, Config};
+use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::protocol::{Request, Snapshot};
@@ -16,7 +16,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,13 +26,23 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::session_view::SessionView;
 
+/// The machine of a Server that is not this one.
+struct Remote {
+    host: String,
+    /// Where the user types the directory of a new Space, as no folder picker shows those of
+    /// another machine.
+    path: Entity<InputState>,
+}
+
 pub struct SpacesView {
+    /// `None` when the Server is that of this computer.
+    remote: Option<Remote>,
     /// The window's copy of what the Server holds.
     registry: Entity<Registry>,
     /// To the Server.
     requests: Sender<Request>,
-    /// Those of `config.toml`. A new Session starts the first one.
-    agents: Vec<Agent>,
+    /// The names of those that the Server has. A new Session starts the first one.
+    agents: Vec<String>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
     views: HashMap<SessionId, Entity<SessionView>>,
@@ -39,18 +51,37 @@ pub struct SpacesView {
 }
 
 impl SpacesView {
-    /// Attaches to the Server, and shows the Space of the current directory.
-    pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Attaches to the Server, of `host` if there is one, and shows the Space of the current
+    /// directory.
+    pub fn new(
+        config: Config,
+        host: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut problems: Vec<String> = config
             .problems
             .into_iter()
             .map(|problem| format!("config.toml: {problem}"))
             .collect();
-        let (mirror, requests) = match connect() {
+        let mut agents = Vec::new();
+        let (mirror, requests) = match connect(host.as_deref()) {
             Ok((client, snapshot)) => {
                 let requests = client.requests();
-                problems.extend(snapshot.problems);
-                listen(client.messages(), requests.clone(), window, cx);
+                agents = snapshot.agents;
+                // Those of the same `config.toml` are there already.
+                for problem in snapshot.problems {
+                    if !problems.contains(&problem) {
+                        problems.push(problem);
+                    }
+                }
+                listen(
+                    client.messages(),
+                    requests.clone(),
+                    host.clone(),
+                    window,
+                    cx,
+                );
                 close_on_quit(client, cx);
                 (Registry::mirror(snapshot.spaces), requests)
             }
@@ -81,24 +112,43 @@ impl SpacesView {
                 });
             });
         });
+        let remote = host.map(|host| {
+            let path = cx.new(|cx| InputState::new(window, cx));
+            cx.subscribe(&path, |this, path, event, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let typed = path.read(cx).value();
+                    let directory = PathBuf::from(typed.trim());
+                    if !directory.as_os_str().is_empty() {
+                        this.send(Request::AddSpace { directory });
+                    }
+                }
+            })
+            .detach();
+            Remote { host, path }
+        });
         let mut this = Self {
+            remote,
             registry,
             requests,
-            agents: config.agents,
+            agents,
             problems,
             views: HashMap::new(),
             selected: None,
             _subscription: subscription,
         };
-        match std::env::current_dir() {
+        // The current directory is one of this computer.
+        let here = this.remote.is_none().then(std::env::current_dir);
+        match here {
             // An app opened from Finder runs in `/`, which is no project.
-            Ok(directory) if directory.parent().is_some() => this.add_space(directory, window, cx),
-            Ok(_) => {
+            Some(Ok(directory)) if directory.parent().is_some() => {
+                this.add_space(directory, window, cx)
+            }
+            Some(Err(error)) => this.problems.push(error.to_string()),
+            _ => {
                 if let Some(id) = this.registry.read(cx).latest() {
                     this.select(id, window, cx);
                 }
             }
-            Err(error) => this.problems.push(error.to_string()),
         }
         this
     }
@@ -127,7 +177,15 @@ impl SpacesView {
             Change::SpaceAdded {
                 directory,
                 yours: true,
-            } => self.add_space(directory, window, cx),
+            } => {
+                if let Some(remote) = &self.remote {
+                    // Kept until now, to be mended when it names no directory.
+                    remote
+                        .path
+                        .update(cx, |path, cx| path.set_value("", window, cx));
+                }
+                self.add_space(directory, window, cx)
+            }
             Change::SessionOpened {
                 session,
                 yours: true,
@@ -178,7 +236,7 @@ impl SpacesView {
         };
         self.send(Request::OpenSession {
             directory: self.registry.read(cx).spaces()[space].directory.clone(),
-            agent: agent.name.clone(),
+            agent: agent.clone(),
         });
     }
 
@@ -186,7 +244,12 @@ impl SpacesView {
         self.selected = Some(id);
         let view = self.views.entry(id).or_insert_with(|| {
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
-            cx.new(|cx| SessionView::new(registry, id, requests, window, cx))
+            let spaces = registry.read(cx).spaces().iter();
+            let directory = spaces
+                .filter(|_| self.remote.is_none())
+                .find(|space| space.sessions.iter().any(|session| session.id == id))
+                .map(|space| space.directory.clone());
+            cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
         });
         view.update(cx, |view, cx| view.focus(window, cx));
         cx.notify();
@@ -210,14 +273,23 @@ impl SpacesView {
             .p_2()
             .gap_3()
             .children(spaces)
-            .child(
-                Button::new("add-space")
+            .child(match &self.remote {
+                Some(remote) => v_flex()
+                    .gap_1()
+                    .child(div().text_xs().child(tr(
+                        format!("Add Space: a path on {}", remote.host),
+                        format!("Space 추가: {}의 경로", remote.host),
+                    )))
+                    .child(Input::new(&remote.path).small())
+                    .into_any_element(),
+                None => Button::new("add-space")
                     .ghost()
                     .small()
                     .icon(IconName::FolderPlus)
                     .label(tr("Add Space", "Space 추가"))
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx)))
+                    .into_any_element(),
+            })
     }
 
     fn space(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
@@ -287,8 +359,11 @@ impl SpacesView {
     }
 }
 
-/// Attaches to the Server, which is started unless it runs.
-fn connect() -> io::Result<(Client, Snapshot)> {
+/// Attaches to the Server of `host`, or to that of this computer, which is started unless it runs.
+fn connect(host: Option<&str>) -> io::Result<(Client, Snapshot)> {
+    if let Some(host) = host {
+        return client::remote(host);
+    }
     let directory = config::directory()
         .ok_or_else(|| io::Error::other(tr("no home directory", "홈 디렉터리가 없습니다")))?;
     let mut server = Command::new(std::env::current_exe()?);
@@ -299,6 +374,7 @@ fn connect() -> io::Result<(Client, Snapshot)> {
 fn listen(
     messages: Receiver<ahi::protocol::Message>,
     requests: Sender<Request>,
+    host: Option<String>,
     window: &mut Window,
     cx: &mut Context<SpacesView>,
 ) {
@@ -323,11 +399,21 @@ fn listen(
                 registry.close_turns();
                 cx.notify();
             });
-            let stopped = tr(
-                "The Server stopped. Restart ahi to go on.",
-                "Server가 멈췄습니다. 계속하려면 ahi를 다시 시작하세요.",
-            );
-            this.report(stopped.to_string(), cx);
+            let stopped = match &host {
+                // It may well go on there.
+                Some(host) => tr(
+                    format!("Lost the Server of {host}. Restart ahi to go on."),
+                    format!(
+                        "{host}의 Server와 연결이 끊겼습니다. 계속하려면 ahi를 다시 시작하세요."
+                    ),
+                ),
+                None => tr(
+                    "The Server stopped. Restart ahi to go on.",
+                    "Server가 멈췄습니다. 계속하려면 ahi를 다시 시작하세요.",
+                )
+                .to_string(),
+            };
+            this.report(stopped, cx);
         });
     })
     .detach();
