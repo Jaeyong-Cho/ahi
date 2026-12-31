@@ -40,7 +40,8 @@ struct LaidEdge {
 struct Shape {
     id: String,
     allocated: Placed,
-    boundary: Outline,
+    /// None for a shape that is only its label or its decorations, such as `text` or `brace`.
+    boundary: Option<Outline>,
     label_bounds: Option<Placed>,
     #[serde(default)]
     decorations: Vec<Decoration>,
@@ -172,7 +173,8 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
             let last = points.len() - 1;
             for (id, end, next) in [(&edge.from, 0, 1), (&edge.to, last, last - 1)] {
                 if let Some(shape) = layout.shapes.iter().find(|s| s.id == *id)
-                    && (edge.from == edge.to || matches!(shape.boundary, Outline::Polygon { .. }))
+                    && (edge.from == edge.to
+                        || matches!(shape.boundary, Some(Outline::Polygon { .. })))
                 {
                     points[end] = shape.border_toward(points[next]);
                 }
@@ -289,7 +291,9 @@ impl Shape {
     fn draw(&self, draft: &mut Draft, node: &FlowNode, paint: Paint) {
         let middle = (self.allocated.x, self.allocated.y);
         let border = stroke(paint.border, 1.5);
-        self.boundary.draw(draft, middle, Some(paint.fill), border);
+        if let Some(boundary) = &self.boundary {
+            boundary.draw(draft, middle, Some(paint.fill), border);
+        }
         let decorate = |draft: &mut Draft, after_label: bool| {
             for decoration in &self.decorations {
                 let Some(geometry) = &decoration.geometry else {
@@ -326,9 +330,9 @@ impl Shape {
         let (dx, dy) = (toward.0 - middle.0, toward.1 - middle.1);
         // How far along (dx, dy) the border is.
         let reach = match &self.boundary {
-            Outline::Circle { radius, .. } => radius / dx.hypot(dy),
-            Outline::Ellipse { rx, ry, .. } => 1.0 / (dx / rx).hypot(dy / ry),
-            Outline::Polygon { points } => reach((dx, dy), points),
+            Some(Outline::Circle { radius, .. }) => radius / dx.hypot(dy),
+            Some(Outline::Ellipse { rx, ry, .. }) => 1.0 / (dx / rx).hypot(dy / ry),
+            Some(Outline::Polygon { points }) => reach((dx, dy), points),
             _ => {
                 let (w, h) = (self.allocated.width / 2.0, self.allocated.height / 2.0);
                 reach((dx, dy), &[[-w, -h], [w, -h], [w, h], [-w, h]])

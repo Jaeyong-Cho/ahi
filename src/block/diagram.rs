@@ -1,7 +1,9 @@
 //! A diagram as what to paint and where.
 
 mod flowchart;
+mod pie;
 mod sequence;
+mod xychart;
 
 use std::sync::Arc;
 
@@ -12,6 +14,8 @@ use merman::{
     SourcePresentationConfig, SvgRequest,
 };
 use serde::Deserialize;
+
+use crate::language::tr;
 
 /// The width of one line of text at (size, bold), in the font that will paint it.
 pub type Measure = Arc<dyn Fn(&str, f64, bool) -> f64 + Send + Sync>;
@@ -52,6 +56,8 @@ pub enum Color {
     Primary,
     PrimaryForeground,
     Note,
+    /// The color of a series of a chart, by its position.
+    Series(usize),
     Rgb(u32),
 }
 
@@ -89,6 +95,7 @@ pub struct Stroke {
 pub enum Align {
     Left,
     Center,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,7 +105,7 @@ pub enum Mark {
         fill: Option<Color>,
         stroke: Option<Stroke>,
     },
-    /// One line of text. `at` is its middle, or the middle of its left end.
+    /// One line of text. `at` is its middle, or the middle of the end that `align` names.
     Text {
         at: Point,
         text: String,
@@ -118,7 +125,8 @@ pub struct Scene {
     pub marks: Vec<Mark>,
 }
 
-/// The Scene of a mermaid flowchart or sequence diagram, or why there is none.
+/// The Scene of a mermaid flowchart, sequence diagram, pie chart or XY chart, or why there is
+/// none.
 pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
     let site = SourcePresentationConfig::from_value(serde_json::json!({
@@ -134,6 +142,24 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
             .is_some_and(|w| w == "bold" || w >= "600");
         Some(measured(text, style.font_size, bold))
     });
+    // The layout holds coordinates only. Labels, values and arrow styles are in the semantic
+    // model.
+    let model = SemanticParser::new()
+        .parse_diagram_sync(source)
+        .map_err(|error| error.to_string())?
+        .model;
+    let empty = match &model {
+        SemanticDiagramModel::Flowchart(model) => {
+            model.nodes.is_empty() && model.subgraphs.is_empty()
+        }
+        SemanticDiagramModel::Sequence(model) => model.actor_order.is_empty(),
+        SemanticDiagramModel::Pie(model) => model.sections.is_empty(),
+        SemanticDiagramModel::XyChart(model) => model.plots.is_empty(),
+        _ => false,
+    };
+    if empty {
+        return Err(tr("there is nothing to draw", "그릴 내용이 없습니다").into());
+    }
     let output = Renderer::new()
         .with_presentation_engine(MermaidEngine::new().with_site_config(site))
         .render(RenderRequest::layout_json(
@@ -151,11 +177,6 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         .write_json_pretty(&mut json)
         .map_err(|error| error.to_string())?;
     let output: Output = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
-    // The layout holds coordinates only. Labels and arrow styles are in the semantic model.
-    let model = SemanticParser::new()
-        .parse_diagram_sync(source)
-        .map_err(|error| error.to_string())?
-        .model;
     let mut draft = Draft {
         scene: Scene::default(),
         measure,
@@ -167,7 +188,17 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::SequenceDiagram(layout), SemanticDiagramModel::Sequence(model)) => {
             sequence::draw(&mut draft, layout, model)
         }
-        _ => return Err("only flowcharts and sequence diagrams are drawn".into()),
+        (Layout::PieDiagram(layout), SemanticDiagramModel::Pie(model)) => {
+            pie::draw(&mut draft, layout, model)
+        }
+        (Layout::XyChartDiagram(layout), SemanticDiagramModel::XyChart(model)) => {
+            xychart::draw(&mut draft, layout, model)
+        }
+        _ => {
+            return Err(
+                "only flowcharts, sequence diagrams, pie charts and XY charts are drawn".into(),
+            );
+        }
     }
     Ok(draft.finish())
 }
@@ -183,6 +214,8 @@ struct Output {
 enum Layout {
     FlowchartV2(flowchart::Layout),
     SequenceDiagram(sequence::Layout),
+    PieDiagram(pie::Layout),
+    XyChartDiagram(xychart::Layout),
 }
 
 /// A point as the layout writes it.
@@ -399,6 +432,7 @@ impl Draft {
                     let left = match align {
                         Align::Left => at.0,
                         Align::Center => at.0 - width / 2.0,
+                        Align::Right => at.0 - width,
                     };
                     extent.extend([(left, at.1 - *size), (left + width, at.1 + *size)]);
                 }

@@ -263,12 +263,205 @@ fn the_lines_of_a_message_stay_above_its_arrow() {
     }
 }
 
+/// The outline of each path filled with the color of the series `index`.
+fn filled(scene: &Scene, index: usize) -> Vec<&[Command]> {
+    scene
+        .marks
+        .iter()
+        .filter_map(|mark| match mark {
+            Mark::Path {
+                commands,
+                fill: Some(Color::Series(i)),
+                ..
+            } if *i == index => Some(commands.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The bars of a series of an XY chart as (left, top, right, bottom), without the marker of the
+/// legend.
+fn bars(scene: &Scene, index: usize) -> Vec<(f64, f64, f64, f64)> {
+    filled(scene, index)
+        .into_iter()
+        .filter_map(|commands| {
+            let [
+                Command::Move(a),
+                Command::Line(_),
+                Command::Line(c),
+                Command::Line(_),
+                Command::Close,
+            ] = commands
+            else {
+                return None;
+            };
+            (c.0 - a.0 > 20.0).then_some((a.0, a.1, c.0, c.1))
+        })
+        .collect()
+}
+
+/// The line through the points of a series of an XY chart.
+fn line(scene: &Scene, index: usize) -> Vec<Point> {
+    scene
+        .marks
+        .iter()
+        .find_map(|mark| match mark {
+            Mark::Path {
+                commands,
+                stroke: Some(stroke),
+                fill: None,
+            } if stroke.color == Color::Series(index) && commands.len() > 1 => Some(
+                commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        Command::Move(p) | Command::Line(p) => Some(*p),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn text_at(scene: &Scene, wanted: &str) -> Point {
+    scene
+        .marks
+        .iter()
+        .find_map(|mark| match mark {
+            Mark::Text { text, at, .. } if text == wanted => Some(*at),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{wanted}: {:?}", texts(scene)))
+}
+
 #[test]
-fn what_is_no_flowchart_or_sequence_diagram_is_an_error() {
+fn a_pie_chart_has_a_slice_and_a_legend_entry_for_each_value() {
+    let scene = scene("pie title Time\n  \"think\" : 45\n  \"tiny\" : 0.2\n  \"write\" : 55");
+    assert_eq!(
+        texts(&scene),
+        ["45%", "55%", "think", "tiny", "write", "Time"]
+    );
+    // A slice and the square of the legend. A value under 1% has no slice.
+    assert_eq!([0, 1, 2].map(|i| filled(&scene, i).len()), [2, 1, 2]);
+    // The first slice starts at twelve o'clock and goes clockwise.
+    let [
+        Command::Move(middle),
+        Command::Line(top),
+        Command::Arc { to, .. },
+        ..,
+    ] = filled(&scene, 0)[0]
+    else {
+        panic!("not a slice: {:?}", filled(&scene, 0)[0]);
+    };
+    assert!((top.0 - middle.0).abs() < 0.01 && top.1 < middle.1);
+    assert!(to.0 > middle.0);
+}
+
+#[test]
+fn a_pie_chart_with_show_data_shows_its_values() {
+    let scene = scene("pie showData\n  \"think\" : 45\n  \"write\" : 2.5");
+    let texts = texts(&scene);
+    assert!(
+        texts.contains(&"think [45]") && texts.contains(&"write [2.5]"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn a_bar_chart_has_a_bar_for_each_value_above_its_name() {
+    let scene = scene(
+        "xychart-beta\n  title \"Sessions\"\n  x-axis [Jan, Feb]\n  y-axis \"count\" 0 --> 20\n  \
+         bar [5, 10]",
+    );
+    let bars = bars(&scene, 0);
+    let [jan, feb] = bars[..] else {
+        panic!("{bars:?}");
+    };
+    assert!((jan.3 - feb.3).abs() < 0.01, "one floor: {bars:?}");
+    let height = |b: (f64, f64, f64, f64)| b.3 - b.1;
+    // Mermaid's scale starts a little above the floor, so twice the value is not quite twice the bar.
+    assert!(height(feb) / height(jan) > 1.8, "{bars:?}");
+    for (name, bar) in [("Jan", jan), ("Feb", feb)] {
+        let at = text_at(&scene, name);
+        assert!(at.0 > bar.0 && at.0 < bar.2 && at.1 > bar.3, "{name}");
+    }
+    // GPUI has no rotated text, so the title of the y axis is a line of its own, under that of the
+    // chart and over everything else.
+    let (title, axis) = (text_at(&scene, "Sessions"), text_at(&scene, "count"));
+    assert!(title.1 + 16.0 <= axis.1, "{title:?} {axis:?}");
+    assert!(axis.1 + 12.0 <= text_at(&scene, "20").1, "{axis:?}");
+    assert!(axis.0 >= 0.0 && title.1 >= 0.0);
+}
+
+#[test]
+fn a_line_chart_goes_through_its_values_in_order() {
+    let scene = scene("xychart-beta\n  x-axis [a, b, c]\n  y-axis 0 --> 10\n  line [2, 8, 5]");
+    let points = line(&scene, 0);
+    assert_eq!(points.len(), 3);
+    assert!(points[1].1 < points[2].1 && points[2].1 < points[0].1);
+    assert!((points[0].0 - text_at(&scene, "a").0).abs() < 1.0);
+}
+
+#[test]
+fn the_series_of_an_xy_chart_differ_in_color_and_the_legend_follows() {
+    let scene = scene(
+        "xychart-beta\n  x-axis [a, b]\n  bar \"first\" [5, 9]\n  line [3, 8]\n  line \"third\" [1, 2]",
+    );
+    assert_eq!(bars(&scene, 0).len(), 2);
+    assert_eq!(line(&scene, 1).len(), 2);
+    assert_eq!(line(&scene, 2).len(), 2);
+    // The marker of each named series, beside its name.
+    let marker = |index: usize| {
+        scene.marks.iter().any(|mark| {
+            let Mark::Path {
+                commands,
+                fill,
+                stroke,
+            } = mark
+            else {
+                return false;
+            };
+            let Some(Command::Move(at)) = commands.first() else {
+                return false;
+            };
+            let colored = *fill == Some(Color::Series(index))
+                || stroke.is_some_and(|s| s.color == Color::Series(index));
+            colored
+                && at.0 < text_at(&scene, ["first", "", "third"][index]).0
+                && (at.1 - text_at(&scene, ["first", "", "third"][index]).1).abs() < 8.0
+        })
+    };
+    assert!(marker(0) && marker(2));
+}
+
+#[test]
+fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
+    let scene = scene(
+        "flowchart TD\n  A@{ shape: brace, label: \"why\" } --> B@{ shape: text, label: \"note\" }\n  \
+         B --> C@{ icon: \"fa:user\", label: \"who\" }\n  C --> D@{ img: \"https://x/y.png\", label: \"pic\" }",
+    );
+    assert_eq!(texts(&scene), ["why", "note", "who", "pic"]);
+    assert_eq!(scene.edges.len(), 3);
+}
+
+#[test]
+fn a_diagram_with_nothing_in_it_says_so() {
+    for source in ["flowchart TD", "sequenceDiagram", "pie", "xychart-beta"] {
+        assert_eq!(
+            diagram::build(source, measure()).unwrap_err(),
+            "there is nothing to draw",
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn what_is_no_diagram_that_ahi_draws_is_an_error() {
     for source in [
         "flowchart TD\n  A[start] -->",
         "sequenceDiagram\n  A->>",
-        "pie\n  \"a\": 1",
+        "pie\n  \"a\": x",
         "gantt\n  title t",
         "not a diagram",
         "",

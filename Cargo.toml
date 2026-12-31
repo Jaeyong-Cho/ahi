@@ -20,7 +20,9 @@ markdown = "1"
 # Parses mermaid and lays it out; ahi paints it (see src/block).
 merman = { version = "=0.14.0", default-features = false, features = [
     "diagram-flowchart",
+    "diagram-pie",
     "diagram-sequence",
+    "diagram-xychart",
     "layout-dagre",
 ] }
 # The files a `@` in the prompt completes to, without what git ignores.
