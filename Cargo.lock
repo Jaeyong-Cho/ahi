@@ -3410,6 +3410,7 @@ dependencies = [
  "ignore",
  "serde",
  "serde_json",
+ "similar",
  "smol",
  "sys-locale",
  "tempfile",

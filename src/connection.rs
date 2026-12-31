@@ -9,7 +9,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate,
+    SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
@@ -17,6 +17,7 @@ use agent_client_protocol::{
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
+use crate::conversation::{ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -29,7 +30,8 @@ pub enum Event {
     /// A prompt of the user is on its way.
     Prompted(String),
     ReplyChunk(String),
-    ToolCalled,
+    ToolCalled(ToolCall),
+    ToolCallUpdated(ToolCallUpdate),
     /// The commands the Agent has now, in place of any it had.
     Commands(Vec<Command>),
     TurnEnded,
@@ -134,7 +136,6 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
-                        SessionUpdate::ToolCall(_) => Some(Event::ToolCalled),
                         SessionUpdate::AvailableCommandsUpdate(update) => Some(Event::Commands(
                             update
                                 .available_commands
@@ -145,6 +146,22 @@ async fn run(
                                 })
                                 .collect(),
                         )),
+                        SessionUpdate::ToolCall(call) => Some(Event::ToolCalled(ToolCall {
+                            id: call.tool_call_id.to_string(),
+                            title: call.title,
+                            kind: tool_kind(call.kind),
+                            status: tool_status(call.status),
+                            content: tool_content(call.content),
+                        })),
+                        SessionUpdate::ToolCallUpdate(update) => {
+                            Some(Event::ToolCallUpdated(ToolCallUpdate {
+                                id: update.tool_call_id.to_string(),
+                                title: update.fields.title,
+                                kind: update.fields.kind.map(tool_kind),
+                                status: update.fields.status.map(tool_status),
+                                content: update.fields.content.map(tool_content),
+                            }))
+                        }
                         _ => None,
                     };
                     if let Some(event) = event {
@@ -198,6 +215,51 @@ async fn run(
             }
         })
         .await
+}
+
+fn tool_kind(kind: AcpToolKind) -> ToolKind {
+    match kind {
+        AcpToolKind::Read => ToolKind::Read,
+        AcpToolKind::Edit => ToolKind::Edit,
+        AcpToolKind::Delete => ToolKind::Delete,
+        AcpToolKind::Move => ToolKind::Move,
+        AcpToolKind::Search => ToolKind::Search,
+        AcpToolKind::Execute => ToolKind::Execute,
+        AcpToolKind::Think => ToolKind::Think,
+        AcpToolKind::Fetch => ToolKind::Fetch,
+        _ => ToolKind::Other,
+    }
+}
+
+fn tool_status(status: ToolCallStatus) -> ToolStatus {
+    match status {
+        ToolCallStatus::InProgress => ToolStatus::InProgress,
+        ToolCallStatus::Completed => ToolStatus::Completed,
+        ToolCallStatus::Failed => ToolStatus::Failed,
+        _ => ToolStatus::Pending,
+    }
+}
+
+/// What of the content hai can show: text, diffs and terminals.
+fn tool_content(content: Vec<ToolCallContent>) -> Vec<ToolContent> {
+    content
+        .into_iter()
+        .filter_map(|content| match content {
+            ToolCallContent::Content(content) => match content.content {
+                ContentBlock::Text(text) => Some(ToolContent::Text(text.text)),
+                _ => None,
+            },
+            ToolCallContent::Diff(diff) => Some(ToolContent::Diff {
+                path: diff.path,
+                old: diff.old_text,
+                new: diff.new_text,
+            }),
+            ToolCallContent::Terminal(terminal) => {
+                Some(ToolContent::Terminal(terminal.terminal_id.to_string()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The error without the JSON around it.
