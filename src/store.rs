@@ -1,0 +1,180 @@
+//! What outlives the app, in the directory of ahi. Independent of GPUI.
+//!
+//! - `spaces.json`: the directories of the Spaces.
+//! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
+//!   they are the index and a damaged one costs only its Session.
+//! - `sessions/<key>/transcript.jsonl`: its items, one on a line.
+//!
+//! A file is written beside itself and then renamed over itself, so that it is whole whenever the
+//! app dies.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::conversation::{Item, Status};
+
+const SPACES: &str = "spaces.json";
+const RECORD: &str = "session.json";
+const TRANSCRIPT: &str = "transcript.jsonl";
+
+/// The session that the Agent knows a Session by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSession {
+    pub id: String,
+    /// Whether the Agent said that it can load it again.
+    pub loads: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Record {
+    /// The directory of the Space.
+    pub directory: PathBuf,
+    /// The name of the Agent in `config.toml`.
+    pub agent: String,
+    pub acp: Option<AcpSession>,
+    pub title: Option<String>,
+    /// The last one. A restored Session has no turn open, whatever it says.
+    pub status: Status,
+    /// Milliseconds since the Unix epoch.
+    pub created: u64,
+    pub changed: u64,
+}
+
+pub struct StoredSession {
+    /// The name of its directory.
+    pub key: String,
+    pub record: Record,
+    pub items: Vec<Item>,
+}
+
+#[derive(Default)]
+pub struct Stored {
+    pub spaces: Vec<PathBuf>,
+    /// The oldest first.
+    pub sessions: Vec<StoredSession>,
+    /// What could not be read, for the user to know.
+    pub problems: Vec<String>,
+}
+
+pub struct Store {
+    directory: PathBuf,
+}
+
+impl Store {
+    pub fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    /// Everything that can be read. A file with anything unreadable in it is copied to `.bak`, as
+    /// the next save rewrites it.
+    pub fn load(&self) -> Stored {
+        let mut stored = Stored::default();
+        let spaces = self.directory.join(SPACES);
+        if let Some(spaces) = read_json(&spaces, &mut stored.problems) {
+            stored.spaces = spaces;
+        }
+        let sessions = self.directory.join("sessions");
+        let entries = match fs::read_dir(&sessions) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report(&sessions, &error, &mut stored.problems);
+                return stored;
+            }
+        };
+        for entry in entries.flatten() {
+            let directory = entry.path();
+            let Some(record) = read_json(&directory.join(RECORD), &mut stored.problems) else {
+                continue;
+            };
+            let transcript = directory.join(TRANSCRIPT);
+            let Some(items) = read_transcript(&transcript, &mut stored.problems) else {
+                continue;
+            };
+            stored.sessions.push(StoredSession {
+                key: entry.file_name().to_string_lossy().into_owned(),
+                record,
+                items,
+            });
+        }
+        stored
+            .sessions
+            .sort_by(|a, b| (a.record.created, &a.key).cmp(&(b.record.created, &b.key)));
+        stored
+    }
+
+    pub fn save_spaces(&self, spaces: &[&Path]) -> io::Result<()> {
+        write(&self.directory.join(SPACES), &serde_json::to_vec(spaces)?)
+    }
+
+    pub fn save_session(&self, key: &str, record: &Record, items: &[Item]) -> io::Result<()> {
+        let directory = self.directory.join("sessions").join(key);
+        let mut transcript = Vec::new();
+        for item in items {
+            serde_json::to_writer(&mut transcript, item)?;
+            transcript.push(b'\n');
+        }
+        // The record last: a Session is there once it has one.
+        write(&directory.join(TRANSCRIPT), &transcript)?;
+        write(&directory.join(RECORD), &serde_json::to_vec(record)?)
+    }
+}
+
+/// Reports `error` unless it says that there is no such file.
+fn report(file: &Path, error: &io::Error, problems: &mut Vec<String>) {
+    if error.kind() != io::ErrorKind::NotFound {
+        problems.push(format!("{}: {error}", file.display()));
+    }
+}
+
+fn keep_aside(file: &Path, problem: impl std::fmt::Display, problems: &mut Vec<String>) {
+    let mut aside = file.as_os_str().to_owned();
+    aside.push(".bak");
+    let _ = fs::copy(file, aside);
+    problems.push(format!("{}: {problem}", file.display()));
+}
+
+fn read_json<T: DeserializeOwned>(file: &Path, problems: &mut Vec<String>) -> Option<T> {
+    let bytes = fs::read(file)
+        .map_err(|error| report(file, &error, problems))
+        .ok()?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| keep_aside(file, error, problems))
+        .ok()
+}
+
+/// The items of the lines that can be read. `None` when the file is there and cannot be: a Session
+/// shown without them would be saved over them.
+fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) => {
+            report(file, &error, problems);
+            return None;
+        }
+    };
+    let mut unread = 0;
+    let items = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_slice(line).map_err(|_| unread += 1).ok())
+        .collect();
+    if unread > 0 {
+        keep_aside(file, format!("{unread} unreadable line(s)"), problems);
+    }
+    Some(items)
+}
+
+fn write(file: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(directory) = file.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    let mut beside = file.as_os_str().to_owned();
+    beside.push(".tmp");
+    fs::write(&beside, contents)?;
+    fs::rename(beside, file)
+}

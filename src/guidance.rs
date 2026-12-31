@@ -1,9 +1,11 @@
 //! What the user has to do when their Agent cannot work. Independent of GPUI.
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Agent;
 use crate::language::tr;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Need {
     /// The Agent did not start.
     Setup,
@@ -11,7 +13,7 @@ pub enum Need {
     Login,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guidance {
     pub need: Need,
     pub agent: Agent,

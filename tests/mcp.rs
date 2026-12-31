@@ -1,0 +1,44 @@
+//! `ahi mcp`, the MCP server that an Agent runs, asked by an MCP client.
+
+use std::process::Stdio;
+
+use rmcp::ServiceExt;
+use rmcp::transport::TokioChildProcess;
+use tokio::io::AsyncReadExt;
+
+#[test]
+fn the_instructions_name_the_blocks_that_ahi_draws() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (instructions, errors) = runtime.block_on(async {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ahi"));
+        command.arg("mcp");
+        let (transport, stderr) = TokioChildProcess::builder(command)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let client = ().serve(transport).await.unwrap();
+        let instructions = client.peer_info().unwrap().instructions.clone();
+        client.cancel().await.unwrap();
+        let mut errors = String::new();
+        stderr.unwrap().read_to_string(&mut errors).await.unwrap();
+        (instructions.expect("instructions"), errors)
+    });
+
+    assert_eq!(errors, "", "the server failed");
+
+    for kind in [
+        "```mermaid",
+        "flowchart",
+        "sequenceDiagram",
+        "pie",
+        "xychart-beta",
+        "table",
+    ] {
+        assert!(instructions.contains(kind), "no {kind}: {instructions}");
+    }
+    // Claude Code before 2.1.296 cuts off the rest.
+    assert!(instructions.len() <= 2048);
+}
