@@ -29,6 +29,11 @@ impl Client {
         let _ = self.requests.try_send(request);
     }
 
+    /// To send requests from elsewhere. Closed once the client is.
+    pub fn requests(&self) -> Sender<Request> {
+        self.requests.clone()
+    }
+
     /// Closed once the Server is gone.
     pub fn messages(&self) -> Receiver<Message> {
         self.messages.clone()
@@ -40,7 +45,7 @@ impl Client {
         if self.own {
             self.send(Request::Stop);
         }
-        drop(self.requests);
+        self.requests.close();
         let _ = self.thread.join();
     }
 
