@@ -1,16 +1,16 @@
 #!/bin/bash
-# Builds hai.app around the release binary, and a dmg to install it from: scripts/bundle-macos.sh <output dir>
+# Builds ahi.app around the release binary, and a dmg to install it from: scripts/bundle-macos.sh <output dir>
 set -euo pipefail
 
 target=${CARGO_TARGET_DIR:-target}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-app=$1/hai.app
+app=$1/ahi.app
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/icon.iconset"
-cp "$target/release/hai" "$app/Contents/MacOS/"
+cp "$target/release/ahi" "$app/Contents/MacOS/"
 
 for size in 16 32 128 256 512; do
   sips -z $size $size assets/icon.png --out "$work/icon.iconset/icon_${size}x$size.png" >/dev/null
@@ -23,10 +23,10 @@ cat >"$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>hai</string>
+  <key>CFBundleExecutable</key><string>ahi</string>
   <key>CFBundleIconFile</key><string>icon</string>
-  <key>CFBundleIdentifier</key><string>io.github.jaeyong-cho.hai</string>
-  <key>CFBundleName</key><string>hai</string>
+  <key>CFBundleIdentifier</key><string>io.github.jaeyong-cho.ahi</string>
+  <key>CFBundleName</key><string>ahi</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -42,7 +42,7 @@ mkdir "$work/dmg"
 cp -R "$app" "$work/dmg/"
 ln -s /Applications "$work/dmg/Applications"
 # In steps, since `hdiutil create` attaches the image to fill it. That sometimes stays, or hangs.
-hdiutil makehybrid -quiet -hfs -hfs-volume-name hai -o "$work/image.dmg" "$work/dmg"
+hdiutil makehybrid -quiet -hfs -hfs-volume-name ahi -o "$work/image.dmg" "$work/dmg"
 # It notes for each item that it has no place in the Finder. An app that is copied with such a note no
 # longer matches its signature, so this clears them in the catalog of the volume (Apple's TN1150).
 perl -e '
@@ -59,4 +59,4 @@ perl -e '
   print $image $catalog;
   close $image or die $!;
 ' "$work/image.dmg"
-hdiutil convert -quiet -ov "$work/image.dmg" -format UDZO -o "$1/hai-macos-arm64.dmg"
+hdiutil convert -quiet -ov "$work/image.dmg" -format UDZO -o "$1/ahi-macos-arm64.dmg"

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hai::config::Agent;
+use ahi::config::Agent;
 
 /// The fake Agent that plays `scenario`.
 pub fn fake(dir: &Path, scenario: &str) -> Agent {

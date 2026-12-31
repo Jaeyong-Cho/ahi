@@ -1,6 +1,6 @@
 //! What `/` and `@` in the prompt complete to.
 
-use hai::completion::{self, Kind, Token};
+use ahi::completion::{self, Kind, Token};
 
 /// The prompt and the cursor, written as `|` in it.
 fn at(prompt: &str) -> (String, usize) {

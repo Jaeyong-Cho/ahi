@@ -144,7 +144,7 @@ async fn run(
 ) -> Result<(), Error> {
     Client
         .v1()
-        .name("hai")
+        .name("ahi")
         .on_receive_notification(
             {
                 let events = events.clone();
@@ -274,7 +274,7 @@ fn tool_status(status: ToolCallStatus) -> ToolStatus {
     }
 }
 
-/// What of the content hai can show: text, diffs and terminals.
+/// What of the content ahi can show: text, diffs and terminals.
 fn tool_content(content: Vec<ToolCallContent>) -> Vec<ToolContent> {
     content
         .into_iter()

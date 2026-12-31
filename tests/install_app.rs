@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 const SCRIPT: &str = include_str!("../install.sh");
-const RELEASES: &str = "https://github.com/Jaeyong-Cho/hai/releases/latest/download";
+const RELEASES: &str = "https://github.com/Jaeyong-Cho/ahi/releases/latest/download";
 const LINUX: &str = r#"[ "$1" = -m ] && echo x86_64 || echo Linux"#;
 
 struct Computer(TempDir);
@@ -86,16 +86,16 @@ impl Computer {
 
     /// Releases for Linux an app that holds `content`, packed as CI does.
     fn release_for_linux(&self, content: &str) {
-        fs::write(self.path("hai"), content).unwrap();
+        fs::write(self.path("ahi"), content).unwrap();
         run(Command::new("tar")
             .arg("-czf")
-            .arg(self.path("release/hai-linux-x64.tar.gz"))
+            .arg(self.path("release/ahi-linux-x64.tar.gz"))
             .arg("-C")
             .arg(self.0.path())
-            .arg("hai")
+            .arg("ahi")
             .arg("-C")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"))
-            .args(["hai.desktop", "icon.svg"]));
+            .args(["ahi.desktop", "icon.svg"]));
     }
 
     fn read(&self, name: &str) -> String {
@@ -114,12 +114,12 @@ fn installs_the_release_on_linux_and_replaces_it() {
     computer.release_for_linux("first");
     computer.assert_installs();
 
-    let program = "home/.local/bin/hai";
+    let program = "home/.local/bin/ahi";
     assert_eq!(computer.read(program), "first");
-    let entry = computer.read("home/.local/share/applications/hai.desktop");
+    let entry = computer.read("home/.local/share/applications/ahi.desktop");
     let exec = format!("Exec=\"{}\"", computer.path(program).display());
     assert!(entry.lines().any(|line| line == exec), "{entry}");
-    let icon = "home/.local/share/icons/hicolor/scalable/apps/hai.svg";
+    let icon = "home/.local/share/icons/hicolor/scalable/apps/ahi.svg";
     assert!(computer.path(icon).is_file());
 
     computer.release_for_linux("second");
@@ -133,11 +133,11 @@ fn a_failed_download_leaves_the_app_on_linux_as_it_was() {
     let computer = Computer::new(LINUX);
     computer.release_for_linux("first");
     computer.assert_installs();
-    fs::remove_file(computer.path("release/hai-linux-x64.tar.gz")).unwrap();
+    fs::remove_file(computer.path("release/ahi-linux-x64.tar.gz")).unwrap();
 
     assert!(!computer.install().status.success());
 
-    assert_eq!(computer.read("home/.local/bin/hai"), "first");
+    assert_eq!(computer.read("home/.local/bin/ahi"), "first");
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn refuses_a_computer_that_no_release_is_for() {
 mod macos {
     use super::*;
 
-    const PROGRAM: &str = "Applications/hai.app/Contents/MacOS/hai";
+    const PROGRAM: &str = "Applications/ahi.app/Contents/MacOS/ahi";
 
     fn mac() -> Computer {
         let computer = Computer::new("echo Darwin");
@@ -167,7 +167,7 @@ mod macos {
     /// Releases an app whose program is `content`, bundled as CI does.
     fn release(computer: &Computer, content: &str) {
         fs::create_dir_all(computer.path("target/release")).unwrap();
-        fs::write(computer.path("target/release/hai"), content).unwrap();
+        fs::write(computer.path("target/release/ahi"), content).unwrap();
         bundle(computer);
     }
 
@@ -199,18 +199,18 @@ mod macos {
         // A real program, whose signature is in its file.
         let program = std::env::current_exe().unwrap();
         fs::create_dir_all(computer.path("target/release")).unwrap();
-        fs::copy(program, computer.path("target/release/hai")).unwrap();
+        fs::copy(program, computer.path("target/release/ahi")).unwrap();
         bundle(&computer);
         let volume = computer.path("volume");
         run(Command::new("hdiutil")
             .args(["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint"])
             .arg(&volume)
-            .arg(computer.path("release/hai-macos-arm64.dmg")));
+            .arg(computer.path("release/ahi-macos-arm64.dmg")));
 
         let folder = fs::read_link(volume.join("Applications"));
         let verified = Command::new("codesign")
             .args(["--verify", "--deep", "--strict"])
-            .arg(volume.join("hai.app"))
+            .arg(volume.join("ahi.app"))
             .output();
 
         run(Command::new("hdiutil")
@@ -226,7 +226,7 @@ mod macos {
         let computer = mac();
         release(&computer, "first");
         computer.assert_installs();
-        fs::remove_file(computer.path("release/hai-macos-arm64.dmg")).unwrap();
+        fs::remove_file(computer.path("release/ahi-macos-arm64.dmg")).unwrap();
 
         assert!(!computer.install().status.success());
 

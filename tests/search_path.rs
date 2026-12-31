@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use hai::search_path::with_homebrew;
+use ahi::search_path::with_homebrew;
 
 #[test]
 fn what_homebrew_installs_is_found_after_what_the_path_already_names() {

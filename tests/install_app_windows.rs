@@ -6,12 +6,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use hai::update::powershell;
+use ahi::update::powershell;
 
 const SCRIPT: &str = include_str!("../install.ps1");
-const RELEASES: &str = "https://github.com/Jaeyong-Cho/hai/releases/latest/download";
-const ASSET: &str = "hai-windows-x64.exe";
-const PROGRAM: &str = r"Programs\hai\hai.exe";
+const RELEASES: &str = "https://github.com/Jaeyong-Cho/ahi/releases/latest/download";
+const ASSET: &str = "ahi-windows-x64.exe";
+const PROGRAM: &str = r"Programs\ahi\ahi.exe";
 
 /// Installs from `release` for the user whose directories are in `user`.
 fn install(release: &Path, user: &Path) -> Output {
@@ -37,7 +37,7 @@ fn installs_the_release_and_replaces_it() {
     let user = tempfile::tempdir().unwrap();
 
     assert_installs(release.path(), user.path(), b"first");
-    let link = r"Microsoft\Windows\Start Menu\Programs\hai.lnk";
+    let link = r"Microsoft\Windows\Start Menu\Programs\ahi.lnk";
     assert!(user.path().join(link).is_file());
 
     assert_installs(release.path(), user.path(), b"second");

@@ -1,5 +1,5 @@
 [package]
-name = "hai"
+name = "ahi"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -17,7 +17,7 @@ agent-client-protocol = { version = "5.10", features = ["process"] }
 dirs = "6"
 # The Markdown parser that gpui-component also reads Replies with.
 markdown = "1"
-# Parses mermaid and lays it out; hai paints it (see src/block).
+# Parses mermaid and lays it out; ahi paints it (see src/block).
 merman = { version = "=0.14.0", default-features = false, features = [
     "diagram-flowchart",
     "diagram-sequence",

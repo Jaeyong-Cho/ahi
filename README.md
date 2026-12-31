@@ -1,4 +1,4 @@
-# hai
+# ahi
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
 visually. It is in early development: for now it holds one conversation with one Agent, in the
@@ -6,13 +6,13 @@ directory it is started in.
 
 ## Agent
 
-hai talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
+ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
 configured it runs Claude Code through
 [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp), which needs Node.js 22
 or later and a signed-in Claude Code. The first start downloads it and takes a while.
 
-To run another Agent, list it in `config.toml`, under `~/.hai` on macOS and Linux and
-`%APPDATA%\hai` on Windows. hai starts the first one:
+To run another Agent, list it in `config.toml`, under `~/.ahi` on macOS and Linux and
+`%APPDATA%\ahi` on Windows. ahi starts the first one:
 
 ```toml
 [[agents]]
@@ -21,7 +21,7 @@ command = "gemini"
 args = ["--experimental-acp"]
 ```
 
-When an Agent does not start or wants you to sign in, hai says what to do. An entry can say it in the
+When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
 
 ```toml
@@ -29,7 +29,7 @@ Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en
 name = "Gemini CLI"
 command = "gemini"
 args = ["--experimental-acp"]
-setup = "Install it with `npm install -g @google/gemini-cli`, then restart hai."
+setup = "Install it with `npm install -g @google/gemini-cli`, then restart ahi."
 login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 
@@ -42,13 +42,13 @@ The releases are for Macs with Apple silicon, and for Linux and Windows on x86_6
 On macOS and Linux, this installs into `/Applications` on a Mac and into `~/.local` on Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/hai/release/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.sh | bash
 ```
 
 On Windows, run this in PowerShell. It installs for your user, without administrator rights:
 
 ```powershell
-curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/hai/release/install.ps1 | Out-String | iex
+curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.ps1 | Out-String | iex
 ```
 
 Each release also has a `.dmg` for macOS and a setup program for Windows.
@@ -82,7 +82,7 @@ Then build and start the app:
 
 ```sh
 cargo build --release --locked
-target/release/hai
+target/release/ahi
 ```
 
 `cargo test --release --locked` runs the tests.

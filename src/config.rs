@@ -1,4 +1,4 @@
-//! `config.toml` in the directory of hai. The user edits it too. Independent of GPUI.
+//! `config.toml` in the directory of ahi. The user edits it too. Independent of GPUI.
 
 use std::fs;
 use std::io;
@@ -10,12 +10,12 @@ use toml_edit::{DocumentMut, Item, value};
 
 use crate::language::{Language, tr};
 
-/// `~/.hai`, or `%APPDATA%\hai` on Windows. `None` when the OS has no such place.
+/// `~/.ahi`, or `%APPDATA%\ahi` on Windows. `None` when the OS has no such place.
 pub fn directory() -> Option<PathBuf> {
     if cfg!(windows) {
-        Some(dirs::config_dir()?.join("hai"))
+        Some(dirs::config_dir()?.join("ahi"))
     } else {
-        Some(dirs::home_dir()?.join(".hai"))
+        Some(dirs::home_dir()?.join(".ahi"))
     }
 }
 
@@ -62,10 +62,10 @@ impl Agent {
             args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
             setup: Some(Hint::Each {
                 en: "Claude Code needs Node.js 22 or later. Install it from \
-                     <https://nodejs.org>, then restart hai."
+                     <https://nodejs.org>, then restart ahi."
                     .into(),
                 ko: "Claude Code를 실행하려면 Node.js 22 이상이 필요합니다. \
-                     <https://nodejs.org>에서 설치한 뒤 hai를 다시 시작하세요."
+                     <https://nodejs.org>에서 설치한 뒤 ahi를 다시 시작하세요."
                     .into(),
             }),
             login: Some(Hint::Each {

@@ -1,4 +1,4 @@
-use hai::conversation::{ToolCall, ToolKind, ToolStatus};
+use ahi::conversation::{ToolCall, ToolKind, ToolStatus};
 
 fn call(title: &str) -> ToolCall {
     ToolCall {

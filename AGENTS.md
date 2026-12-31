@@ -20,7 +20,7 @@ background:
 
 ```sh
 cargo build --release --locked --features driver
-HOME=<scratch dir> GPUI_KIT_DRIVER=stdin target/release/hai <<'END'
+HOME=<scratch dir> GPUI_KIT_DRIVER=stdin target/release/ahi <<'END'
 resize 900 600
 wait 500
 click "label:한국어로 전환"
@@ -31,10 +31,10 @@ END
 
 - Each command prints a line of JSON. `find role:button` lists what can be clicked, by the labels of
   the current language. All commands are in the documentation of `gpui_kit::driver`.
-- To give the window an Agent without calling a real one, build with `--bin hai --example fake_agent`
-  and list `target/release/examples/fake_agent` in `<scratch dir>/.hai/config.toml`, with the
+- To give the window an Agent without calling a real one, build with `--bin ahi --example fake_agent`
+  and list `target/release/examples/fake_agent` in `<scratch dir>/.ahi/config.toml`, with the
   scenario file as its argument.
-- On macOS and Linux `HOME` keeps the run away from your own `~/.hai`. On macOS, the arguments
+- On macOS and Linux `HOME` keeps the run away from your own `~/.ahi`. On macOS, the arguments
   `-AppleLanguages '(ko-KR)'` set the system language.
 - Never publish a build with this feature: any program of the user could control it. CI builds
   without it.

@@ -56,8 +56,8 @@ pub struct Repository {
 impl Default for Repository {
     fn default() -> Self {
         Self {
-            pages: "https://github.com/Jaeyong-Cho/hai".into(),
-            files: "https://raw.githubusercontent.com/Jaeyong-Cho/hai".into(),
+            pages: "https://github.com/Jaeyong-Cho/ahi".into(),
+            files: "https://raw.githubusercontent.com/Jaeyong-Cho/ahi".into(),
         }
     }
 }
@@ -91,14 +91,14 @@ impl Repository {
                 ))
             })?;
             (
-                data.join(r"Programs\hai\hai.exe"),
+                data.join(r"Programs\ahi\ahi.exe"),
                 powershell(&format!(
                     "Invoke-RestMethod '{script}.ps1' | Invoke-Expression"
                 )),
             )
         } else {
             let path = if cfg!(target_os = "macos") {
-                "/Applications/hai.app".into()
+                "/Applications/ahi.app".into()
             } else {
                 let home = dirs::home_dir().ok_or_else(|| {
                     io::Error::other(tr(
@@ -106,7 +106,7 @@ impl Repository {
                         "홈 디렉터리를 찾을 수 없습니다.",
                     ))
                 })?;
-                home.join(".local/bin/hai")
+                home.join(".local/bin/ahi")
             };
             let mut bash = Command::new("bash");
             bash.args(["-c", r#"set -o pipefail; curl -fsSL "$0" | bash"#])

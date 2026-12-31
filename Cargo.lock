@@ -260,6 +260,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ahi"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "dirs 6.0.0",
+ "embed-resource",
+ "gpui-kit",
+ "ignore",
+ "markdown",
+ "merman",
+ "serde",
+ "serde_json",
+ "similar",
+ "smol",
+ "sys-locale",
+ "tempfile",
+ "toml_edit 0.25.22+spec-1.1.0",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3463,26 +3483,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "hai"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "dirs 6.0.0",
- "embed-resource",
- "gpui-kit",
- "ignore",
- "markdown",
- "merman",
- "serde",
- "serde_json",
- "similar",
- "smol",
- "sys-locale",
- "tempfile",
- "toml_edit 0.25.22+spec-1.1.0",
 ]
 
 [[package]]

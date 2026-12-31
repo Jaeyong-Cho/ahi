@@ -1,4 +1,4 @@
-use hai::diff::{DiffLine, lines};
+use ahi::diff::{DiffLine, lines};
 
 #[test]
 fn a_change_shows_with_the_lines_around_it() {
