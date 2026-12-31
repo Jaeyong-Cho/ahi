@@ -4687,6 +4687,7 @@ dependencies = [
  "merman-ascii-core",
  "merman-ascii-graph",
  "merman-ascii-sequence",
+ "merman-ascii-structured",
  "merman-model",
  "serde",
  "serde_json",
@@ -4729,6 +4730,17 @@ checksum = "ce97b447646168098582260f02bc81bddf4b2c47015b11f020876a6597598a97"
 dependencies = [
  "merman-ascii-core",
  "merman-model",
+]
+
+[[package]]
+name = "merman-ascii-structured"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b40afaeff508140f57a242dfacca0ceaf689483b0ea79c906f7f82441e5d731"
+dependencies = [
+ "merman-ascii-core",
+ "merman-model",
+ "ryu-js",
 ]
 
 [[package]]
@@ -4809,7 +4821,10 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c0094a8cbd6213003cca71403022d7a8958152fa6ba9c50399452ea3ec94481"
 dependencies = [
+ "merman-core-preprocess",
+ "merman-markup",
  "merman-model",
+ "ryu-js",
 ]
 
 [[package]]
@@ -4859,6 +4874,7 @@ checksum = "dcb01676f98b0118bf4d42f2aec55b7c128952f6a78308d6c34c562906e93abe"
 dependencies = [
  "dugong",
  "merman-model",
+ "merman-render-charts",
  "merman-render-core",
  "merman-render-flow",
  "merman-render-graph",
@@ -4868,6 +4884,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.28",
+]
+
+[[package]]
+name = "merman-render-charts"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d42f4837f358a686df69bc14f52d257fdae111d0366bc71c674d91ed1faf35d7"
+dependencies = [
+ "cssparser",
+ "kurbo",
+ "merman-model",
+ "merman-render-core",
+ "merman-theme-contract",
+ "rustc-hash 2.1.5",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "svgtypes",
 ]
 
 [[package]]

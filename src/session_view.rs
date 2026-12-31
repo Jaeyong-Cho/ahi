@@ -8,7 +8,7 @@ use ahi::language::tr;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
     ActiveTheme as _,
-    text::{MarkdownExtensions, TextView},
+    text::{MarkdownExtensions, TextView, TextViewStyle},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -144,6 +144,7 @@ impl SessionView {
                 .child(text.clone())
                 .into_any_element(),
             Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
+                .style(reply_style())
                 .markdown_extensions(
                     self.diagrams
                         .extend(MarkdownExtensions::default().raw_html(false), *ended),
@@ -194,6 +195,13 @@ impl SessionView {
                 .into_any_element(),
         }
     }
+}
+
+/// A table with more columns than fit scrolls sideways. Wrapped, its last ones are cut off.
+fn reply_style() -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    TextViewStyle::default().table(table)
 }
 
 impl Render for SessionView {

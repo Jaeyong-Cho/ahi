@@ -202,6 +202,14 @@ fn themed(color: Color, cx: &App) -> Hsla {
         Color::Primary => theme.primary,
         Color::PrimaryForeground => theme.primary_foreground,
         Color::Note => theme.accent.blend(theme.yellow.opacity(0.18)),
+        Color::Series(index) => [
+            theme.primary,
+            theme.blue,
+            theme.green,
+            theme.magenta,
+            theme.cyan,
+            theme.yellow,
+        ][index % 6],
         Color::Rgb(value) => rgb(value).into(),
     }
 }
@@ -278,9 +286,11 @@ fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Ap
                 let line_height = size * 1.5;
                 let mut origin = place(*at);
                 origin.y -= line_height / 2.;
-                if *align == Align::Center {
-                    origin.x -= line.width / 2.;
-                }
+                origin.x -= match align {
+                    Align::Left => px(0.),
+                    Align::Center => line.width / 2.,
+                    Align::Right => line.width,
+                };
                 // A glyph that cannot be painted leaves the rest of the diagram to be.
                 if let Err(error) =
                     line.paint(origin, line_height, TextAlign::Left, None, window, cx)
