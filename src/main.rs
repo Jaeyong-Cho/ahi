@@ -29,6 +29,8 @@ use update_button::UpdateButton;
 actions!(ahi, [Quit]);
 
 struct Ahi {
+    /// Names the machine of the Server, unless it is this one.
+    title: SharedString,
     spaces: Entity<SpacesView>,
     update: Entity<UpdateButton>,
 }
@@ -36,7 +38,7 @@ struct Ahi {
 impl Render for Ahi {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = TitleBar::new().child(
-            h_flex().gap_2().child("ahi").child(
+            h_flex().gap_2().child(self.title.clone()).child(
                 Button::new("language")
                     .occlude()
                     .ghost()
@@ -100,6 +102,30 @@ fn server_command() -> ExitCode {
     }
 }
 
+/// `ahi connect`, which `ssh` runs for a window on another machine.
+#[cfg(unix)]
+fn connect_command() -> ExitCode {
+    let done = config::directory()
+        .ok_or_else(|| std::io::Error::other("no home directory"))
+        .and_then(|directory| {
+            let mut server = std::process::Command::new(std::env::current_exe()?);
+            ahi::client::pipe(&directory, server.arg("server"))
+        });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn connect_command() -> ExitCode {
+    eprintln!("ahi connect is not available on this system");
+    ExitCode::FAILURE
+}
+
 #[cfg(not(unix))]
 fn server_command() -> ExitCode {
     eprintln!("ahi server is not available on this system: the window owns the Sessions");
@@ -131,8 +157,30 @@ fn main() -> ExitCode {
     {
         return server_command();
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "connect")
+    {
+        return connect_command();
+    }
+    // `ahi --connect <host>`: the window is that of the Server of another machine.
+    let mut args = std::env::args_os().skip(1);
+    let host = if args.next().is_some_and(|arg| arg == "--connect") {
+        let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {
+            eprintln!("usage: ahi --connect <host>");
+            return ExitCode::FAILURE;
+        };
+        Some(host)
+    } else {
+        None
+    };
+    // So that the restart after an update comes back to the same machine.
+    let restart = host
+        .iter()
+        .flat_map(|host| ["--connect".into(), host.into()]);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        .with_restart_arguments(restart.collect())
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
@@ -156,8 +204,13 @@ fn main() -> ExitCode {
             // Windows shows no system notification of an app without one.
             cx.set_app_identity("io.github.jaeyong-cho.ahi", "ahi");
             gpui_kit::open_window(options, cx, |window, cx| {
-                let spaces = cx.new(|cx| SpacesView::new(config, window, cx));
+                let title = match &host {
+                    Some(host) => format!("ahi — {host}").into(),
+                    None => SharedString::from("ahi"),
+                };
+                let spaces = cx.new(|cx| SpacesView::new(config, host, window, cx));
                 cx.new(|cx| Ahi {
+                    title,
                     spaces,
                     update: cx.new(|cx| UpdateButton::new(window, cx)),
                 })

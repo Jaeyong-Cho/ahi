@@ -13,7 +13,7 @@ The program that owns the **Sessions** and runs their **Agents**, and that goes 
 _Avoid_: daemon, backend
 
 **Space**:
-A project directory on this computer, taken together with its **Sessions**.
+A project directory on the computer of its **Server**, taken together with its **Sessions**.
 _Avoid_: Workspace, project, folder
 
 **Session**:

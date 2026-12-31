@@ -6,7 +6,7 @@
 //! a window gets and the changes after it neither lose nor repeat anything.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -207,10 +207,15 @@ impl Server {
         match request {
             // The version is for the window to judge.
             Request::Hello { .. } => {
-                let agents = self.config().agents;
+                let config = self.config();
+                let mut problems = self.problems.clone();
+                // A window on another machine cannot read the file itself.
+                let bad = config.problems.iter();
+                problems.extend(bad.map(|problem| format!("config.toml: {problem}")));
                 let snapshot = Snapshot {
-                    spaces: self.registry.snapshot(&agents),
-                    problems: self.problems.clone(),
+                    spaces: self.registry.snapshot(&config.agents),
+                    agents: config.agents.into_iter().map(|a| a.name).collect(),
+                    problems,
                 };
                 if let Some(window) = self.windows.get_mut(&client) {
                     window.greeted = true;
@@ -220,6 +225,9 @@ impl Server {
                 }
             }
             Request::AddSpace { directory } => {
+                let Some(directory) = self.directory_named(client, &directory) else {
+                    return;
+                };
                 self.registry.add_space(directory.clone());
                 self.broadcast(|id| Message::SpaceAdded {
                     directory: directory.clone(),
@@ -290,17 +298,39 @@ impl Server {
         self.record(id, Event::Prompted(text));
     }
 
+    /// The directory that the user means by `typed`, which may start with `~` or be relative to the
+    /// home directory, as for `ssh`. Tells the client when it is none.
+    fn directory_named(&self, client: ClientId, typed: &Path) -> Option<PathBuf> {
+        let below = typed.strip_prefix("~").unwrap_or(typed);
+        // Joining an absolute path gives that path. The components drop a trailing slash.
+        let directory: PathBuf = dirs::home_dir()?.join(below).components().collect();
+        if directory.is_dir() {
+            return Some(directory);
+        }
+        let shown = directory.display();
+        let why = tr(
+            format!("{shown} is not a directory."),
+            format!("{shown}은(는) 디렉터리가 아닙니다."),
+        );
+        self.tell(client, why);
+        None
+    }
+
+    fn tell(&self, client: ClientId, problem: String) {
+        if let Some(window) = self.windows.get(&client) {
+            let _ = window.messages.try_send(Message::Problem(problem));
+        }
+    }
+
     /// The Agent that `config.toml` now lists as `name`. Tells the client when there is none.
     fn agent(&mut self, client: ClientId, name: &str) -> Option<Agent> {
         let agent = self.config().agents.into_iter().find(|a| a.name == name);
-        if agent.is_none()
-            && let Some(window) = self.windows.get(&client)
-        {
+        if agent.is_none() {
             let why = tr(
                 format!("config.toml has no Agent named {name}."),
                 format!("config.toml에 {name} Agent가 없습니다."),
             );
-            let _ = window.messages.try_send(Message::Problem(why));
+            self.tell(client, why);
         }
         agent
     }

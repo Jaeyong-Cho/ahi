@@ -1,6 +1,7 @@
 //! A Session on screen: its conversation and the composer under it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use ahi::conversation::{Item, Status};
@@ -52,16 +53,11 @@ impl SessionView {
         registry: Entity<Registry>,
         id: SessionId,
         requests: Sender<Request>,
+        // Of the Space, when it is on this computer.
+        directory: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let directory = registry
-            .read(cx)
-            .spaces()
-            .iter()
-            .find(|space| space.sessions.iter().any(|session| session.id == id))
-            .map(|space| space.directory.clone())
-            .unwrap_or_default();
         let composer = cx.new(|cx| Composer::new(directory, window, cx));
         let subscriptions = [
             cx.subscribe_in(

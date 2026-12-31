@@ -75,6 +75,33 @@ pub fn connect(directory: &Path, server: &mut Command) -> io::Result<(Client, Sn
     }
 }
 
+/// Attaches to the Server of the machine `host`, over `ssh`.
+pub fn remote(host: &str) -> io::Result<(Client, Snapshot)> {
+    let mut ssh = Command::new("ssh");
+    // `--`, so that no name of a host reads as an option of `ssh`.
+    ssh.args(["-T", "--", host, "ahi", "connect"]);
+    #[cfg(unix)]
+    return unix::through(ssh);
+    #[cfg(not(unix))]
+    {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Attaches to the Server that `command` carries on its standard input and output, as `ahi connect`
+/// does.
+#[cfg(unix)]
+pub fn through(command: Command) -> io::Result<(Client, Snapshot)> {
+    unix::through(command)
+}
+
+/// Joins standard input and output to the socket of the Server of `directory`, which `server`
+/// starts unless one answers. Returns once the Server hangs up.
+#[cfg(unix)]
+pub fn pipe(directory: &Path, server: &mut Command) -> io::Result<()> {
+    unix::pipe(directory, server)
+}
+
 /// Attaches to a Server of `directory` that runs in this process, until [`Client::close`].
 pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
     let (handle, thread) = server::start(directory.to_owned());
@@ -104,7 +131,9 @@ pub fn stop(directory: &Path) -> io::Result<()> {
 #[cfg(unix)]
 mod unix {
     use std::fs::{self, File};
-    use std::io;
+    use std::io::{self, Read as _, Write as _};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
@@ -122,43 +151,100 @@ mod unix {
 
     /// `None` when no Server listens.
     pub(super) fn attach(directory: &Path) -> io::Result<Option<Client>> {
-        let stream = match UnixStream::connect(directory.join(SOCKET)) {
-            Ok(stream) => stream,
+        dial(directory)?.map(client).transpose()
+    }
+
+    /// `None` when no Server listens.
+    fn dial(directory: &Path) -> io::Result<Option<UnixStream>> {
+        match UnixStream::connect(directory.join(SOCKET)) {
+            Ok(stream) => Ok(Some(stream)),
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                return Ok(None);
+                Ok(None)
             }
-            Err(error) => return Err(error),
-        };
+            Err(error) => Err(error),
+        }
+    }
+
+    fn client(stream: UnixStream) -> io::Result<Client> {
         let (requests, outgoing) = channel::unbounded();
         let (incoming, messages) = channel::unbounded();
         let writer = protocol::bridge(stream, outgoing, incoming)?;
-        Ok(Some(Client {
+        Ok(Client {
             requests,
             messages,
             thread: writer,
             own: false,
-        }))
+        })
     }
 
     pub(super) fn connect(
         directory: &Path,
         server: &mut Command,
     ) -> io::Result<(Client, Snapshot)> {
+        started(directory, server, || match attach(directory)? {
+            Some(client) => client.greet().map(Some),
+            None => Ok(None),
+        })
+    }
+
+    pub(super) fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
+        // A socket, so that the client is as that of the socket of a Server.
+        let (near, far) = UnixStream::pair()?;
+        let mut child = command
+            .stdin(OwnedFd::from(far.try_clone()?))
+            .stdout(OwnedFd::from(far))
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let program = command.get_program().to_string_lossy().into_owned();
+        // Holds the far end, which is to close when the child does.
+        drop(command);
+        let mut stderr = child.stderr.take().expect("piped");
+        let said = thread::spawn(move || {
+            let mut said = String::new();
+            let _ = stderr.read_to_string(&mut said);
+            said
+        });
+        thread::spawn(move || child.wait());
+        client(near)?.greet().map_err(|error| {
+            let said = said.join().unwrap_or_default();
+            match said.trim() {
+                "" => io::Error::new(error.kind(), format!("{program}: {error}")),
+                // Which names the program that said it.
+                said => io::Error::new(error.kind(), said),
+            }
+        })
+    }
+
+    pub(super) fn pipe(directory: &Path, server: &mut Command) -> io::Result<()> {
+        let mut from = started(directory, server, || dial(directory))?;
+        let mut to = from.try_clone()?;
+        thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut to);
+            // The window is gone: the Server hangs up in turn.
+            let _ = to.shutdown(Shutdown::Write);
+        });
+        let mut stdout = io::stdout().lock();
+        io::copy(&mut from, &mut stdout)?;
+        stdout.flush()
+    }
+
+    /// What `attempt` gets from the Server of `directory`, which `server` starts unless one
+    /// answers.
+    fn started<T>(
+        directory: &Path,
+        server: &mut Command,
+        attempt: impl Fn() -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
         let deadline = Instant::now() + START_WAIT;
         let mut started: Option<Child> = None;
         loop {
             // One that is stopping takes the connection and says nothing: try again.
-            let answered = match attach(directory) {
-                Ok(Some(client)) => client.greet().map(Some),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            if let Ok(Some(answered)) = answered {
+            if let Ok(Some(answered)) = attempt() {
                 // Reaps it, should it end before the window does.
                 if let Some(mut child) = started {
                     thread::spawn(move || child.wait());
