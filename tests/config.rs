@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use hai::config::{Config, save_language};
+use hai::config::{Agent, Config, save_language};
 use hai::language::Language;
 
 #[test]
@@ -60,4 +60,77 @@ fn saving_leaves_a_malformed_file_alone() {
 
     assert!(save_language(&file, Language::Korean).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "language = ");
+}
+
+fn load(text: &str) -> Config {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, text).unwrap();
+    Config::load(&file)
+}
+
+fn names(config: &Config) -> Vec<&str> {
+    config
+        .agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .collect()
+}
+
+const CODEX: &str = "[[agents]]\nname = \"Codex\"\ncommand = \"codex-acp\"\n";
+
+#[test]
+fn reads_the_agents_in_their_order() {
+    let config = load(&format!(
+        "{CODEX}[[agents]]\nname = \"Gemini\"\ncommand = \"gemini\"\nargs = [\"--acp\"]\n"
+    ));
+
+    assert_eq!(names(&config), ["Codex", "Gemini"]);
+    assert_eq!(
+        config.agents[1],
+        Agent {
+            name: "Gemini".into(),
+            command: "gemini".into(),
+            args: vec!["--acp".into()],
+        }
+    );
+    assert!(config.problems.is_empty());
+}
+
+#[test]
+fn claude_code_is_the_agent_when_none_is_listed() {
+    let missing = Config::load(&tempfile::tempdir().unwrap().path().join("config.toml"));
+    for config in [missing, load("language = \"ko\"\n"), load("agents = []\n")] {
+        assert_eq!(names(&config), ["Claude Code"]);
+        assert_eq!(
+            config.agents[0].args,
+            ["-y", "@agentclientprotocol/claude-agent-acp"]
+        );
+        assert!(config.problems.is_empty(), "{:?}", config.problems);
+    }
+}
+
+#[test]
+fn a_bad_value_costs_only_itself() {
+    let config = load(&format!(
+        "language = \"fr\"\n[[agents]]\nname = \"no command\"\n{CODEX}"
+    ));
+
+    assert_eq!(config.language, None);
+    assert_eq!(names(&config), ["Codex"]);
+    let [language, agent] = &config.problems[..] else {
+        panic!("{:?}", config.problems);
+    };
+    assert!(language.contains("language"), "{language}");
+    assert!(agent.contains("command"), "{agent}");
+}
+
+#[test]
+fn does_not_start_another_agent_in_place_of_unreadable_ones() {
+    for text in ["language = ", "agents = 1\n", "[[agents]]\nname = \"a\"\n"] {
+        let config = load(text);
+
+        assert!(config.agents.is_empty(), "{text:?}: {:?}", config.agents);
+        assert_eq!(config.problems.len(), 1, "{text:?}: {:?}", config.problems);
+    }
 }
