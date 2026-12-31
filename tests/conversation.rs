@@ -108,6 +108,20 @@ fn the_reply_streams_and_the_turn_ends() {
 }
 
 #[test]
+fn text_after_a_tool_call_starts_a_new_paragraph() {
+    let mut session = Session::start(
+        r###"["tool", {"reply": "I will read it."}, "tool", "tool", {"reply": "## Result"}]"###,
+    );
+
+    session.prompt_and_finish("hi");
+
+    assert_eq!(
+        session.conversation.items(),
+        [user("hi"), reply("I will read it.\n\n## Result", true)]
+    );
+}
+
+#[test]
 fn each_turn_has_its_own_reply() {
     let mut session = Session::start(r#"[{"reply": "yes"}]"#);
 

@@ -17,6 +17,8 @@ use serde::Deserialize;
 enum Step {
     /// A chunk of the Reply.
     Reply(String),
+    /// A call of a tool, between chunks of the Reply.
+    Tool,
     /// Milliseconds.
     Wait(u64),
     /// The process dies with this status. What it has not flushed by then is lost.
@@ -72,6 +74,12 @@ fn main() -> Result<()> {
                         for step in steps {
                             match step {
                                 Step::Reply(text) => reply(text)?,
+                                Step::Tool => {
+                                    connection.send_notification(SessionNotification::new(
+                                        request.session_id.clone(),
+                                        SessionUpdate::ToolCall(ToolCall::new("tool", "Read")),
+                                    ))?;
+                                }
                                 Step::Wait(milliseconds) => {
                                     smol::Timer::after(Duration::from_millis(milliseconds)).await;
                                 }
