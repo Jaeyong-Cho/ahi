@@ -359,6 +359,26 @@ fn a_pie_chart_has_a_slice_and_a_legend_entry_for_each_value() {
 }
 
 #[test]
+fn a_pie_chart_shows_its_whole_circle() {
+    for values in ["\"a\" : 5", "\"a\" : 90\n  \"b\" : 10"] {
+        let scene = scene(&format!("pie\n  {values}"));
+        let [Command::Move((x, y)), Command::Line((_, top)), ..] = filled(&scene, 0)[0] else {
+            panic!("not a slice: {:?}", filled(&scene, 0)[0]);
+        };
+        let radius = y - top;
+        assert!(
+            x - radius >= 0.0
+                && x + radius <= scene.width
+                && y - radius >= 0.0
+                && y + radius <= scene.height,
+            "{values}: {radius} around {x} {y} in {} x {}",
+            scene.width,
+            scene.height
+        );
+    }
+}
+
+#[test]
 fn a_pie_chart_with_show_data_shows_its_values() {
     let scene = scene("pie showData\n  \"think\" : 45\n  \"write\" : 2.5");
     let texts = texts(&scene);
