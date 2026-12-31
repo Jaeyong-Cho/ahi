@@ -6,8 +6,11 @@ mod common;
 use std::time::Duration;
 
 use ahi::config::{Agent, Config, Hint};
-use ahi::connection::{self, Command, Connection, Event};
-use ahi::conversation::{Conversation, Item, Status, ToolCall, ToolContent, ToolKind, ToolStatus};
+use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
+use ahi::conversation::{
+    ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
+    ToolContent, ToolKind, ToolStatus,
+};
 use ahi::guidance::{Guidance, Need};
 use common::fake;
 use smol::channel::Receiver;
@@ -528,4 +531,145 @@ fn a_cancel_between_turns_leaves_the_next_turn_alone() {
     session.prompt_and_finish("two");
 
     assert_eq!(session.conversation.items()[3], reply("yes", true));
+}
+
+/// A turn that asks to run `rm a` and replies with the answer.
+const ASKING: &str = r#"[
+    {"tool": {"toolCallId": "1", "title": "rm a", "kind": "execute"}},
+    {"permission": {"toolCall": {"toolCallId": "1"}, "options": [
+        {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "always", "name": "Always Allow", "kind": "allow_always"},
+        {"optionId": "no", "name": "Reject", "kind": "reject_once"}
+    ]}}
+]"#;
+
+fn request(conversation: &Conversation) -> Option<&Permission> {
+    conversation.items().iter().find_map(|item| match item {
+        Item::Permission(permission) => Some(permission),
+        _ => None,
+    })
+}
+
+#[test]
+fn each_choice_of_a_permission_request_reaches_the_agent() {
+    for (kind, id) in [
+        (ChoiceKind::AllowOnce, "once"),
+        (ChoiceKind::AllowAlways, "always"),
+        (ChoiceKind::RejectOnce, "no"),
+    ] {
+        let mut session = Session::start(ASKING);
+        session.connection.prompt("go".into());
+        session.until(|c| c.status() == Status::NeedsYou);
+        let permission = request(&session.conversation).unwrap();
+        // The request names a call it says nothing else about.
+        assert_eq!(permission.title, "rm a");
+        let choice = permission.choice(kind).unwrap().id.clone();
+
+        session.connection.answer(permission.id, choice);
+        session.until(|c| c.status() == Status::Done);
+
+        assert_eq!(
+            request(&session.conversation).unwrap().outcome,
+            Some(Outcome::Chosen(id.into()))
+        );
+        assert_eq!(session.conversation.items().last(), Some(&reply(id, true)));
+    }
+}
+
+#[test]
+fn cancelling_the_turn_closes_the_permission_request() {
+    let mut session = Session::start(ASKING);
+    session.connection.prompt("go".into());
+    session.until(|c| c.status() == Status::NeedsYou);
+
+    session.connection.cancel();
+    session.until(|c| c.status() == Status::Done);
+
+    let permission = request(&session.conversation).unwrap();
+    assert_eq!(permission.outcome, Some(Outcome::Cancelled));
+    assert_eq!(
+        session.conversation.items().last(),
+        Some(&reply("denied by cancel", true))
+    );
+    assert_eq!(statuses(&session.conversation), [ToolStatus::Stopped]);
+}
+
+#[test]
+fn a_permission_request_asked_after_a_cancel_is_answered_without_the_user() {
+    let scenario = format!(r#"["await_cancel", {}"#, &ASKING[1..]);
+    let mut session = Session::start(&scenario);
+    session.connection.prompt("go".into());
+    session.connection.cancel();
+
+    session.until(|c| c.items().len() > 1 && c.status() == Status::Done);
+
+    // The user was never asked.
+    assert_eq!(request(&session.conversation), None);
+    assert_eq!(
+        session.conversation.items().last(),
+        Some(&reply("denied by cancel", true))
+    );
+}
+
+fn statuses(conversation: &Conversation) -> Vec<ToolStatus> {
+    conversation
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::ToolCall(call) => Some(call.status),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_turn_leaves_no_tool_call_running() {
+    let mut session = Session::start(
+        r#"[
+            {"tool": {"toolCallId": "1", "title": "ls", "status": "in_progress"}},
+            {"tool": {"toolCallId": "2", "title": "pwd", "status": "completed"}},
+            {"fail": "overloaded"}
+        ]"#,
+    );
+
+    session.prompt_and_finish("hi");
+
+    assert_eq!(
+        statuses(&session.conversation),
+        [ToolStatus::Stopped, ToolStatus::Completed]
+    );
+}
+
+/// The content that the card of a request shows for a tool call with `content`, when the request
+/// itself says nothing but which call.
+fn card_content(content: ToolContent) -> Vec<ToolContent> {
+    let mut call = call("1", "Plan", ToolKind::Other, ToolStatus::Pending);
+    call.content = vec![content];
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::ToolCalled(call));
+    conversation.apply(Event::PermissionRequested(PermissionRequest {
+        id: 1,
+        tool_call: ToolCallUpdate {
+            id: "1".into(),
+            title: None,
+            kind: None,
+            status: None,
+            content: None,
+        },
+        choices: Vec::new(),
+    }));
+    request(&conversation).unwrap().content.clone()
+}
+
+#[test]
+fn a_card_shows_what_the_tool_call_keeps_folded_and_not_what_it_has_open() {
+    let diff = ToolContent::Diff {
+        path: "a.rs".into(),
+        old: None,
+        new: "fn a() {}".into(),
+    };
+    assert_eq!(card_content(diff), []);
+
+    let plan = ToolContent::Text("1. Read".into());
+    assert_eq!(card_content(plan.clone()), [plan]);
 }

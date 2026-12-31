@@ -59,6 +59,7 @@ impl RenderOnce for ToolCallView {
                 Some((tr("Running", "실행 중"), cx.theme().muted_foreground))
             }
             ToolStatus::Failed => Some((tr("Failed", "실패"), cx.theme().danger)),
+            ToolStatus::Stopped => Some((tr("Stopped", "중단됨"), cx.theme().muted_foreground)),
             ToolStatus::Completed => None,
         };
 
@@ -120,7 +121,7 @@ fn frame(cx: &App) -> Div {
         .overflow_hidden()
 }
 
-fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> AnyElement {
+pub fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> AnyElement {
     let frame = frame(cx);
     match content {
         ToolContent::Text(text) => frame

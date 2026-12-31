@@ -16,6 +16,7 @@ pub enum Item {
         ended: bool,
     },
     ToolCall(ToolCall),
+    Permission(Permission),
     /// Why a turn, or the Agent itself, failed, in the words of whoever reported it.
     Error(String),
     /// What the user has to do about the error before it.
@@ -82,6 +83,53 @@ pub enum ToolStatus {
     InProgress,
     Completed,
     Failed,
+    /// Its turn was cancelled or failed before it was finished.
+    Stopped,
+}
+
+/// The Agent asking whether it may do something. The turn waits for the answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Permission {
+    /// Names it to [`Connection::answer`](crate::connection::Connection::answer).
+    pub id: u64,
+    /// What it wants to do, as the request or the tool call that it is about says.
+    pub title: String,
+    pub content: Vec<ToolContent>,
+    pub choices: Vec<Choice>,
+    /// `None` while the Agent waits.
+    pub outcome: Option<Outcome>,
+}
+
+impl Permission {
+    /// The first choice of `kind`, which is the one that its key answers.
+    pub fn choice(&self, kind: ChoiceKind) -> Option<&Choice> {
+        self.choices.iter().find(|choice| choice.kind == kind)
+    }
+}
+
+/// An answer that the Agent offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub id: String,
+    /// In the words of the Agent, which may say what "always" covers.
+    pub name: String,
+    pub kind: ChoiceKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The id of the [`Choice`].
+    Chosen(String),
+    /// The turn ended before the user answered.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,9 +169,20 @@ impl Conversation {
         &self.commands
     }
 
-    /// A turn is open while its prompt has no answer yet or its Reply has not ended.
+    /// The oldest permission request that waits for the user.
+    pub fn pending_permission(&self) -> Option<&Permission> {
+        self.items.iter().find_map(|item| match item {
+            Item::Permission(permission) if permission.outcome.is_none() => Some(permission),
+            _ => None,
+        })
+    }
+
+    /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
+    /// no answer yet or its Reply has not ended.
     pub fn status(&self) -> Status {
-        if self.working {
+        if self.pending_permission().is_some() {
+            Status::NeedsYou
+        } else if self.working {
             Status::Working
         } else {
             Status::Done
@@ -163,13 +222,49 @@ impl Conversation {
                     }
                 }
             }
-            Event::TurnEnded => {
-                self.working = false;
+            Event::PermissionRequested(request) => {
+                let asked = request.tool_call;
+                let (title, content) = match self.tool_call(&asked.id) {
+                    Some(call) => {
+                        let content = asked.content.unwrap_or_else(|| call.content.clone());
+                        // What the call has open right above the card is not said twice.
+                        let shown = call.expands_by_default() && content == call.content;
+                        (
+                            asked.title.unwrap_or_else(|| call.title.clone()),
+                            if shown { Vec::new() } else { content },
+                        )
+                    }
+                    None => (
+                        asked.title.unwrap_or_default(),
+                        asked.content.unwrap_or_default(),
+                    ),
+                };
                 self.end_reply();
+                self.items.push(Item::Permission(Permission {
+                    id: request.id,
+                    title,
+                    content,
+                    choices: request.choices,
+                    outcome: None,
+                }));
+            }
+            Event::PermissionClosed { id, outcome } => {
+                for item in &mut self.items {
+                    if let Item::Permission(permission) = item
+                        && permission.id == id
+                    {
+                        permission.outcome = Some(outcome.clone());
+                    }
+                }
+            }
+            Event::TurnEnded => self.end_turn(),
+            Event::TurnCancelled => {
+                self.end_turn();
+                self.stop_tool_calls();
             }
             Event::Failed(why) => {
-                self.working = false;
-                self.end_reply();
+                self.end_turn();
+                self.stop_tool_calls();
                 let error = Item::Error(why);
                 // A dead Agent reports the same thing for its death and for a prompt it never got.
                 let last = self
@@ -185,6 +280,27 @@ impl Conversation {
                 if self.items.last() != Some(&guidance) {
                     self.items.push(guidance);
                 }
+            }
+        }
+    }
+
+    /// Nothing waits for the user once the turn is over.
+    fn end_turn(&mut self) {
+        self.working = false;
+        self.end_reply();
+        for item in &mut self.items {
+            if let Item::Permission(permission) = item {
+                permission.outcome.get_or_insert(Outcome::Cancelled);
+            }
+        }
+    }
+
+    fn stop_tool_calls(&mut self) {
+        for item in &mut self.items {
+            if let Item::ToolCall(call) = item
+                && matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress)
+            {
+                call.status = ToolStatus::Stopped;
             }
         }
     }

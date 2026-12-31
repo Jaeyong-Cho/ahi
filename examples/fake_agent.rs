@@ -21,6 +21,15 @@ enum Step {
     Tool(ToolCall),
     /// A change of an earlier call, as ACP writes its `tool_call_update`.
     ToolUpdate(ToolCallUpdate),
+    /// Asks for permission, waits for the answer and replies with it: the id of the chosen
+    /// option, or "denied by cancel".
+    Permission {
+        #[serde(rename = "toolCall")]
+        tool_call: ToolCallUpdate,
+        options: Vec<PermissionOption>,
+    },
+    /// Waits for a cancel and then carries on, as an Agent that was about to ask something does.
+    AwaitCancel,
     /// The commands the Agent has, each a name and a description. Sent once the session starts,
     /// not in a turn.
     Commands(Vec<(String, String)>),
@@ -113,6 +122,26 @@ fn main() -> Result<()> {
                                 Step::ToolUpdate(change) => {
                                     update(SessionUpdate::ToolCallUpdate(change))?
                                 }
+                                Step::Permission { tool_call, options } => {
+                                    let request = RequestPermissionRequest::new(
+                                        request.session_id.clone(),
+                                        tool_call,
+                                        options,
+                                    );
+                                    let response =
+                                        connection.send_request(request).block_task().await?;
+                                    match response.outcome {
+                                        RequestPermissionOutcome::Selected(chosen) => {
+                                            reply(chosen.option_id.to_string())?
+                                        }
+                                        _ => {
+                                            reply("denied by cancel".into())?;
+                                            return responder.respond(PromptResponse::new(
+                                                StopReason::Cancelled,
+                                            ));
+                                        }
+                                    }
+                                }
                                 Step::Wait(milliseconds) => {
                                     let wait = async {
                                         smol::Timer::after(Duration::from_millis(milliseconds))
@@ -125,6 +154,9 @@ fn main() -> Result<()> {
                                         return responder
                                             .respond(PromptResponse::new(StopReason::Cancelled));
                                     }
+                                }
+                                Step::AwaitCancel => {
+                                    let _ = cancelled.recv().await;
                                 }
                                 Step::Commands(_) => {}
                                 Step::Exit(status) => std::process::exit(status),

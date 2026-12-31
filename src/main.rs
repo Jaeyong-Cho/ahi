@@ -3,6 +3,7 @@
 
 mod composer;
 mod diagram_view;
+mod permission_view;
 mod session_view;
 mod spaces_view;
 mod theme;
@@ -84,6 +85,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
+            permission_view::init(cx);
             let quit = if cfg!(target_os = "macos") {
                 "cmd-q"
             } else {

@@ -1,7 +1,9 @@
 //! The one place that speaks ACP: it runs the process of an Agent, passes it the prompts and turns
 //! what it says into [`Event`]s. Independent of GPUI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -9,16 +11,21 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, ErrorCode, InitializeRequest, NewSessionRequest,
-    PromptRequest, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    StopReason, ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate,
     ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, is_incoming_transport_closed,
+    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
+    is_incoming_transport_closed,
 };
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
-use crate::conversation::{ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus};
+use crate::conversation::{
+    Choice, ChoiceKind, Outcome, ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus,
+};
 use crate::guidance::{Guidance, Need};
 
 /// How long after its stdout closes an Agent has to exit.
@@ -36,11 +43,45 @@ pub enum Event {
     ToolCallUpdated(ToolCallUpdate),
     /// The commands the Agent has now, in place of any it had.
     Commands(Vec<Command>),
+    /// The Agent waits for the user to choose.
+    PermissionRequested(PermissionRequest),
+    /// The request of `id` was answered, and the Agent waits no more.
+    PermissionClosed {
+        id: u64,
+        outcome: Outcome,
+    },
     TurnEnded,
+    /// The turn ended because the user stopped it.
+    TurnCancelled,
     /// The turn, or the Agent itself, failed.
     Failed(String),
     /// The user has to do something about that failure.
     Needs(Guidance),
+}
+
+/// What the Agent wants to do, and the answers it takes.
+#[derive(Debug)]
+pub struct PermissionRequest {
+    pub id: u64,
+    /// The tool call it is about, with only what the request says of it.
+    pub tool_call: ToolCallUpdate,
+    pub choices: Vec<Choice>,
+}
+
+/// The permission requests of a Connection that the Agent waits on.
+#[derive(Default)]
+struct Waiting {
+    /// How many requests were ever made.
+    asked: u64,
+    responders: HashMap<u64, Responder<RequestPermissionResponse, V1>>,
+    /// Set from a cancel to the end of its turn. What the Agent asks meanwhile is cancelled too.
+    cancelled: bool,
+}
+
+type Permissions = Arc<Mutex<Waiting>>;
+
+fn lock(permissions: &Permissions) -> MutexGuard<'_, Waiting> {
+    permissions.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A command of the Agent, run by a prompt that starts with `/` and its name.
@@ -50,6 +91,14 @@ pub struct Command {
     pub description: String,
 }
 
+/// The ends that the thread of a Connection holds.
+struct Channels {
+    prompts: Receiver<String>,
+    cancels: Receiver<()>,
+    events: Sender<Event>,
+    permissions: Permissions,
+}
+
 /// A running Agent. Dropping it kills the process.
 pub struct Connection {
     prompts: Sender<String>,
@@ -57,6 +106,7 @@ pub struct Connection {
     /// The other end of `cancels`, to drop what a new prompt makes stale.
     stale_cancels: Receiver<()>,
     events: Sender<Event>,
+    permissions: Permissions,
     /// Closing the channel stops the thread.
     running: Option<(Sender<()>, JoinHandle<()>)>,
 }
@@ -68,6 +118,22 @@ impl Connection {
         let _ = self.events.try_send(Event::Prompted(text.clone()));
         while self.stale_cancels.try_recv().is_ok() {}
         let _ = self.prompts.try_send(text);
+    }
+
+    /// Gives the Agent the user's choice for the request of `id`. Nothing happens if it no longer
+    /// waits.
+    pub fn answer(&self, id: u64, choice: String) {
+        let Some(responder) = lock(&self.permissions).responders.remove(&id) else {
+            return;
+        };
+        // Sent first, so that it comes before what the Agent does with it.
+        let _ = self.events.try_send(Event::PermissionClosed {
+            id,
+            outcome: Outcome::Chosen(choice.clone()),
+        });
+        let chosen = RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(choice));
+        // Fails only once the Agent is gone, which its Session reports.
+        let _ = responder.respond(RequestPermissionResponse::new(chosen));
     }
 
     /// Asks the Agent to stop the turn of the last prompt. The turn still ends with an event.
@@ -94,29 +160,27 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
     let (stop, stopped) = channel::bounded::<()>(1);
     let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
     let directory = directory.to_path_buf();
-    let sender = events.clone();
+    let permissions = Permissions::default();
+    let channels = Channels {
+        prompts: queued,
+        cancels: cancelled,
+        events: events.clone(),
+        permissions: permissions.clone(),
+    };
     let agent = agent.clone();
     let thread = thread::spawn(move || {
         let work = async {
             let mut started = false;
-            let outcome = run(
-                &agent,
-                process,
-                directory,
-                &queued,
-                &cancelled,
-                &sender,
-                &mut started,
-            );
+            let outcome = run(&agent, process, directory, &channels, &mut started);
             let Err(error) = outcome.await else {
                 return;
             };
             // An Agent that never had a session is not set up.
             let need = need(&error).or((!started).then_some(Need::Setup));
-            report(&sender, &agent, describe(&error), need);
+            report(&channels.events, &agent, describe(&error), need);
             // Whatever is sent to a dead Agent fails the same way.
-            while queued.recv().await.is_ok() {
-                report(&sender, &agent, describe(&error), need);
+            while channels.prompts.recv().await.is_ok() {
+                report(&channels.events, &agent, describe(&error), need);
             }
         };
         smol::block_on(smol::future::or(work, async {
@@ -128,6 +192,7 @@ pub fn connect(agent: &Agent, directory: &Path) -> (Connection, Receiver<Event>)
         cancels,
         stale_cancels,
         events,
+        permissions,
         running: Some((stop, thread)),
     };
     (connection, received)
@@ -137,11 +202,15 @@ async fn run(
     agent: &Agent,
     process: AcpAgent,
     directory: PathBuf,
-    prompts: &Receiver<String>,
-    cancels: &Receiver<()>,
-    events: &Sender<Event>,
+    channels: &Channels,
     started: &mut bool,
 ) -> Result<(), Error> {
+    let Channels {
+        prompts,
+        cancels,
+        events,
+        permissions,
+    } = channels;
     Client
         .v1()
         .name("ahi")
@@ -172,13 +241,7 @@ async fn run(
                             content: tool_content(call.content),
                         })),
                         SessionUpdate::ToolCallUpdate(update) => {
-                            Some(Event::ToolCallUpdated(ToolCallUpdate {
-                                id: update.tool_call_id.to_string(),
-                                title: update.fields.title,
-                                kind: update.fields.kind.map(tool_kind),
-                                status: update.fields.status.map(tool_status),
-                                content: update.fields.content.map(tool_content),
-                            }))
+                            Some(Event::ToolCallUpdated(tool_call_update(update)))
                         }
                         _ => None,
                     };
@@ -189,6 +252,40 @@ async fn run(
                 }
             },
             agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            {
+                let events = events.clone();
+                let permissions = permissions.clone();
+                async move |request: RequestPermissionRequest, responder, _| {
+                    let mut waiting = lock(&permissions);
+                    if waiting.cancelled {
+                        return responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ));
+                    }
+                    waiting.asked += 1;
+                    let id = waiting.asked;
+                    waiting.responders.insert(id, responder);
+                    let _ = events.try_send(Event::PermissionRequested(PermissionRequest {
+                        id,
+                        tool_call: tool_call_update(request.tool_call),
+                        choices: request
+                            .options
+                            .into_iter()
+                            .filter_map(|option| {
+                                Some(Choice {
+                                    id: option.option_id.to_string(),
+                                    name: option.name,
+                                    kind: choice_kind(option.kind)?,
+                                })
+                            })
+                            .collect(),
+                    }));
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
         )
         .connect_with(process, async |connection: ConnectionTo<Peer>| {
             connection
@@ -221,12 +318,25 @@ async fn run(
                 let cancel = async {
                     while cancels.recv().await.is_ok() {
                         connection.send_notification(CancelNotification::new(session.clone()))?;
+                        cancel_permissions(permissions, events);
                     }
                     smol::future::pending().await
                 };
-                match smol::future::or(turn, cancel).await {
-                    Ok(_) => {
-                        let _ = events.try_send(Event::TurnEnded);
+                let outcome = smol::future::or(turn, cancel).await;
+                let cancelled = {
+                    let mut waiting = lock(permissions);
+                    // A turn that ended without waiting for its answers takes none.
+                    waiting.responders.clear();
+                    std::mem::take(&mut waiting.cancelled)
+                };
+                match outcome {
+                    Ok(response) => {
+                        let stopped = cancelled || response.stop_reason == StopReason::Cancelled;
+                        let _ = events.try_send(if stopped {
+                            Event::TurnCancelled
+                        } else {
+                            Event::TurnEnded
+                        });
                     }
                     // Returned, it becomes the exit status of an Agent that failed.
                     Err(error) if is_incoming_transport_closed(&error) => return Err(error),
@@ -235,6 +345,43 @@ async fn run(
             }
         })
         .await
+}
+
+/// ACP has a cancelled turn answer all that it asked with `Cancelled`.
+fn cancel_permissions(permissions: &Permissions, events: &Sender<Event>) {
+    let mut waiting = lock(permissions);
+    waiting.cancelled = true;
+    for (id, responder) in waiting.responders.drain() {
+        let _ = events.try_send(Event::PermissionClosed {
+            id,
+            outcome: Outcome::Cancelled,
+        });
+        // Fails only once the Agent is gone, which its Session reports.
+        let _ = responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+    }
+}
+
+fn choice_kind(kind: PermissionOptionKind) -> Option<ChoiceKind> {
+    match kind {
+        PermissionOptionKind::AllowOnce => Some(ChoiceKind::AllowOnce),
+        PermissionOptionKind::AllowAlways => Some(ChoiceKind::AllowAlways),
+        PermissionOptionKind::RejectOnce => Some(ChoiceKind::RejectOnce),
+        PermissionOptionKind::RejectAlways => Some(ChoiceKind::RejectAlways),
+        // A kind that ahi does not know is not offered, as it cannot say what it does.
+        _ => None,
+    }
+}
+
+fn tool_call_update(update: AcpToolCallUpdate) -> ToolCallUpdate {
+    ToolCallUpdate {
+        id: update.tool_call_id.to_string(),
+        title: update.fields.title,
+        kind: update.fields.kind.map(tool_kind),
+        status: update.fields.status.map(tool_status),
+        content: update.fields.content.map(tool_content),
+    }
 }
 
 fn need(error: &Error) -> Option<Need> {
