@@ -18,6 +18,15 @@ pub fn directory() -> Option<PathBuf> {
     }
 }
 
+/// An Agent the user can start.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Agent {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
