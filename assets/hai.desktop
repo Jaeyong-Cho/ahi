@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=hai
+Comment=See the conversation with an AI coding agent and answer it in one place
+Exec=hai
+Icon=hai
+Terminal=false
+Categories=Development;

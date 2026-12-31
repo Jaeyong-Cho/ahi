@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>hai</title>
+  <!-- A tile, with a light edge that keeps it visible on dark backgrounds -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#3a3a3c" stroke="#faf9f5" stroke-width="30"/>
+  <!-- A speech bubble that holds three connected nodes: a conversation that is drawn -->
+  <path fill="#faf9f5" d="M304 248 H720 Q808 248 808 336 V608 Q808 696 720 696 H488 L312 824 V696 H304 Q216 696 216 608 V336 Q216 248 304 248 Z"/>
+  <path fill="none" stroke="#3a3a3c" stroke-width="36" d="M352 472 L640 368 M352 472 L640 576"/>
+  <g fill="#3a3a3c">
+    <circle cx="352" cy="472" r="66"/>
+    <circle cx="640" cy="368" r="66"/>
+    <circle cx="640" cy="576" r="66"/>
+  </g>
+</svg>
