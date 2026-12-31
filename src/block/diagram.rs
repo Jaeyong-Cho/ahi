@@ -5,6 +5,7 @@ mod pie;
 mod sequence;
 mod xychart;
 
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
 use merman::model::SemanticDiagramModel;
@@ -417,8 +418,21 @@ impl Draft {
         for mark in &mut scene.marks {
             match mark {
                 Mark::Path { commands, .. } => {
+                    let mut from = (0.0, 0.0);
                     for command in commands {
-                        extent.extend(command.points().map(|point| *point));
+                        if let Command::Arc {
+                            radii,
+                            large,
+                            sweep,
+                            to,
+                        } = *command
+                        {
+                            extent.extend(arc_extremes(from, radii, large, sweep, to));
+                        }
+                        for &mut point in command.points() {
+                            extent.push(point);
+                            from = point;
+                        }
                     }
                 }
                 Mark::Text {
@@ -489,6 +503,35 @@ impl Command {
         };
         points.into_iter().flatten()
     }
+}
+
+/// The leftmost, rightmost, highest and lowest points of an arc's ellipse that the arc passes
+/// through. An arc can reach further than its two ends.
+fn arc_extremes(
+    from: Point,
+    (rx, ry): Point,
+    large: bool,
+    sweep: bool,
+    to: Point,
+) -> impl Iterator<Item = Point> {
+    // The middle of the ellipse, as SVG finds it from the ends of an arc.
+    let (hx, hy) = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
+    let stretch = (hx / rx).hypot(hy / ry);
+    // Radii too small to join the ends are scaled up until they do.
+    let (rx, ry) = (rx * stretch.max(1.0), ry * stretch.max(1.0));
+    let side = if large == sweep { -1.0 } else { 1.0 };
+    let across = side * (1.0 / (stretch * stretch) - 1.0).max(0.0).sqrt();
+    let (ox, oy) = (across * rx * hy / ry, -across * ry * hx / rx);
+    let (x, y) = (ox + (from.0 + to.0) / 2.0, oy + (from.1 + to.1) / 2.0);
+    let start = ((hy - oy) / ry).atan2((hx - ox) / rx);
+    let end = ((-hy - oy) / ry).atan2((-hx - ox) / rx);
+    let (first, last) = if sweep { (start, end) } else { (end, start) };
+    let span = (last - first).rem_euclid(TAU);
+    [(rx, 0.0), (0.0, ry), (-rx, 0.0), (0.0, -ry)]
+        .into_iter()
+        .enumerate()
+        .filter(move |&(quarter, _)| (quarter as f64 * FRAC_PI_2 - first).rem_euclid(TAU) <= span)
+        .map(move |(_, (dx, dy))| (x + dx, y + dy))
 }
 
 /// Straight lines from each point to the next.
