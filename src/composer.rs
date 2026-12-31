@@ -54,14 +54,12 @@ pub struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
-    /// Takes the focus of `window`.
     pub fn new(directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
         });
-        prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
         let subscription = cx.subscribe(&prompt, |this, prompt, event, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => {
                 cx.emit(ComposerEvent::Submit(prompt.read(cx).value()));
@@ -80,6 +78,11 @@ impl Composer {
             dismissed: None,
             _subscription: subscription,
         }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.prompt
+            .update(cx, |prompt, cx| prompt.focus(window, cx));
     }
 
     pub fn set_placeholder(
