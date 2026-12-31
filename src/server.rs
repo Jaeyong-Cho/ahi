@@ -16,7 +16,7 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::Event;
-use crate::conversation::{Item, Status};
+use crate::conversation::Status;
 use crate::language::{Language, tr};
 use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
 use crate::registry::{Registry, SessionId};
@@ -364,18 +364,24 @@ impl Server {
         let Some(receiver) = self.registry.keyed(to) else {
             return self.tell(client, Message::Refused(no_session(to)));
         };
-        let (id, queued) = (receiver.id, receiver.conversation.status() != Status::Done);
-        let letter = Letter { from, text };
-        if queued {
-            self.inboxes.entry(id).or_default().push_back(letter);
-            self.settle();
-        } else if !self.prompt(client, id, &self.wrapped(&letter)) {
-            let why = tr(
-                format!("The Session {to} takes no prompt."),
-                format!("{to} Session은 프롬프트를 받을 수 없습니다."),
-            );
-            return self.tell(client, Message::Refused(why));
+        let (id, idle) = (receiver.id, receiver.conversation.status() == Status::Done);
+        let inbox = self.inboxes.entry(id).or_default();
+        inbox.push_back(Letter { from, text });
+        // The oldest goes first, also to one that has no turn open.
+        if idle {
+            let first = inbox[0].clone();
+            if !self.prompt(client, id, &self.wrapped(&first)) {
+                self.inboxes.entry(id).or_default().pop_back();
+                let why = tr(
+                    format!("The Session {to} takes no prompt."),
+                    format!("{to} Session은 프롬프트를 받을 수 없습니다."),
+                );
+                return self.tell(client, Message::Refused(why));
+            }
+            self.inboxes.entry(id).or_default().pop_front();
         }
+        let queued = !self.inboxes.entry(id).or_default().is_empty();
+        self.settle();
         self.tell(client, Message::Sent { queued });
     }
 
@@ -469,11 +475,7 @@ impl Server {
     fn waited(&self, client: ClientId, waiter: &Waiter, reason: Reason) {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
-            let mut items = session.conversation.items().iter().rev();
-            let reply = items.find_map(|item| match item {
-                Item::Reply { text, .. } => Some(text.clone()),
-                _ => None,
-            });
+            let reply = session.conversation.latest_reply().map(str::to_owned);
             Some(Awaited {
                 id: self.registry.key(id)?.to_owned(),
                 status: session.conversation.status(),
@@ -502,6 +504,10 @@ impl Server {
         let Letter { from, text } = letter;
         let sender = self.registry.keyed(from);
         let title = sender.and_then(|session| session.title()).unwrap_or("");
+        // Neither may end the attribute or the element early.
+        let inside = |part: &str| part.replace("</ahi", "<\\/ahi");
+        let title = inside(&title.replace('"', "'").replace(['\n', '\r'], " "));
+        let text = inside(text);
         format!("<ahi from=\"{from} {title}\">{text}</ahi>")
     }
 

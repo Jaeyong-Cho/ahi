@@ -433,11 +433,9 @@ impl Registry {
         directory: PathBuf,
         name: Option<String>,
     ) -> Option<(SessionId, Receiver<Event>)> {
-        let (space, parent_key) = self.spaces.iter().enumerate().find_map(|(index, space)| {
-            let session = space.sessions.iter().find(|s| s.id == parent)?;
-            Some((index, session.key.clone()))
-        })?;
-        Some(self.open(space, agent, directory, Some((parent, parent_key)), name))
+        let mut spaces = self.spaces.iter();
+        let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
+        Some(self.open(space, agent, directory, Some(parent), name))
     }
 
     fn open(
@@ -445,9 +443,10 @@ impl Registry {
         space: usize,
         agent: &Agent,
         directory: PathBuf,
-        parent: Option<(SessionId, String)>,
+        parent: Option<SessionId>,
         name: Option<String>,
     ) -> (SessionId, Receiver<Event>) {
+        let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let space = &mut self.spaces[space];
         self.opened += 1;
         let id = SessionId(self.opened);
@@ -455,7 +454,6 @@ impl Registry {
         // Unlike the id, never that of an earlier run, or of another window of the app.
         let key = format!("{now}-{}-{}", std::process::id(), id);
         let (connection, events) = connection::connect(agent, &directory, &key);
-        let (parent, parent_key) = parent.unzip();
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
@@ -482,14 +480,22 @@ impl Registry {
     }
 
     pub fn session(&self, id: SessionId) -> Option<&Session> {
-        let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
-        sessions.find(|session| session.id == id)
+        self.sessions().find(|session| session.id == id)
     }
 
     /// The Session that `ahi` names `key`.
     pub fn keyed(&self, key: &str) -> Option<&Session> {
-        let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
-        sessions.find(|session| session.key == key)
+        self.sessions().find(|session| session.key == key)
+    }
+
+    fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.spaces.iter().flat_map(|space| &space.sessions)
+    }
+
+    /// The Parent of the Session, its Parent, and so on up.
+    pub fn ancestors(&self, id: SessionId) -> impl Iterator<Item = SessionId> {
+        let parent = |id| self.session(id).and_then(|session| session.parent);
+        std::iter::successors(parent(id), move |&id| parent(id))
     }
 
     /// What `ahi` names the Session of `id`.

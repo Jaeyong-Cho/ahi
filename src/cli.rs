@@ -66,13 +66,20 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
         let text = |value: OsString| value.into_string().map_err(|_| usage());
         match arg.to_str() {
             Some("--agent") => agent = Some(text(value()?)?),
-            Some("--title") => title = Some(text(value()?)?),
+            Some("--title") => {
+                let given = text(value()?)?;
+                title = given
+                    .trim()
+                    .lines()
+                    .next()
+                    .map(|line| line.trim_end().to_owned());
+            }
             // Of where the command is run, not of where the Server is.
             Some("--directory") => {
                 let absolute = std::path::absolute(PathBuf::from(value()?));
                 directory = Some(absolute.map_err(|error| error.to_string())?);
             }
-            Some(option) if option.starts_with("--") => return Err(usage()),
+            Some(option) if option.starts_with('-') => return Err(usage()),
             _ if task.is_none() => task = Some(text(arg)?),
             _ => return Err(usage()),
         }

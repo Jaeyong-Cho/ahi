@@ -388,6 +388,10 @@ impl SpacesView {
 
     fn select(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
+        // Else it could be under a collapsed Parent, with no row to show it.
+        for ancestor in self.registry.read(cx).ancestors(id) {
+            self.collapsed.remove(&ancestor);
+        }
         let view = self.views.entry(id).or_insert_with(|| {
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
             let session = registry.read(cx).session(id);

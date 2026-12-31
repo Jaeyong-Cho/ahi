@@ -43,7 +43,8 @@ form is another agent, not the user. For a child to report, give it your $AHI_SE
 
 To wait, run `ahi wait [<id>...]`, without ids for all your children. It prints each status and \
 last reply once one is done or needs the user (`--all`: once none is working), as soon as text is \
-sent to you, or after `--timeout <seconds>`, 180 by default: then wait again, naming those still working.
+sent to you, or after `--timeout <s>`, 180 by default: give the shell command a longer timeout, or \
+a shorter `--timeout`. After `done` or `timeout`, wait again, naming only those still working.
 ";
 
 struct Server;

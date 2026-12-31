@@ -196,6 +196,17 @@ impl Conversation {
         &self.items
     }
 
+    /// The last Reply of the latest turn, as far as it is written.
+    pub fn latest_reply(&self) -> Option<&str> {
+        let newest_first = self.items.iter().rev();
+        newest_first
+            .take_while(|item| !matches!(item, Item::User(_)))
+            .find_map(|item| match item {
+                Item::Reply { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
     pub fn commands(&self) -> &[Command] {
         &self.commands
     }
