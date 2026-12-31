@@ -35,7 +35,8 @@ enum Input {
     Agent(SessionId, Event),
 }
 
-struct Window {
+/// A client of the Server: a window, or one that only commands it.
+struct AttachedClient {
     messages: Sender<Message>,
     /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
     /// them. A client that only commands the Server says none, and is no window.
@@ -124,7 +125,7 @@ struct Server {
     registry: Registry,
     /// What went wrong that belongs to no Session, for every window that attaches.
     problems: Vec<String>,
-    windows: HashMap<ClientId, Window>,
+    clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
 }
@@ -135,13 +136,13 @@ async fn serve(
     directory: PathBuf,
     inputs: Sender<Input>,
     received: Receiver<Input>,
-) -> HashMap<ClientId, Window> {
+) -> HashMap<ClientId, AttachedClient> {
     let (registry, problems) = Registry::load(Store::new(directory.clone()));
     let mut server = Server {
         directory,
         registry,
         problems,
-        windows: HashMap::new(),
+        clients: HashMap::new(),
         inputs,
     };
     let mut save_at = None;
@@ -177,7 +178,7 @@ async fn serve(
     }
     server.save();
     server.registry.disconnect();
-    server.windows
+    server.clients
 }
 
 impl Server {
@@ -185,14 +186,14 @@ impl Server {
     fn handle(&mut self, input: Input) -> bool {
         match input {
             Input::Attached(id, messages) => {
-                let window = Window {
+                let client = AttachedClient {
                     messages,
                     greeted: false,
                 };
-                self.windows.insert(id, window);
+                self.clients.insert(id, client);
             }
             Input::Gone(id) => {
-                self.windows.remove(&id);
+                self.clients.remove(&id);
             }
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
@@ -210,14 +211,13 @@ impl Server {
                 let config = self.config();
                 let mut problems = self.problems.clone();
                 // A window on another machine cannot read the file itself.
-                let bad = config.problems.iter();
-                problems.extend(bad.map(|problem| format!("config.toml: {problem}")));
+                problems.extend(config.shown_problems());
                 let snapshot = Snapshot {
                     spaces: self.registry.snapshot(&config.agents),
                     agents: config.agents.into_iter().map(|a| a.name).collect(),
                     problems,
                 };
-                if let Some(window) = self.windows.get_mut(&client) {
+                if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
                     let working = self.registry.working();
@@ -326,7 +326,7 @@ impl Server {
     }
 
     fn tell(&self, client: ClientId, message: Message) {
-        if let Some(window) = self.windows.get(&client) {
+        if let Some(window) = self.clients.get(&client) {
             let _ = window.messages.try_send(message);
         }
     }
@@ -369,7 +369,7 @@ impl Server {
             event: event.clone(),
         });
         // A window that got the event notifies of it itself.
-        if needs_you && !self.windows.values().any(|window| window.greeted) {
+        if needs_you && !self.clients.values().any(|client| client.greeted) {
             // In the language that `config.toml` now says.
             self.config();
             if let Some((title, body)) = self.registry.needs_you_notice(session) {
@@ -379,10 +379,10 @@ impl Server {
     }
 
     fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
-        for (&id, window) in &self.windows {
-            if window.greeted {
+        for (&id, client) in &self.clients {
+            if client.greeted {
                 // Unbounded, so that a slow window holds nothing up. Fails once it is gone.
-                let _ = window.messages.try_send(message(id));
+                let _ = client.messages.try_send(message(id));
             }
         }
     }

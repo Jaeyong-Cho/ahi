@@ -64,11 +64,7 @@ impl SpacesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let problems: Vec<String> = config
-            .problems
-            .into_iter()
-            .map(|problem| format!("config.toml: {problem}"))
-            .collect();
+        let problems: Vec<String> = config.shown_problems().collect();
         let registry = cx.new(|_| Registry::default());
         let subscription = cx.observe(&registry, |_, _, cx| cx.notify());
         let (view, handle) = (cx.weak_entity(), window.window_handle());
@@ -327,10 +323,9 @@ impl SpacesView {
         self.selected = Some(id);
         let view = self.views.entry(id).or_insert_with(|| {
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
-            let spaces = registry.read(cx).spaces().iter();
-            let directory = spaces
+            let space = registry.read(cx).space_of(id);
+            let directory = space
                 .filter(|_| self.remote.is_none())
-                .find(|space| space.sessions.iter().any(|session| session.id == id))
                 .map(|space| space.directory.clone());
             cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
         });

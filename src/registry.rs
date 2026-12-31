@@ -360,6 +360,12 @@ impl Registry {
         (id, events)
     }
 
+    /// The Space that the Session is in.
+    pub fn space_of(&self, id: SessionId) -> Option<&Space> {
+        let mut spaces = self.spaces.iter();
+        spaces.find(|space| space.sessions.iter().any(|session| session.id == id))
+    }
+
     pub fn session(&self, id: SessionId) -> Option<&Session> {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         sessions.find(|session| session.id == id)
@@ -390,8 +396,7 @@ impl Registry {
 
     /// The title and body of the OS notification that the Session needs the user.
     pub fn needs_you_notice(&self, id: SessionId) -> Option<(String, String)> {
-        let mut spaces = self.spaces.iter();
-        let space = spaces.find(|space| space.sessions.iter().any(|session| session.id == id))?;
+        let space = self.space_of(id)?;
         let title = self.session(id).and_then(Session::title).unwrap_or("");
         let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
         Some((space_name(&space.directory), body))

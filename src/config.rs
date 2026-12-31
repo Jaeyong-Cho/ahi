@@ -91,6 +91,12 @@ pub struct Config {
 }
 
 impl Config {
+    /// `problems` as the user is told of them.
+    pub fn shown_problems(&self) -> impl Iterator<Item = String> {
+        let problems = self.problems.iter();
+        problems.map(|problem| format!("config.toml: {problem}"))
+    }
+
     /// Each value of `file` is read on its own, so that a bad one costs only itself.
     pub fn load(file: &Path) -> Config {
         let mut config = Config {

@@ -10,6 +10,7 @@ mod theme;
 mod tool_call_view;
 mod update_button;
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -158,54 +159,46 @@ fn server_command() -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn main() -> ExitCode {
-    // Run by an Agent, not by the user: no window.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == mcp::COMMAND)
-    {
-        return match mcp::serve() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
+/// `ahi mcp`, which an Agent runs.
+fn mcp_command() -> ExitCode {
+    match mcp::serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
+}
+
+fn main() -> ExitCode {
     if cfg!(target_os = "macos") {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: no other thread has started yet.
         unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
     }
     select_printed_language();
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "server")
-    {
-        return server_command();
-    }
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "connect")
-    {
-        return connect_command();
-    }
-    // `ahi --connect <host>`: the window is that of the Server of another machine.
     let mut args = std::env::args_os().skip(1);
-    let host = if args.next().is_some_and(|arg| arg == "--connect") {
-        let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {
-            eprintln!(
-                "{}",
-                tr(
-                    "usage: ahi --connect <host>",
-                    "사용법: ahi --connect <host>"
-                )
-            );
-            return ExitCode::FAILURE;
-        };
-        Some(host)
-    } else {
-        None
+    let first = args.next();
+    let host = match first.as_deref().and_then(OsStr::to_str) {
+        // Run by an Agent, not by the user: no window.
+        Some(mcp::COMMAND) => return mcp_command(),
+        Some("server") => return server_command(),
+        Some("connect") => return connect_command(),
+        // `ahi --connect <host>`: the window is that of the Server of another machine.
+        Some("--connect") => {
+            let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {
+                eprintln!(
+                    "{}",
+                    tr(
+                        "usage: ahi --connect <host>",
+                        "사용법: ahi --connect <host>"
+                    )
+                );
+                return ExitCode::FAILURE;
+            };
+            Some(host)
+        }
+        _ => None,
     };
     // So that the restart after an update comes back to the same machine.
     let restart = host
