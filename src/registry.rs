@@ -107,6 +107,8 @@ pub struct Registry {
     store: Option<Store>,
     /// Whether the Store is behind on the Spaces.
     spaces_unsaved: bool,
+    /// Of a mirror: see [`Registry::refused`].
+    refused: Option<String>,
 }
 
 impl Registry {
@@ -185,6 +187,9 @@ impl Registry {
             Message::Hello { .. } | Message::Snapshot(_) => Change::Nothing,
             Message::SpaceAdded { directory, yours } => {
                 self.add_space(directory.clone());
+                if yours {
+                    self.refused = None;
+                }
                 Change::SpaceAdded { directory, yours }
             }
             Message::SessionOpened {
@@ -204,6 +209,10 @@ impl Registry {
                 }
             }
             Message::Problem(problem) => Change::Problem(problem),
+            Message::Refused(why) => {
+                self.refused = Some(why);
+                Change::Nothing
+            }
         }
     }
 
@@ -380,6 +389,11 @@ impl Registry {
         let title = self.session(id).and_then(Session::title).unwrap_or("");
         let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
         Some((space_name(&space.directory), body))
+    }
+
+    /// Why the Server refused the directory of a new Space, until it adds one that was asked for.
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     /// Ends the processes of all Agents.

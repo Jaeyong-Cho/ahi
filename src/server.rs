@@ -315,13 +315,13 @@ impl Server {
             format!("{shown} is not a directory."),
             format!("{shown}은(는) 디렉터리가 아닙니다."),
         );
-        self.tell(client, why);
+        self.tell(client, Message::Refused(why));
         None
     }
 
-    fn tell(&self, client: ClientId, problem: String) {
+    fn tell(&self, client: ClientId, message: Message) {
         if let Some(window) = self.windows.get(&client) {
-            let _ = window.messages.try_send(Message::Problem(problem));
+            let _ = window.messages.try_send(message);
         }
     }
 
@@ -333,7 +333,7 @@ impl Server {
                 format!("config.toml has no Agent named {name}."),
                 format!("config.toml에 {name} Agent가 없습니다."),
             );
-            self.tell(client, why);
+            self.tell(client, Message::Problem(why));
         }
         agent
     }

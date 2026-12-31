@@ -77,6 +77,8 @@ pub enum Message {
     },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
+    /// Why the directory of an [`Request::AddSpace`] of this window made no Space.
+    Refused(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

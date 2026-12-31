@@ -472,8 +472,14 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     };
 
     assert_eq!(add("~/proj/"), added);
-    assert_eq!(add("proj"), added);
-    assert!(matches!(add("~/porj"), Change::Problem(why) if why.contains("porj")));
+    add("~/porj");
+    let refused = window.registry.refused().unwrap();
+    assert!(refused.contains("porj"), "{refused}");
+    window.client.send(Request::AddSpace {
+        directory: "proj".into(),
+    });
+    assert_eq!(window.next(), added);
+    assert_eq!(window.registry.refused(), None);
     assert_eq!(window.registry.spaces().len(), 1);
 }
 

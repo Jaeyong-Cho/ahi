@@ -48,6 +48,8 @@ pub struct SpacesView {
     problems: Vec<String>,
     /// The Server, when it is of another version and so was not attached to.
     mismatch: Option<Mismatch>,
+    /// Until the Server has answered, or has not.
+    connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
     _subscription: Subscription,
@@ -62,46 +64,12 @@ impl SpacesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut problems: Vec<String> = config
+        let problems: Vec<String> = config
             .problems
             .into_iter()
             .map(|problem| format!("config.toml: {problem}"))
             .collect();
-        let mut agents = Vec::new();
-        let mut mismatch = None;
-        let (mirror, requests) = match connect(host.as_deref()) {
-            Ok((client, snapshot)) => {
-                let requests = client.requests();
-                agents = snapshot.agents;
-                // Those of the same `config.toml` are there already.
-                for problem in snapshot.problems {
-                    if !problems.contains(&problem) {
-                        problems.push(problem);
-                    }
-                }
-                listen(
-                    client.messages(),
-                    requests.clone(),
-                    host.clone(),
-                    window,
-                    cx,
-                );
-                close_on_quit(client, cx);
-                (Registry::mirror(snapshot.spaces), requests)
-            }
-            Err(error) => {
-                match error.get_ref().and_then(|e| e.downcast_ref::<Mismatch>()) {
-                    Some(found) => mismatch = Some(found.clone()),
-                    None => problems.push(tr(
-                        format!("Could not reach the Server: {error}"),
-                        format!("Server에 연결할 수 없습니다: {error}"),
-                    )),
-                }
-                // Nobody takes from it.
-                (Registry::default(), channel::unbounded().0)
-            }
-        };
-        let registry = cx.new(|_| mirror);
+        let registry = cx.new(|_| Registry::default());
         let subscription = cx.observe(&registry, |_, _, cx| cx.notify());
         let (view, handle) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
@@ -133,32 +101,80 @@ impl SpacesView {
             .detach();
             Remote { host, path }
         });
-        let mut this = Self {
+        let this = Self {
             remote,
             registry,
-            requests,
-            agents,
+            // Nobody takes from it, until the Server is there.
+            requests: channel::unbounded().0,
+            agents: Vec::new(),
             problems,
-            mismatch,
+            mismatch: None,
+            connecting: true,
             views: HashMap::new(),
             selected: None,
             _subscription: subscription,
         };
+        this.attach(window, cx);
+        this
+    }
+
+    /// Reaches the Server without holding up the window, as `ssh` may take long.
+    fn attach(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.host().map(str::to_owned);
+        let connected = cx.background_spawn(async move { connect(host.as_deref()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let connected = connected.await;
+            // Fails only once the window is gone.
+            let _ = this.update_in(cx, |this, window, cx| this.attached(connected, window, cx));
+        })
+        .detach();
+    }
+
+    fn attached(
+        &mut self,
+        connected: io::Result<(Client, Snapshot)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connecting = false;
+        cx.notify();
+        match connected {
+            Ok((client, snapshot)) => {
+                self.requests = client.requests();
+                self.agents = snapshot.agents;
+                // Those of the same `config.toml` are there already.
+                for problem in snapshot.problems {
+                    self.report(problem, cx);
+                }
+                let host = self.host().map(str::to_owned);
+                listen(client.messages(), self.requests.clone(), host, window, cx);
+                close_on_quit(client, cx);
+                self.registry.update(cx, |registry, cx| {
+                    *registry = Registry::mirror(snapshot.spaces);
+                    cx.notify();
+                });
+            }
+            Err(error) => match error.get_ref().and_then(|e| e.downcast_ref::<Mismatch>()) {
+                Some(found) => self.mismatch = Some(found.clone()),
+                None => self.problems.push(tr(
+                    format!("Could not reach the Server: {error}"),
+                    format!("Server에 연결할 수 없습니다: {error}"),
+                )),
+            },
+        }
         // The current directory is one of this computer.
-        let here = this.remote.is_none().then(std::env::current_dir);
-        match here {
+        match self.remote.is_none().then(std::env::current_dir) {
             // An app opened from Finder runs in `/`, which is no project.
             Some(Ok(directory)) if directory.parent().is_some() => {
-                this.add_space(directory, window, cx)
+                self.add_space(directory, window, cx)
             }
-            Some(Err(error)) => this.problems.push(error.to_string()),
+            Some(Err(error)) => self.problems.push(error.to_string()),
             _ => {
-                if let Some(id) = this.registry.read(cx).latest() {
-                    this.select(id, window, cx);
+                if let Some(id) = self.registry.read(cx).latest() {
+                    self.select(id, window, cx);
                 }
             }
         }
-        this
     }
 
     /// The machine of the Server, unless it is this one.
@@ -342,7 +358,12 @@ impl SpacesView {
                         format!("Add Space: a path on {}", remote.host),
                         format!("Space 추가: {}의 경로", remote.host),
                     )))
-                    .child(Input::new(&remote.path).small())
+                    // With no Server, what is typed would go nowhere.
+                    .child(
+                        Input::new(&remote.path)
+                            .small()
+                            .disabled(self.requests.is_closed()),
+                    )
                     .into_any_element(),
                 None => Button::new("add-space")
                     .ghost()
@@ -511,12 +532,21 @@ fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
 impl Render for SpacesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.selected.map(|id| self.views[&id].clone());
-        let empty = match self.agents.first() {
-            Some(_) => tr(
+        let empty: SharedString = match (self.connecting, self.agents.first()) {
+            (true, _) => match self.host() {
+                Some(host) => tr(
+                    format!("Connecting to {host}…"),
+                    format!("{host}에 연결하는 중…"),
+                )
+                .into(),
+                None => tr("Connecting…", "연결하는 중…").into(),
+            },
+            (false, Some(_)) => tr(
                 "Add a directory as a Space to start.",
                 "디렉터리를 Space로 추가해 시작하세요.",
-            ),
-            None => tr("No Agent to start", "시작할 Agent가 없습니다"),
+            )
+            .into(),
+            (false, None) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
         div()
             .flex()
@@ -534,6 +564,13 @@ impl Render for SpacesView {
                             .py_2()
                             .text_color(cx.theme().danger)
                             .child(problem.clone())
+                    }))
+                    .children(self.registry.read(cx).refused().map(|why| {
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_color(cx.theme().danger)
+                            .child(why.to_owned())
                     }))
                     .children(
                         self.mismatch
