@@ -21,6 +21,18 @@ command = "gemini"
 args = ["--experimental-acp"]
 ```
 
+When an Agent does not start or wants you to sign in, hai says what to do. An entry can say it in the
+Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
+
+```toml
+[[agents]]
+name = "Gemini CLI"
+command = "gemini"
+args = ["--experimental-acp"]
+setup = "Install it with `npm install -g @google/gemini-cli`, then restart hai."
+login = "Run `gemini` in a terminal and sign in, then send your message again."
+```
+
 Type a prompt and press Enter to send it. Shift+Enter starts a new line.
 
 ## Install

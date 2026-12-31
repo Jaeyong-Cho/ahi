@@ -30,6 +30,8 @@ enum Step {
     Exit(i32),
     /// The turn fails with this message, and the Agent lives on.
     Fail(String),
+    /// The turn fails because nobody is signed in.
+    AuthRequired,
     /// Replies with the directory of the session.
     Cwd,
     /// Replies with the process id.
@@ -128,7 +130,10 @@ fn main() -> Result<()> {
                                 Step::Exit(status) => std::process::exit(status),
                                 Step::Fail(message) => {
                                     return responder
-                                        .respond_with_error(Error::new(-32000, message));
+                                        .respond_with_error(Error::new(-32603, message));
+                                }
+                                Step::AuthRequired => {
+                                    return responder.respond_with_error(Error::auth_required());
                                 }
                                 Step::Cwd => reply(directory.clone())?,
                                 Step::Pid => reply(std::process::id().to_string())?,

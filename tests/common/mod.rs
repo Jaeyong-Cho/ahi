@@ -21,5 +21,7 @@ pub fn fake(dir: &Path, scenario: &str) -> Agent {
         name: "Fake".into(),
         command: program.to_str().unwrap().into(),
         args: vec![file.to_str().unwrap().into()],
+        setup: None,
+        login: None,
     }
 }

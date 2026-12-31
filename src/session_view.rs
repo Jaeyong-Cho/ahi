@@ -123,6 +123,23 @@ impl SessionView {
             Item::Reply { text, .. } => TextView::markdown(("reply", index), text.clone())
                 .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                 .into_any_element(),
+            Item::Guidance(guidance) => v_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().muted)
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .child(tr("What to do", "해결 방법")),
+                )
+                .child(
+                    TextView::markdown(("guidance", index), guidance.text())
+                        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                        .selectable(true),
+                )
+                .into_any_element(),
             Item::ToolCall(call) => {
                 let id = call.id.clone();
                 ToolCallView {
