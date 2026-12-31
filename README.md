@@ -1,13 +1,33 @@
 # hai
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
-visually. It is in early development: for now it opens an empty window.
+visually. It is in early development: for now it holds one conversation with one Agent, in the
+directory it is started in.
+
+## Agent
+
+hai talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
+configured it runs Claude Code through
+[`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp), which needs Node.js 22
+or later and a signed-in Claude Code. The first start downloads it and takes a while.
+
+To run another Agent, list it in `config.toml`, under `~/.hai` on macOS and Linux and
+`%APPDATA%\hai` on Windows. hai starts the first one:
+
+```toml
+[[agents]]
+name = "Gemini CLI"
+command = "gemini"
+args = ["--experimental-acp"]
+```
+
+Type a prompt and press Enter to send it. Shift+Enter starts a new line.
 
 ## Language
 
 The app is in English or Korean. It starts in Korean when the language of your system is Korean, and
 in English otherwise. The language button at the top left switches, and the app remembers your
-choice in `config.toml`, under `~/.hai` on macOS and Linux and `%APPDATA%\hai` on Windows:
+choice in `config.toml`:
 
 ```toml
 language = "ko" # or "en"

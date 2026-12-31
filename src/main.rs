@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod session_view;
 mod theme;
 
 use std::path::PathBuf;
@@ -14,10 +15,13 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use hai::config::{self, Config};
 use hai::language::{Language, tr};
+use session_view::SessionView;
 
 actions!(hai, [Quit]);
 
-struct Hai;
+struct Hai {
+    session: Entity<SessionView>,
+}
 
 impl Render for Hai {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -47,14 +51,7 @@ impl Render for Hai {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("No Session yet", "아직 Session이 없습니다")),
-            )
+            .child(self.session.clone())
     }
 }
 
@@ -82,14 +79,19 @@ fn main() {
             cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_quit_mode(QuitMode::LastWindowClosed);
-            let language = config_file().and_then(|file| Config::load(&file).language);
-            select_language(language.unwrap_or_else(Language::system));
+            // An empty path loads as a missing file does.
+            let config = Config::load(&config_file().unwrap_or_default());
+            select_language(config.language.unwrap_or_else(Language::system));
             let options = WindowOptions {
                 // Ties the window to its desktop entry on Linux.
                 app_id: Some("hai".into()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Hai)).detach_and_log_err(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let session = cx.new(|cx| SessionView::new(config, window, cx));
+                cx.new(|_| Hai { session })
+            })
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
