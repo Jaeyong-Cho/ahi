@@ -78,18 +78,32 @@ fn config_file() -> Option<PathBuf> {
     Some(config::directory()?.join("config.toml"))
 }
 
+fn no_home() -> &'static str {
+    tr("no home directory", "홈 디렉터리가 없습니다")
+}
+
+/// Has `tr` speak as `config.toml` says, for what is printed with no window.
+fn select_printed_language() {
+    // An empty path loads as a missing file does.
+    let config = Config::load(&config_file().unwrap_or_default());
+    config.language.unwrap_or_else(Language::system).select();
+}
+
 /// `ahi server`, which a window starts, and `ahi server stop`.
 #[cfg(unix)]
 fn server_command() -> ExitCode {
     let Some(directory) = config::directory() else {
-        eprintln!("no home directory");
+        eprintln!("{}", no_home());
         return ExitCode::FAILURE;
     };
     let done = match std::env::args_os().nth(2) {
         None => ahi::server::run(directory),
         Some(arg) if arg == "stop" => ahi::client::stop(&directory),
         Some(_) => {
-            eprintln!("usage: ahi server [stop]");
+            eprintln!(
+                "{}",
+                tr("usage: ahi server [stop]", "사용법: ahi server [stop]")
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -106,7 +120,7 @@ fn server_command() -> ExitCode {
 #[cfg(unix)]
 fn connect_command() -> ExitCode {
     let done = config::directory()
-        .ok_or_else(|| std::io::Error::other("no home directory"))
+        .ok_or_else(|| std::io::Error::other(no_home()))
         .and_then(|directory| {
             let mut server = std::process::Command::new(std::env::current_exe()?);
             ahi::client::pipe(&directory, server.arg("server"))
@@ -122,13 +136,25 @@ fn connect_command() -> ExitCode {
 
 #[cfg(not(unix))]
 fn connect_command() -> ExitCode {
-    eprintln!("ahi connect is not available on this system");
+    eprintln!(
+        "{}",
+        tr(
+            "ahi connect is not available on this system",
+            "이 시스템에서는 ahi connect를 사용할 수 없습니다"
+        )
+    );
     ExitCode::FAILURE
 }
 
 #[cfg(not(unix))]
 fn server_command() -> ExitCode {
-    eprintln!("ahi server is not available on this system: the window owns the Sessions");
+    eprintln!(
+        "{}",
+        tr(
+            "ahi server is not available on this system: the window owns the Sessions",
+            "이 시스템에서는 ahi server를 사용할 수 없습니다. Session은 창이 가집니다"
+        )
+    );
     ExitCode::FAILURE
 }
 
@@ -151,6 +177,7 @@ fn main() -> ExitCode {
         // SAFETY: no other thread has started yet.
         unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
     }
+    select_printed_language();
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "server")
@@ -167,7 +194,13 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let host = if args.next().is_some_and(|arg| arg == "--connect") {
         let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {
-            eprintln!("usage: ahi --connect <host>");
+            eprintln!(
+                "{}",
+                tr(
+                    "usage: ahi --connect <host>",
+                    "사용법: ahi --connect <host>"
+                )
+            );
             return ExitCode::FAILURE;
         };
         Some(host)

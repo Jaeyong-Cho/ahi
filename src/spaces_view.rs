@@ -450,8 +450,7 @@ fn connect(host: Option<&str>) -> io::Result<(Client, Snapshot)> {
     if let Some(host) = host {
         return client::remote(host);
     }
-    let directory = config::directory()
-        .ok_or_else(|| io::Error::other(tr("no home directory", "홈 디렉터리가 없습니다")))?;
+    let directory = config::directory().ok_or_else(|| io::Error::other(crate::no_home()))?;
     let mut server = Command::new(std::env::current_exe()?);
     client::connect(&directory, server.arg("server"))
 }

@@ -186,6 +186,7 @@ mod unix {
     use smol::channel;
 
     use super::{Client, Mismatch, SOCKET};
+    use crate::language::tr;
     use crate::protocol::{self, Snapshot};
 
     /// How long a Server has to answer after it is started.
@@ -305,9 +306,11 @@ mod unix {
                 _ => {}
             }
             if Instant::now() > deadline {
-                return Err(io::Error::other(format!(
-                    "no answer from `ahi server`, see {}",
-                    directory.join("server.log").display()
+                let log = directory.join("server.log");
+                let log = log.display();
+                return Err(io::Error::other(tr(
+                    format!("no answer from `ahi server`, see {log}"),
+                    format!("`ahi server`가 응답하지 않습니다. {log}을(를) 확인하세요"),
                 )));
             }
             // One that exited may have found the last one still there.
