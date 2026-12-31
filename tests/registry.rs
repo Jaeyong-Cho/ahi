@@ -1,0 +1,120 @@
+//! The Spaces and their Sessions, with the fake Agent of `examples/fake_agent.rs`.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::fake;
+use hai::connection::Event;
+use hai::conversation::{Item, Status};
+use hai::registry::{Registry, SessionId, became_needs_you};
+use smol::channel::Receiver;
+
+/// Applies the events of all `sessions` until `reached`, and fails if one of them says that its
+/// Session came to need the user, which the fake Agent never does.
+fn until(
+    registry: &mut Registry,
+    sessions: &[(SessionId, Receiver<Event>)],
+    reached: impl Fn(&Registry) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !reached(registry) {
+        assert!(Instant::now() < deadline, "timed out");
+        for (id, events) in sessions {
+            if let Ok(event) = events.try_recv() {
+                assert!(!registry.apply(*id, event));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn prompt(registry: &Registry, id: SessionId, text: &str) {
+    let session = registry.session(id).unwrap();
+    session.connection.as_ref().unwrap().prompt(text.into());
+}
+
+fn all(registry: &Registry, status: Status) -> bool {
+    registry
+        .spaces()
+        .iter()
+        .flat_map(|space| &space.sessions)
+        .all(|session| session.conversation.status() == status)
+}
+
+#[test]
+fn sessions_of_several_spaces_run_at_once_each_in_its_directory() {
+    let scenario = tempfile::tempdir().unwrap();
+    let agent = fake(scenario.path(), r#"["cwd", {"wait": 500}]"#);
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut registry = Registry::default();
+    let first = registry.add_space(one.path().into());
+    let second = registry.add_space(two.path().into());
+    let sessions = [first, first, second].map(|space| registry.open_session(space, &agent));
+    // A Session that nothing was sent to yet.
+    assert!(all(&registry, Status::Done));
+
+    for (id, _) in &sessions {
+        prompt(&registry, *id, "where");
+    }
+    until(&mut registry, &sessions, |r| all(r, Status::Working));
+    until(&mut registry, &sessions, |r| all(r, Status::Done));
+
+    for ((id, _), directory) in sessions.iter().zip([&one, &one, &two]) {
+        assert_eq!(
+            registry.session(*id).unwrap().conversation.items(),
+            [
+                Item::User("where".into()),
+                Item::Reply {
+                    text: directory.path().display().to_string(),
+                    ended: true
+                }
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_session_is_named_after_its_first_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), r#"[{"reply": "yes"}]"#);
+    let mut registry = Registry::default();
+    let space = registry.add_space(dir.path().into());
+    let sessions = [registry.open_session(space, &agent)];
+    let id = sessions[0].0;
+    assert_eq!(registry.session(id).unwrap().title(), None);
+
+    for text in ["\n  Fix the build  \nPlease.", "and the tests"] {
+        prompt(&registry, id, text);
+        until(&mut registry, &sessions, |r| all(r, Status::Working));
+        until(&mut registry, &sessions, |r| all(r, Status::Done));
+    }
+
+    assert_eq!(registry.session(id).unwrap().title(), Some("Fix the build"));
+}
+
+#[test]
+fn a_directory_is_one_space() {
+    let mut registry = Registry::default();
+
+    assert_eq!(registry.add_space("/work/a".into()), 0);
+    assert_eq!(registry.add_space("/work/b".into()), 1);
+    assert_eq!(registry.add_space("/work/a".into()), 0);
+
+    assert_eq!(registry.spaces().len(), 2);
+}
+
+#[test]
+fn only_coming_to_need_the_user_is_notified() {
+    use Status::{Done, NeedsYou, Working};
+    for before in [Working, NeedsYou, Done] {
+        for after in [Working, NeedsYou, Done] {
+            let expected = matches!((before, after), (Working | Done, NeedsYou));
+            assert_eq!(
+                became_needs_you(before, after),
+                expected,
+                "{before:?} {after:?}"
+            );
+        }
+    }
+}

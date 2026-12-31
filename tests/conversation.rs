@@ -1,9 +1,11 @@
 //! A Session with the fake Agent of `examples/fake_agent.rs`, run by the real connection, and what
 //! its Conversation then holds.
 
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
+use common::fake;
 use hai::config::Agent;
 use hai::connection::{self, Connection, Event};
 use hai::conversation::{Conversation, Item, Status};
@@ -14,26 +16,6 @@ struct Session {
     events: Receiver<Event>,
     conversation: Conversation,
     _dir: tempfile::TempDir,
-}
-
-/// The fake Agent that plays `scenario`.
-fn fake(dir: &Path, scenario: &str) -> Agent {
-    let file = dir.join("scenario.json");
-    std::fs::write(&file, scenario).unwrap();
-    // Cargo puts the examples in the profile's directory, at a depth above the test binary that
-    // differs between its versions.
-    let name = format!("examples/fake_agent{}", std::env::consts::EXE_SUFFIX);
-    let program: PathBuf = std::env::current_exe()
-        .unwrap()
-        .ancestors()
-        .map(|directory| directory.join(&name))
-        .find(|program| program.is_file())
-        .expect("no fake Agent: `cargo test` builds it, and so does `cargo build --examples`");
-    Agent {
-        name: "Fake".into(),
-        command: program.to_str().unwrap().into(),
-        args: vec![file.to_str().unwrap().into()],
-    }
 }
 
 impl Session {

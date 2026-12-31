@@ -2,6 +2,7 @@ pub mod config;
 pub mod connection;
 pub mod conversation;
 pub mod language;
+pub mod registry;
 pub mod search_path;
 pub mod update;
 
