@@ -1,0 +1,423 @@
+//! The Server: the one owner of the Registry, its Store and the Connections to the Agents. A window
+//! is a client of it, over its socket, or over channels where it runs inside the window's process.
+//! Independent of GPUI.
+//!
+//! Everything that happens goes through one channel that one loop takes from, so that the snapshot
+//! a window gets and the changes after it neither lose nor repeat anything.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use smol::channel::{self, Receiver, Sender};
+
+use crate::config::{Agent, Config};
+use crate::connection::Event;
+use crate::conversation::Status;
+use crate::language::{Language, tr};
+use crate::protocol::{Message, Request, Snapshot, VERSION};
+use crate::registry::{Registry, SessionId};
+use crate::store::Store;
+
+/// How long a change waits for more of them before it is saved: a Reply grows many times a second.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Tells the clients apart.
+type ClientId = u64;
+
+enum Input {
+    Attached(ClientId, Sender<Message>),
+    Request(ClientId, Request),
+    Gone(ClientId),
+    Agent(SessionId, Event),
+}
+
+/// A client of the Server: a window, or one that only commands it.
+struct AttachedClient {
+    messages: Sender<Message>,
+    /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
+    /// them. A client that only commands the Server says none, and is no window.
+    greeted: bool,
+}
+
+/// To attach clients to a running Server.
+#[derive(Clone)]
+pub struct Handle(Sender<Input>);
+
+impl Handle {
+    /// The two ends of a new client. Dropping the sender detaches it.
+    pub fn attach(&self) -> (Sender<Request>, Receiver<Message>) {
+        static ATTACHED: AtomicU64 = AtomicU64::new(0);
+        let id = ATTACHED.fetch_add(1, Ordering::Relaxed);
+        let (messages, received) = channel::unbounded();
+        let (requests, asked) = channel::unbounded();
+        let inputs = self.0.clone();
+        let _ = inputs.try_send(Input::Attached(id, messages));
+        thread::spawn(move || {
+            while let Ok(request) = asked.recv_blocking() {
+                let _ = inputs.try_send(Input::Request(id, request));
+            }
+            let _ = inputs.try_send(Input::Gone(id));
+        });
+        (requests, received)
+    }
+}
+
+/// Runs a Server of the ahi directory `directory` on a thread of its own, until a client says
+/// [`Request::Stop`].
+pub fn start(directory: PathBuf) -> (Handle, JoinHandle<()>) {
+    let (inputs, received) = channel::unbounded();
+    let handle = Handle(inputs.clone());
+    let thread = thread::spawn(move || {
+        smol::block_on(serve(directory, inputs, received));
+    });
+    (handle, thread)
+}
+
+/// Runs the Server of `directory` in this process, listening on its socket until it is stopped.
+/// Returns at once when another one already runs.
+#[cfg(unix)]
+pub fn run(directory: PathBuf) -> std::io::Result<()> {
+    use std::fs::{self, File, TryLockError};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+
+    fs::create_dir_all(&directory)?;
+    // Held until the process ends. Only its holder touches the socket.
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .open(directory.join("server.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let socket = directory.join(crate::client::SOCKET);
+    // Left by a Server that was killed.
+    match fs::remove_file(&socket) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+
+    let (inputs, received) = channel::unbounded();
+    let handle = Handle(inputs.clone());
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (requests, messages) = handle.attach();
+            if let Err(error) = crate::protocol::bridge(stream, messages, requests) {
+                eprintln!("could not serve a client: {error}");
+            }
+        }
+    });
+    // The clients are told that it is over only once the socket is gone.
+    let _clients = smol::block_on(serve(directory, inputs, received));
+    fs::remove_file(socket)
+}
+
+struct Server {
+    directory: PathBuf,
+    registry: Registry,
+    /// What went wrong that belongs to no Session, for every window that attaches.
+    problems: Vec<String>,
+    clients: HashMap<ClientId, AttachedClient>,
+    /// To itself, for what the Agents say.
+    inputs: Sender<Input>,
+}
+
+/// Takes `received` until a client says stop, then saves and ends the Agents. Returns the clients,
+/// which see that it is over once they are dropped.
+async fn serve(
+    directory: PathBuf,
+    inputs: Sender<Input>,
+    received: Receiver<Input>,
+) -> HashMap<ClientId, AttachedClient> {
+    let (registry, problems) = Registry::load(Store::new(directory.clone()));
+    let mut server = Server {
+        directory,
+        registry,
+        problems,
+        clients: HashMap::new(),
+        inputs,
+    };
+    let mut save_at = None;
+    loop {
+        let input = async { received.recv().await.ok() };
+        let input = match save_at {
+            None => input.await,
+            // The timer first, so that a Reply that keeps coming does not put the save off.
+            Some(at) => {
+                let due = async {
+                    smol::Timer::at(at).await;
+                    None
+                };
+                let next = smol::future::or(due, input).await;
+                if next.is_none() {
+                    server.save();
+                    save_at = None;
+                    continue;
+                }
+                next
+            }
+        };
+        // Never closed, as the Server holds a sender itself.
+        let Some(input) = input else {
+            break;
+        };
+        if !server.handle(input) {
+            break;
+        }
+        if save_at.is_none() && server.registry.unsaved() {
+            save_at = Some(Instant::now() + SAVE_DELAY);
+        }
+    }
+    server.save();
+    server.registry.disconnect();
+    server.clients
+}
+
+impl Server {
+    /// Whether to go on.
+    fn handle(&mut self, input: Input) -> bool {
+        match input {
+            Input::Attached(id, messages) => {
+                let client = AttachedClient {
+                    messages,
+                    greeted: false,
+                };
+                self.clients.insert(id, client);
+            }
+            Input::Gone(id) => {
+                self.clients.remove(&id);
+            }
+            // Recorded as the prompt was taken, ahead of anything else in the queue.
+            Input::Agent(_, Event::Prompted(_)) => {}
+            Input::Agent(session, event) => self.record(session, event),
+            Input::Request(_, Request::Stop) => return false,
+            Input::Request(client, request) => self.request(client, request),
+        }
+        true
+    }
+
+    fn request(&mut self, client: ClientId, request: Request) {
+        match request {
+            // The version is for the window to judge.
+            Request::Hello { .. } => {
+                let config = self.config();
+                let mut problems = self.problems.clone();
+                // A window on another machine cannot read the file itself.
+                problems.extend(config.shown_problems());
+                let snapshot = Snapshot {
+                    spaces: self.registry.snapshot(&config.agents),
+                    agents: config.agents.into_iter().map(|a| a.name).collect(),
+                    problems,
+                };
+                if let Some(window) = self.clients.get_mut(&client) {
+                    window.greeted = true;
+                    let version = VERSION.to_owned();
+                    let working = self.registry.working();
+                    let _ = window
+                        .messages
+                        .try_send(Message::Hello { version, working });
+                    let _ = window.messages.try_send(Message::Snapshot(snapshot));
+                }
+            }
+            Request::AddSpace { directory } => {
+                let Some(directory) = self.directory_named(client, &directory) else {
+                    return;
+                };
+                self.registry.add_space(directory.clone());
+                self.broadcast(|id| Message::SpaceAdded {
+                    directory: directory.clone(),
+                    yours: id == client,
+                });
+            }
+            Request::OpenSession { directory, agent } => {
+                let Some(agent) = self.agent(client, &agent) else {
+                    return;
+                };
+                let space = self.registry.add_space(directory.clone());
+                let (id, events) = self.registry.open_session(space, &agent);
+                self.forward(id, events);
+                let session = self.registry.session(id).expect("just opened");
+                let session = session.snapshot(None);
+                self.broadcast(|window| Message::SessionOpened {
+                    directory: directory.clone(),
+                    session: session.clone(),
+                    yours: window == client,
+                });
+            }
+            Request::Prompt { session, text } => {
+                if !self.prompt(client, session, &text) {
+                    self.tell(client, Message::Unsent { session, text });
+                }
+            }
+            Request::Cancel { session } => {
+                if let Some(session) = self.registry.session(session)
+                    && let Some(connection) = &session.connection
+                    && session.conversation.status() != Status::Done
+                {
+                    connection.cancel();
+                }
+            }
+            Request::Answer {
+                session,
+                request,
+                choice,
+            } => {
+                if let Some(session) = self.registry.session(session)
+                    && let Some(connection) = &session.connection
+                {
+                    connection.answer(request, choice);
+                }
+            }
+            Request::Stop => unreachable!("handled as it arrives"),
+        }
+    }
+
+    /// One turn at a time. The Agent of a restored Session starts with the first prompt for it.
+    /// Whether a turn started.
+    fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
+        let Some(session) = self.registry.session(id) else {
+            return false;
+        };
+        if session.conversation.status() != Status::Done {
+            return false;
+        }
+        if session.resumable() {
+            let name = session.agent.clone();
+            let Some(agent) = self.agent(client, &name) else {
+                return false;
+            };
+            if let Some(events) = self.registry.resume(id, &agent) {
+                self.forward(id, events);
+            }
+        }
+        let session = self.registry.session(id);
+        let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
+            return false;
+        };
+        connection.prompt(text.to_owned());
+        self.record(id, Event::Prompted(text.to_owned()));
+        true
+    }
+
+    /// The directory that the user means by `typed`, which may start with `~` or be relative to the
+    /// home directory, as for `ssh`. Tells the client when it is none.
+    fn directory_named(&self, client: ClientId, typed: &Path) -> Option<PathBuf> {
+        let below = typed.strip_prefix("~").unwrap_or(typed);
+        // Joining an absolute path gives that path. The components drop a trailing slash.
+        let directory: PathBuf = dirs::home_dir()?.join(below).components().collect();
+        if directory.is_dir() {
+            return Some(directory);
+        }
+        let shown = directory.display();
+        let why = tr(
+            format!("{shown} is not a directory."),
+            format!("{shown}은(는) 디렉터리가 아닙니다."),
+        );
+        self.tell(client, Message::Refused(why));
+        None
+    }
+
+    fn tell(&self, client: ClientId, message: Message) {
+        if let Some(window) = self.clients.get(&client) {
+            let _ = window.messages.try_send(message);
+        }
+    }
+
+    /// The Agent that `config.toml` now lists as `name`. Tells the client when there is none.
+    fn agent(&mut self, client: ClientId, name: &str) -> Option<Agent> {
+        let agent = self.config().agents.into_iter().find(|a| a.name == name);
+        if agent.is_none() {
+            let why = tr(
+                format!("config.toml has no Agent named {name}."),
+                format!("config.toml에 {name} Agent가 없습니다."),
+            );
+            self.tell(client, Message::Problem(why));
+        }
+        agent
+    }
+
+    /// Read each time, so that what the user changes holds without a restart of the Server. The
+    /// window tells of what is wrong in it.
+    fn config(&self) -> Config {
+        let config = Config::load(&self.directory.join("config.toml"));
+        config.language.unwrap_or_else(Language::system).select();
+        config
+    }
+
+    fn forward(&self, id: SessionId, events: Receiver<Event>) {
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                let _ = inputs.try_send(Input::Agent(id, event));
+            }
+        })
+        .detach();
+    }
+
+    fn record(&mut self, session: SessionId, event: Event) {
+        let needs_you = self.registry.apply(session, event.clone());
+        self.broadcast(|_| Message::Event {
+            session,
+            event: event.clone(),
+        });
+        // A window that got the event notifies of it itself.
+        if needs_you && !self.clients.values().any(|client| client.greeted) {
+            // In the language that `config.toml` now says.
+            self.config();
+            if let Some((title, body)) = self.registry.needs_you_notice(session) {
+                notify(&title, &body);
+            }
+        }
+    }
+
+    fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
+        for (&id, client) in &self.clients {
+            if client.greeted {
+                // Unbounded, so that a slow window holds nothing up. Fails once it is gone.
+                let _ = client.messages.try_send(message(id));
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        for problem in self.registry.save() {
+            if !self.problems.contains(&problem) {
+                self.problems.push(problem.clone());
+                self.broadcast(|_| Message::Problem(problem.clone()));
+            }
+        }
+    }
+}
+
+/// Has the system's notifier show `title` and `body`. They are its arguments, never part of the
+/// script.
+fn notify(title: &str, body: &str) {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut osascript = Command::new("osascript");
+        for line in [
+            "on run argv",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "end run",
+        ] {
+            osascript.args(["-e", line]);
+        }
+        osascript
+    } else {
+        Command::new("notify-send")
+    };
+    command.args(["--", title, body]);
+    // Waited for elsewhere: the loop takes every client and Agent.
+    thread::spawn(move || match command.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("the notifier failed: {status}"),
+        Err(error) => eprintln!("could not notify: {error}"),
+    });
+}

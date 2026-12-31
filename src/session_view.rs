@@ -1,11 +1,12 @@
 //! A Session on screen: its conversation and the composer under it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use ahi::config::Agent;
 use ahi::conversation::{Item, Status};
 use ahi::language::tr;
+use ahi::protocol::{ReadOnly, Request};
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -15,19 +16,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use smol::channel::Sender;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
 use crate::permission_view::PermissionView;
-use crate::spaces_view::listen;
 use crate::tool_call_view::ToolCallView;
 
 pub struct SessionView {
-    /// Holds the Session: its conversation and its Agent.
+    /// Holds the Session: its conversation.
     registry: Entity<Registry>,
     id: SessionId,
-    /// That of `config.toml`, to start again for a restored Session. `None` when it has it no more.
-    agent: Option<Agent>,
+    /// To the Server, which has its Agent.
+    requests: Sender<Request>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -51,17 +52,12 @@ impl SessionView {
     pub fn new(
         registry: Entity<Registry>,
         id: SessionId,
-        agent: Option<Agent>,
+        requests: Sender<Request>,
+        // Of the Space, when it is on this computer.
+        directory: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let directory = registry
-            .read(cx)
-            .spaces()
-            .iter()
-            .find(|space| space.sessions.iter().any(|session| session.id == id))
-            .map(|space| space.directory.clone())
-            .unwrap_or_default();
         let composer = cx.new(|cx| Composer::new(directory, window, cx));
         let subscriptions = [
             cx.subscribe_in(
@@ -72,19 +68,15 @@ impl SessionView {
                     ComposerEvent::Cancel => this.cancel(cx),
                 },
             ),
-            cx.observe(&registry, |this, registry, cx| {
-                if let Some(session) = registry.read(cx).session(this.id) {
-                    let commands = session.conversation.commands().to_vec();
-                    this.composer
-                        .update(cx, |composer, cx| composer.set_commands(&commands, cx));
-                }
+            cx.observe(&registry, |this, _, cx| {
+                this.take_commands(cx);
                 cx.notify();
             }),
         ];
-        Self {
+        let this = Self {
             registry,
             id,
-            agent,
+            requests,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -95,6 +87,18 @@ impl SessionView {
             keyed: None,
             reveal: false,
             _subscriptions: subscriptions,
+        };
+        // A Session that another window left may have them already.
+        this.take_commands(cx);
+        this
+    }
+
+    /// Has the composer complete the commands that the Agent has.
+    fn take_commands(&self, cx: &mut Context<Self>) {
+        if let Some(session) = self.registry.read(cx).session(self.id) {
+            let commands = session.conversation.commands().to_vec();
+            self.composer
+                .update(cx, |composer, cx| composer.set_commands(&commands, cx));
         }
     }
 
@@ -109,38 +113,37 @@ impl SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        if text.trim().is_empty() || session.conversation.status() != Status::Done {
+        if text.trim().is_empty()
+            || session.conversation.status() != Status::Done
+            || session.read_only.is_some()
+        {
             return;
         }
-        // The Agent of a restored Session starts with the first prompt for it.
-        if session.resumable() {
-            let Some(agent) = &self.agent else {
-                return;
-            };
-            let resumed = self.registry.update(cx, |registry, cx| {
-                cx.notify();
-                registry.resume(self.id, agent)
-            });
-            if let Some(events) = resumed {
-                listen(self.registry.clone(), self.id, events, cx);
-            }
-        }
-        let session = self.registry.read(cx).session(self.id);
-        let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
-            return;
+        let prompt = Request::Prompt {
+            session: self.id,
+            text: text.to_string(),
         };
-        connection.prompt(text.to_string());
+        // It fails once the Server is gone, and the text stays.
+        if self.requests.try_send(prompt).is_err() {
+            return;
+        }
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
         self.following = true;
     }
 
+    /// Puts a prompt that the Server did not take back into the input.
+    pub fn take_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.put_back(text, window, cx));
+    }
+
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
-            && let Some(connection) = &session.connection
             && session.conversation.status() != Status::Done
         {
-            connection.cancel();
+            let session = self.id;
+            let _ = self.requests.try_send(Request::Cancel { session });
         }
     }
 
@@ -177,12 +180,12 @@ impl SessionView {
         seen
     }
 
-    fn answer(&self, request: u64, choice: &str, cx: &App) {
-        if let Some(session) = self.registry.read(cx).session(self.id)
-            && let Some(connection) = &session.connection
-        {
-            connection.answer(request, choice.to_string());
-        }
+    fn answer(&self, request: u64, choice: &str) {
+        let _ = self.requests.try_send(Request::Answer {
+            session: self.id,
+            request,
+            choice: choice.to_string(),
+        });
     }
 
     fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
@@ -246,9 +249,7 @@ impl SessionView {
                 PermissionView {
                     permission: permission.clone(),
                     focus: keyed.then(|| self.permission_focus.clone()),
-                    on_choose: Rc::new(move |choice, _, cx| {
-                        view.read(cx).answer(request, choice, cx)
-                    }),
+                    on_choose: Rc::new(move |choice, _, cx| view.read(cx).answer(request, choice)),
                     seen: Box::new(move |_, cx| {
                         entity.update(cx, |this, cx| this.see_card(index, cx))
                     }),
@@ -309,14 +310,12 @@ impl Render for SessionView {
         // The card that had the keys is closed: the prompt takes them back.
         let answered = session.conversation.pending_permission().is_none()
             && self.permission_focus.is_focused(window);
-        let read_only = (session.connection.is_none()
-            && !(session.resumable() && self.agent.is_some()))
-        .then(|| match &self.agent {
-            Some(_) => tr(
+        let read_only = session.read_only.map(|why| match why {
+            ReadOnly::AgentCannotContinue => tr(
                 format!("Read only: {name} cannot continue this Session."),
                 format!("읽기 전용: {name}은(는) 이 Session을 이어갈 수 없습니다."),
             ),
-            None => tr(
+            ReadOnly::NoSuchAgent => tr(
                 format!("Read only: config.toml has no Agent named {name}."),
                 format!("읽기 전용: config.toml에 {name} Agent가 없습니다."),
             ),

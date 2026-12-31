@@ -21,6 +21,7 @@ use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
     is_incoming_transport_closed,
 };
+use serde::{Deserialize, Serialize};
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
@@ -37,7 +38,8 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 const EXITED: &str = "the Agent process exited";
 
 /// What happened in a Session, in the order it happened.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Event {
     /// The Agent has the session, new or loaded.
     Started(AcpSession),
@@ -65,7 +67,7 @@ pub enum Event {
 }
 
 /// What the Agent wants to do, and the answers it takes.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: u64,
     /// The tool call it is about, with only what the request says of it.
@@ -90,7 +92,7 @@ fn lock(permissions: &Permissions) -> MutexGuard<'_, Waiting> {
 }
 
 /// A command of the Agent, run by a prompt that starts with `/` and its name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     pub name: String,
     pub description: String,

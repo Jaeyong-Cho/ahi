@@ -4,15 +4,18 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use smol::channel::Receiver;
 
 use crate::config::Agent;
 use crate::connection::{self, Connection, Event};
 use crate::conversation::{Conversation, Item, Status};
+use crate::language::tr;
+use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
 use crate::store::{AcpSession, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SessionId(u64);
 
 impl fmt::Display for SessionId {
@@ -37,6 +40,8 @@ pub struct Session {
     changed: u64,
     /// Whether the Store is behind.
     unsaved: bool,
+    /// Why it takes no prompt, as the Server told the window. The Server itself does not set it.
+    pub read_only: Option<ReadOnly>,
 }
 
 impl Session {
@@ -44,6 +49,17 @@ impl Session {
     /// this nor connected can only be read.
     pub fn resumable(&self) -> bool {
         self.connection.is_none() && self.acp.as_ref().is_some_and(|acp| acp.loads)
+    }
+
+    /// As a window is to hold it.
+    pub fn snapshot(&self, read_only: Option<ReadOnly>) -> SessionSnapshot {
+        SessionSnapshot {
+            id: self.id,
+            agent: self.agent.clone(),
+            conversation: self.conversation.clone(),
+            changed: self.changed,
+            read_only,
+        }
     }
 
     /// The first line of the first prompt. `None` before there is one.
@@ -56,6 +72,30 @@ impl Session {
                 _ => None,
             })
     }
+}
+
+/// What a [`Message`] changed that a window has to act on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Nothing,
+    SpaceAdded {
+        directory: PathBuf,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    SessionOpened {
+        session: SessionId,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    /// The Session came to need the user.
+    NeedsYou(SessionId),
+    Problem(String),
+    /// A prompt of this window that the Server did not take.
+    Unsent {
+        session: SessionId,
+        text: String,
+    },
 }
 
 pub struct Space {
@@ -72,6 +112,8 @@ pub struct Registry {
     store: Option<Store>,
     /// Whether the Store is behind on the Spaces.
     spaces_unsaved: bool,
+    /// Of a mirror: see [`Registry::refused`].
+    refused: Option<String>,
 }
 
 impl Registry {
@@ -98,10 +140,109 @@ impl Registry {
                 created: record.created,
                 changed: record.changed,
                 unsaved: false,
+                read_only: None,
             });
         }
         registry.store = Some(store);
         (registry, stored.problems)
+    }
+
+    /// A window's copy of what the Server holds, with no Agent and no Store of its own.
+    pub fn mirror(spaces: Vec<SpaceSnapshot>) -> Registry {
+        let mut registry = Registry::default();
+        for space in spaces {
+            registry.add_space(space.directory.clone());
+            for session in space.sessions {
+                registry.insert(space.directory.clone(), session);
+            }
+        }
+        registry
+    }
+
+    /// All of it, for a window that attaches. `agents` are those of `config.toml`.
+    pub fn snapshot(&self, agents: &[Agent]) -> Vec<SpaceSnapshot> {
+        let read_only = |session: &Session| {
+            if session.connection.is_some() {
+                None
+            } else if !agents.iter().any(|agent| agent.name == session.agent) {
+                Some(ReadOnly::NoSuchAgent)
+            } else if !session.resumable() {
+                Some(ReadOnly::AgentCannotContinue)
+            } else {
+                None
+            }
+        };
+        self.spaces
+            .iter()
+            .map(|space| SpaceSnapshot {
+                directory: space.directory.clone(),
+                sessions: space
+                    .sessions
+                    .iter()
+                    .map(|session| session.snapshot(read_only(session)))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Changes a mirror as the Server says.
+    pub fn follow(&mut self, message: Message) -> Change {
+        match message {
+            // Only for attaching.
+            Message::Hello { .. } | Message::Snapshot(_) => Change::Nothing,
+            Message::SpaceAdded { directory, yours } => {
+                self.add_space(directory.clone());
+                if yours {
+                    self.refused = None;
+                }
+                Change::SpaceAdded { directory, yours }
+            }
+            Message::SessionOpened {
+                directory,
+                session,
+                yours,
+            } => {
+                let id = session.id;
+                self.insert(directory, session);
+                Change::SessionOpened { session: id, yours }
+            }
+            Message::Event { session, event } => {
+                if self.apply(session, event) {
+                    Change::NeedsYou(session)
+                } else {
+                    Change::Nothing
+                }
+            }
+            Message::Problem(problem) => Change::Problem(problem),
+            Message::Unsent { session, text } => Change::Unsent { session, text },
+            Message::Refused(why) => {
+                self.refused = Some(why);
+                Change::Nothing
+            }
+        }
+    }
+
+    /// Closes every turn of a mirror: the Server, and with it every Agent, is gone.
+    pub fn close_turns(&mut self) {
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            session.conversation.close();
+        }
+    }
+
+    fn insert(&mut self, directory: PathBuf, session: SessionSnapshot) {
+        let space = self.add_space(directory);
+        self.spaces[space].sessions.push(Session {
+            id: session.id,
+            agent: session.agent,
+            conversation: session.conversation,
+            connection: None,
+            acp: None,
+            key: String::new(),
+            created: 0,
+            changed: session.changed,
+            unsaved: false,
+            read_only: session.read_only,
+        });
     }
 
     /// Writes what changed since the last save, and returns what went wrong. A Session that holds
@@ -148,6 +289,14 @@ impl Registry {
         self.store.is_some()
             && (self.spaces_unsaved
                 || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty()))
+    }
+
+    /// How many Sessions have a turn open, whether or not it waits for the user.
+    pub fn working(&self) -> usize {
+        let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
+        sessions
+            .filter(|session| session.conversation.status() != Status::Done)
+            .count()
     }
 
     /// The Session that changed last.
@@ -206,8 +355,15 @@ impl Registry {
             created: now,
             changed: now,
             unsaved: false,
+            read_only: None,
         });
         (id, events)
+    }
+
+    /// The Space that the Session is in.
+    pub fn space_of(&self, id: SessionId) -> Option<&Space> {
+        let mut spaces = self.spaces.iter();
+        spaces.find(|space| space.sessions.iter().any(|session| session.id == id))
     }
 
     pub fn session(&self, id: SessionId) -> Option<&Session> {
@@ -238,12 +394,34 @@ impl Registry {
         became_needs_you(before, session.conversation.status())
     }
 
+    /// The title and body of the OS notification that the Session needs the user.
+    pub fn needs_you_notice(&self, id: SessionId) -> Option<(String, String)> {
+        let space = self.space_of(id)?;
+        let title = self.session(id).and_then(Session::title).unwrap_or("");
+        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
+        Some((space_name(&space.directory), body))
+    }
+
+    /// Why the Server refused the directory of a new Space, until it adds one that was asked for.
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
+    }
+
     /// Ends the processes of all Agents.
     pub fn disconnect(&mut self) {
         for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
             session.connection = None;
         }
     }
+}
+
+/// What a Space is called: the name of its directory.
+pub fn space_name(directory: &Path) -> String {
+    directory
+        .file_name()
+        .unwrap_or(directory.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Milliseconds since the Unix epoch.

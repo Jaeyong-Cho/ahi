@@ -40,8 +40,9 @@ pub struct Composer {
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
-    /// The directory of the Space, whose files `@` completes to.
-    directory: PathBuf,
+    /// The directory of the Space, whose files `@` completes to. `None` when it is on another
+    /// machine.
+    directory: Option<PathBuf>,
     files: Vec<String>,
     /// Where the `@` started that `files` was listed for. Each new one lists them again.
     listed_for: Option<usize>,
@@ -54,7 +55,7 @@ pub struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
-    pub fn new(directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -118,6 +119,22 @@ impl Composer {
         self.dismissed = None;
     }
 
+    /// Has the input hold `text` again, ahead of what was typed since it was submitted.
+    pub fn put_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.update(cx, |prompt, cx| {
+            let typed = prompt.value();
+            let value = if typed.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}\n{typed}")
+            };
+            let end = value.len();
+            prompt.set_value(value, window, cx);
+            // `set_value` leaves the cursor of a multi-line input at the start.
+            prompt.set_selected_range(end..end, cx);
+        });
+    }
+
     fn token(&self, cx: &App) -> Option<Token> {
         let prompt = self.prompt.read(cx);
         completion::token(&prompt.value(), prompt.cursor())
@@ -131,8 +148,10 @@ impl Composer {
             self.dismissed = None;
         }
         let file_start = start.filter(|_| token.is_some_and(|token| token.kind == Kind::File));
-        if file_start.is_some() && file_start != self.listed_for {
-            let directory = self.directory.clone();
+        if file_start.is_some()
+            && file_start != self.listed_for
+            && let Some(directory) = self.directory.clone()
+        {
             let files = cx
                 .background_executor()
                 .spawn(async move { completion::files(&directory) });

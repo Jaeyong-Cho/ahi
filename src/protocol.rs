@@ -1,0 +1,167 @@
+//! What a window and the Server say to each other: over its socket, one JSON object a line. The
+//! window says [`Request::Hello`] first, and the Server answers with [`Message::Hello`] and
+//! [`Message::Snapshot`]. Independent of GPUI.
+//!
+//! The two may be of different versions, which the hello tells. The two hellos and
+//! [`Request::Stop`] keep their shape across versions; all else may change with each.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::connection::Event;
+use crate::conversation::Conversation;
+use crate::registry::SessionId;
+
+/// That of this program, which each side tells the other.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Hello {
+        version: String,
+    },
+    AddSpace {
+        directory: PathBuf,
+    },
+    /// Starts the Agent that `config.toml` names `agent` for a new Session in the Space of
+    /// `directory`, which is added unless it is there.
+    OpenSession {
+        directory: PathBuf,
+        agent: String,
+    },
+    /// Comes back as [`Message::Unsent`] unless a turn starts with it.
+    Prompt {
+        session: SessionId,
+        text: String,
+    },
+    Cancel {
+        session: SessionId,
+    },
+    /// The user's choice for the permission request of `request`.
+    Answer {
+        session: SessionId,
+        request: u64,
+        choice: String,
+    },
+    /// Saves, ends every Agent and exits.
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Message {
+    Hello {
+        version: String,
+        /// How many Sessions have a turn open, which stopping the Server would end.
+        #[serde(default)]
+        working: usize,
+    },
+    /// All that the Server holds. Every change after it follows.
+    Snapshot(Snapshot),
+    SpaceAdded {
+        directory: PathBuf,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    SessionOpened {
+        directory: PathBuf,
+        session: SessionSnapshot,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    Event {
+        session: SessionId,
+        event: Event,
+    },
+    /// What went wrong that belongs to no Session, for the user.
+    Problem(String),
+    /// A [`Request::Prompt`] of this window that started no turn, with its text.
+    Unsent {
+        session: SessionId,
+        text: String,
+    },
+    /// Why the directory of an [`Request::AddSpace`] of this window made no Space.
+    Refused(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub spaces: Vec<SpaceSnapshot>,
+    /// The names of those of the `config.toml` of the Server, which starts them.
+    #[serde(default)]
+    pub agents: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpaceSnapshot {
+    pub directory: PathBuf,
+    pub sessions: Vec<SessionSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub id: SessionId,
+    pub agent: String,
+    pub conversation: Conversation,
+    /// Milliseconds since the Unix epoch.
+    pub changed: u64,
+    /// `None` while it takes prompts.
+    pub read_only: Option<ReadOnly>,
+}
+
+/// Why a restored Session takes no prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadOnly {
+    /// `config.toml` lists no Agent of its name.
+    NoSuchAgent,
+    /// Its Agent cannot load the session it had.
+    AgentCannotContinue,
+}
+
+/// Carries `outgoing` to the other end of `stream`, and what comes from it to `incoming`, on two
+/// threads. The one returned ends once `outgoing` is closed and all of it is written, and shuts the
+/// stream down. `incoming` is closed when the other end does.
+#[cfg(unix)]
+pub(crate) fn bridge<Out, In>(
+    stream: std::os::unix::net::UnixStream,
+    outgoing: smol::channel::Receiver<Out>,
+    incoming: smol::channel::Sender<In>,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    Out: Serialize + Send + 'static,
+    In: serde::de::DeserializeOwned + Send + 'static,
+{
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let read = BufReader::new(stream.try_clone()?);
+    std::thread::spawn(move || {
+        for line in read.lines().map_while(Result::ok) {
+            match serde_json::from_str(&line) {
+                Ok(message) => {
+                    if incoming.send_blocking(message).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => eprintln!("unreadable message: {error}"),
+            }
+        }
+    });
+    let mut write = stream;
+    Ok(std::thread::spawn(move || {
+        while let Ok(message) = outgoing.recv_blocking() {
+            let sent = serde_json::to_vec(&message)
+                .map_err(std::io::Error::from)
+                .and_then(|mut line| {
+                    line.push(b'\n');
+                    write.write_all(&line)
+                });
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = write.shutdown(std::net::Shutdown::Both);
+    }))
+}

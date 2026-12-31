@@ -11,5 +11,5 @@ Reading an agent's long text answers in a terminal is tiring, and showing visual
 
 ## Consequences
 
-- Each agent session is owned by the app process. Closing the window ends the agents, and reopening it resumes their sessions through ACP.
+- Each agent session is owned by the app process. Closing the window ends the agents, and reopening it resumes their sessions through ACP. Replaced by [ADR 0003](0003-a-server-owns-the-sessions.md).
 - Claude Code is the first agent built and tested, but nothing outside the code that starts a given agent may assume which agent it is: Codex, Gemini CLI and others must work by configuration alone.
