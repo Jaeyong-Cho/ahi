@@ -30,6 +30,15 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// What its one line says, and the whole title when that leaves lines of it out.
+    pub fn heading(&self) -> (String, Option<&str>) {
+        let title = self.title.trim();
+        match title.split_once('\n') {
+            Some((first, _)) => (format!("{} …", first.trim_end()), Some(title)),
+            None => (title.to_owned(), None),
+        }
+    }
+
     /// Whether it shows in full until the user folds it: what changed, what failed and what runs
     /// in a terminal. The rest is one line.
     pub fn expands_by_default(&self) -> bool {

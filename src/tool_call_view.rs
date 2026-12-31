@@ -30,10 +30,12 @@ impl RenderOnce for ToolCallView {
         let id = SharedString::from(format!("tool-{}", call.id));
         // What the user chose, once they clicked. Until then the call decides, as it changes.
         let chosen = window.use_keyed_state(id.clone(), cx, |_, _| None::<bool>);
-        let has_content = !call.content.is_empty();
-        let open = has_content && chosen.read(cx).unwrap_or_else(|| call.expands_by_default());
+        let (label, whole) = call.heading();
+        let whole = whole.map(str::to_owned);
+        let opens = whole.is_some() || !call.content.is_empty();
+        let open = opens && chosen.read(cx).unwrap_or_else(|| call.expands_by_default());
 
-        let title = if has_content {
+        let title = if opens {
             Button::new(id.clone())
                 .ghost()
                 .small()
@@ -42,7 +44,7 @@ impl RenderOnce for ToolCallView {
                 } else {
                     IconName::ChevronRight
                 })
-                .label(call.title.clone())
+                .label(label)
                 .on_click(move |_, _, cx| {
                     toggled.set(true);
                     chosen.update(cx, |chosen, cx| {
@@ -52,7 +54,7 @@ impl RenderOnce for ToolCallView {
                 })
                 .into_any_element()
         } else {
-            div().px_2().child(call.title.clone()).into_any_element()
+            div().px_2().child(label).into_any_element()
         };
         let status = match call.status {
             ToolStatus::Pending | ToolStatus::InProgress => {
@@ -81,7 +83,14 @@ impl RenderOnce for ToolCallView {
                     }),
             )
             .when(open, |this| {
-                this.children(
+                this.children(whole.map(|title| {
+                    frame(cx)
+                        .px_3()
+                        .py_2()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(title)
+                }))
+                .children(
                     call.content
                         .into_iter()
                         .enumerate()
@@ -105,12 +114,16 @@ fn icon(kind: ToolKind) -> IconName {
     }
 }
 
-fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> AnyElement {
-    let frame = v_flex()
+fn frame(cx: &App) -> Div {
+    v_flex()
         .border_1()
         .border_color(cx.theme().border)
         .rounded(cx.theme().radius)
-        .overflow_hidden();
+        .overflow_hidden()
+}
+
+fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> AnyElement {
+    let frame = frame(cx);
     match content {
         ToolContent::Text(text) => frame
             .px_3()
