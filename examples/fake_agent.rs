@@ -19,6 +19,9 @@ enum Step {
     Reply(String),
     /// A call of a tool, between chunks of the Reply.
     Tool,
+    /// The commands the Agent has, each a name and a description. Sent once the session starts,
+    /// not in a turn.
+    Commands(Vec<(String, String)>),
     /// Milliseconds.
     Wait(u64),
     /// The process dies with this status. What it has not flushed by then is lost.
@@ -37,6 +40,17 @@ fn main() -> Result<()> {
     let steps: Vec<Step> = serde_json::from_str(&text).expect("a list of steps");
 
     let directory = Arc::new(Mutex::new(PathBuf::new()));
+    let commands: Vec<AvailableCommand> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Commands(commands) => Some(commands),
+            _ => None,
+        })
+        .flatten()
+        .map(|(name, description)| AvailableCommand::new(name.clone(), description.clone()))
+        .collect();
+    // A cancel of the client ends the turn that is waiting.
+    let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
     smol::block_on(
         Agent
@@ -51,9 +65,18 @@ fn main() -> Result<()> {
             .on_receive_request(
                 {
                     let directory = directory.clone();
-                    async move |request: NewSessionRequest, responder, _| {
+                    async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
-                        responder.respond(NewSessionResponse::new("session"))
+                        responder.respond(NewSessionResponse::new("session"))?;
+                        if commands.is_empty() {
+                            return Ok(());
+                        }
+                        cx.send_notification(SessionNotification::new(
+                            "session",
+                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                                commands.clone(),
+                            )),
+                        ))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -62,6 +85,9 @@ fn main() -> Result<()> {
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let steps = steps.clone();
                     let connection = cx.clone();
+                    // A cancel from before this turn is not for it.
+                    while cancelled.try_recv().is_ok() {}
+                    let cancelled = cancelled.clone();
                     let directory = directory.lock().unwrap().display().to_string();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
@@ -81,8 +107,19 @@ fn main() -> Result<()> {
                                     ))?;
                                 }
                                 Step::Wait(milliseconds) => {
-                                    smol::Timer::after(Duration::from_millis(milliseconds)).await;
+                                    let wait = async {
+                                        smol::Timer::after(Duration::from_millis(milliseconds))
+                                            .await;
+                                        false
+                                    };
+                                    let cancel = async { cancelled.recv().await.is_ok() };
+                                    if smol::future::or(wait, cancel).await {
+                                        reply("cancelled".into())?;
+                                        return responder
+                                            .respond(PromptResponse::new(StopReason::Cancelled));
+                                    }
                                 }
+                                Step::Commands(_) => {}
                                 Step::Exit(status) => std::process::exit(status),
                                 Step::Fail(message) => {
                                     return responder
@@ -96,6 +133,13 @@ fn main() -> Result<()> {
                     })
                 },
                 agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_: CancelNotification, _| {
+                    let _ = cancel.try_send(());
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
             )
             .connect_to(Stdio::new()),
     )

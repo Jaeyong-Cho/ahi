@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hai::config::Agent;
-use hai::connection::{self, Connection, Event};
+use hai::connection::{self, Command, Connection, Event};
 use hai::conversation::{Conversation, Item, Status};
 use smol::channel::Receiver;
 
@@ -289,4 +289,65 @@ mod process {
         });
         assert!(gone, "process {pid} is still running");
     }
+}
+
+#[test]
+fn the_commands_of_the_agent_arrive_after_the_session_starts() {
+    let mut session =
+        Session::start(r#"[{"commands": [["review", "Review the diff"], ["compact", ""]]}]"#);
+
+    session.until(|c| !c.commands().is_empty());
+
+    assert_eq!(
+        session.conversation.commands(),
+        [
+            Command {
+                name: "review".into(),
+                description: "Review the diff".into()
+            },
+            Command {
+                name: "compact".into(),
+                description: String::new()
+            }
+        ]
+    );
+    assert_eq!(session.conversation.items(), []);
+}
+
+/// A turn that only a cancel ends in time. The fake Agent says "cancelled" when it gets one.
+const ENDLESS: &str = r#"[{"reply": "Hel"}, {"wait": 60000}, {"reply": "lo"}]"#;
+
+#[test]
+fn cancelling_ends_the_turn() {
+    let mut session = Session::start(ENDLESS);
+    session.connection.prompt("hi".into());
+    session.until(|c| c.items().len() == 2);
+
+    session.connection.cancel();
+    session.until(|c| c.status() == Status::Done);
+
+    assert_eq!(
+        session.conversation.items(),
+        [user("hi"), reply("Helcancelled", true)]
+    );
+}
+
+#[test]
+fn cancelling_while_the_agent_is_starting_ends_the_turn() {
+    let mut session = Session::start(ENDLESS);
+
+    session.connection.prompt("hi".into());
+    session.connection.cancel();
+    session.until(|c| c.items().len() > 1 && c.status() == Status::Done);
+}
+
+#[test]
+fn a_cancel_between_turns_leaves_the_next_turn_alone() {
+    let mut session = Session::start(r#"[{"wait": 200}, {"reply": "yes"}]"#);
+    session.prompt_and_finish("one");
+
+    session.connection.cancel();
+    session.prompt_and_finish("two");
+
+    assert_eq!(session.conversation.items()[3], reply("yes", true));
 }

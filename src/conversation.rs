@@ -1,7 +1,7 @@
 //! What one Session holds: the items of its conversation, changed only by the [`Event`]s of its
 //! connection. Independent of GPUI.
 
-use crate::connection::Event;
+use crate::connection::{Command, Event};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -23,11 +23,16 @@ pub enum Status {
 #[derive(Debug, Default)]
 pub struct Conversation {
     items: Vec<Item>,
+    commands: Vec<Command>,
 }
 
 impl Conversation {
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
     }
 
     /// A turn is open while its prompt has no answer yet or its Reply has not ended.
@@ -40,6 +45,7 @@ impl Conversation {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Commands(commands) => self.commands = commands,
             Event::Prompted(text) => self.items.push(Item::User(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),
