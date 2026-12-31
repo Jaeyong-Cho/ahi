@@ -571,7 +571,7 @@ fn server_of_another_version(home: &Home) -> JoinHandle<Vec<String>> {
     })
 }
 
-/// What a window offers a restart for, and what the CLI fails with.
+/// What a window offers a restart for.
 #[test]
 fn a_server_of_another_version_is_refused() {
     let home = Home::new("[]");
