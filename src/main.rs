@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
+mod update_button;
 
 use std::path::PathBuf;
 
@@ -14,10 +15,13 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use hai::config::{self, Config};
 use hai::language::{Language, tr};
+use update_button::UpdateButton;
 
 actions!(hai, [Quit]);
 
-struct Hai;
+struct Hai {
+    update: Entity<UpdateButton>,
+}
 
 impl Render for Hai {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -42,6 +46,7 @@ impl Render for Hai {
                     })),
             ),
         );
+        let title_bar = title_bar.child(self.update.clone());
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -69,6 +74,11 @@ fn config_file() -> Option<PathBuf> {
 }
 
 fn main() {
+    if cfg!(target_os = "macos") {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // SAFETY: no other thread has started yet.
+        unsafe { std::env::set_var("PATH", hai::search_path::with_homebrew(path)) };
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
@@ -89,7 +99,12 @@ fn main() {
                 app_id: Some("hai".into()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Hai)).detach_and_log_err(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Hai {
+                    update: cx.new(|cx| UpdateButton::new(window, cx)),
+                })
+            })
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
