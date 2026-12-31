@@ -1,8 +1,7 @@
-//! The Session on screen: its conversation and the prompt input under it.
+//! The Session on screen: its conversation and the composer under it.
 
 use gpui_kit::component::{
     ActiveTheme as _,
-    input::{InputEvent, Textarea, TextareaState},
     text::{MarkdownExtensions, TextView},
     v_flex,
 };
@@ -13,14 +12,14 @@ use hai::connection::{self, Connection, Event};
 use hai::conversation::{Conversation, Item, Status};
 use hai::language::tr;
 
+use crate::composer::{Composer, ComposerEvent};
+
 pub struct SessionView {
     conversation: Conversation,
     /// The name of the Agent and its process. `None` when `config.toml` has no Agent to start, and
     /// once the app quits.
     agent: Option<(String, Connection)>,
-    prompt: Entity<TextareaState>,
-    /// The one the input shows. Setting it again redraws, so only a change does.
-    placeholder: SharedString,
+    composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
@@ -47,6 +46,9 @@ impl SessionView {
                 while let Ok(event) = events.recv().await {
                     let applied = this.update(cx, |this, cx| {
                         this.conversation.apply(event);
+                        this.composer.update(cx, |composer, cx| {
+                            composer.set_commands(this.conversation.commands(), cx)
+                        });
                         cx.notify();
                     });
                     if applied.is_err() {
@@ -57,18 +59,17 @@ impl SessionView {
             .detach();
             Some((agent.name, connection))
         });
-        let prompt = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-        });
-        prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
+        let directory = std::env::current_dir().unwrap_or_default();
+        let composer = cx.new(|cx| Composer::new(directory, window, cx));
         let subscriptions = [
-            cx.subscribe_in(&prompt, window, |this, _, event, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.send(window, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event, window, cx| match event {
+                    ComposerEvent::Submit(text) => this.send(text, window, cx),
+                    ComposerEvent::Cancel => this.cancel(),
+                },
+            ),
             // Quitting drops no view, and the Agent must not outlive the app.
             cx.on_app_quit(|this, _| {
                 this.agent = None;
@@ -78,8 +79,7 @@ impl SessionView {
         Self {
             conversation,
             agent,
-            prompt,
-            placeholder: SharedString::default(),
+            composer,
             scroll: ScrollHandle::new(),
             following: true,
             _subscriptions: subscriptions,
@@ -87,8 +87,7 @@ impl SessionView {
     }
 
     /// One turn at a time: what is typed while the Agent works stays in the input.
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.prompt.read(cx).value();
+    fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, connection)) = &self.agent else {
             return;
         };
@@ -96,9 +95,17 @@ impl SessionView {
             return;
         }
         connection.prompt(text.to_string());
-        self.prompt
-            .update(cx, |prompt, cx| prompt.set_value("", window, cx));
+        self.composer
+            .update(cx, |composer, cx| composer.clear(window, cx));
         self.following = true;
+    }
+
+    fn cancel(&self) {
+        if let Some((_, connection)) = &self.agent
+            && self.conversation.status() == Status::Working
+        {
+            connection.cancel();
+        }
     }
 
     fn item(index: usize, item: &Item, cx: &App) -> AnyElement {
@@ -139,12 +146,9 @@ impl Render for SessionView {
             Some((name, _)) => tr(format!("Message {name}"), format!("{name}에게 메시지")).into(),
             None => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
-        if self.placeholder != placeholder {
-            self.placeholder = placeholder.clone();
-            self.prompt.update(cx, |prompt, cx| {
-                prompt.set_placeholder(placeholder, window, cx)
-            });
-        }
+        self.composer.update(cx, |composer, cx| {
+            composer.set_placeholder(placeholder, window, cx)
+        });
         let working = self.conversation.status() == Status::Working;
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
@@ -180,6 +184,6 @@ impl Render for SessionView {
                         )
                     }),
             )
-            .child(div().p_4().pt_0().child(Textarea::new(&self.prompt)))
+            .child(self.composer.clone())
     }
 }
