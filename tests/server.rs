@@ -649,3 +649,144 @@ fn only_a_window_of_this_computer_stops_its_server_before_a_restart() {
     client::stop_before_restart(None, &home.directory()).unwrap();
     assert!(!socket.exists());
 }
+
+impl Window {
+    /// The next Session that some other client opened.
+    fn child(&mut self) -> SessionId {
+        loop {
+            if let Change::SessionOpened { session, yours } = self.next() {
+                assert!(!yours);
+                return session;
+            }
+        }
+    }
+
+    fn reply_of(&self, id: SessionId) -> &str {
+        match self.items(id).last() {
+            Some(Item::Reply { text, .. }) => text,
+            item => panic!("{item:?}"),
+        }
+    }
+}
+
+#[test]
+fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "count\nthe files"]}]]},
+            {"when": ["count\nthe files", ["cwd"]]},
+            {"when": ["more", [{"reply": "yes"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+
+    let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+    assert!(printed["session"].is_string(), "{printed}");
+    let session = window.session(child);
+    assert_eq!(session.parent, Some(parent));
+    assert_eq!(session.agent, "Fake");
+    assert_eq!(session.title(), Some("count"));
+    assert_eq!(session.directory, home.0.path());
+    assert_eq!(window.items(child)[0], user("count\nthe files"));
+    assert_eq!(window.reply_of(child), home.0.path().to_str().unwrap());
+
+    // The user types into it as into any other.
+    window.prompt(child, "more");
+    window.until(child, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.reply_of(child), "yes");
+}
+
+/// How deep each Session of the only Space is, and its title.
+fn tree(window: &Window) -> Vec<(usize, &str)> {
+    let space = &window.registry.spaces()[0];
+    let rows = space.tree().into_iter();
+    rows.map(|(depth, session)| (depth, session.title().unwrap()))
+        .collect()
+}
+
+#[test]
+fn children_of_children_are_restored_as_the_same_tree() {
+    let home = Home::new(
+        r#"[
+            {"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "child", "--title", "Child", "--directory", "work"]}]]},
+            {"when": ["child", ["cwd", {"ahi": ["start", "grandchild"]}]]},
+            {"when": ["grandchild", ["cwd"]]},
+            {"when": ["other", []]}
+        ]"#,
+    );
+    let work = home.0.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    // As the Agent sees it: `/tmp` of macOS is a link.
+    let work = work.canonicalize().unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    let other = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.prompt(other, "other");
+    let grandchild = window.child();
+    window.until(grandchild, |s| s.conversation.items().len() == 2 && done(s));
+
+    let shown = [(0, "go"), (1, "Child"), (2, "grandchild"), (0, "other")];
+    assert_eq!(tree(&window), shown);
+    assert_eq!(window.session(grandchild).parent, Some(child));
+    assert_eq!(window.session(child).directory, work);
+    // The default is that of the Parent, not of the Space.
+    assert_eq!(window.session(grandchild).directory, work);
+
+    home.stop();
+    let mut window = home.window();
+
+    assert_eq!(tree(&window), shown);
+    let child = window.registry.spaces()[0].tree()[1].1.id;
+    assert_eq!(window.session(child).directory, work);
+    // Its Agent comes back where it worked.
+    window.prompt(child, "grandchild");
+    window.until(child, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.reply_of(child), work.to_str().unwrap());
+}
+
+#[test]
+fn ahi_start_names_the_agent_of_the_child() {
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "task", "--agent", "Other"]}]]}]"#);
+    let config = home.directory().join("config.toml");
+    let mut agents = std::fs::read_to_string(&config).unwrap();
+    agents += &agents.clone().replace("\"Fake\"", "\"Other\"");
+    std::fs::write(&config, agents).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+
+    assert_eq!(window.session(child).agent, "Other");
+}
+
+#[test]
+fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "task", "--agent", "Nobody"]},
+            {"ahi": ["start", "task", "--directory", "/nowhere"]},
+            {"ahi": ["start"]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let said = window.reply_of(parent);
+    for why in ["Nobody", "/nowhere is not a directory", "ahi start <task>"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+    assert_eq!(window.sessions().count(), 1);
+}

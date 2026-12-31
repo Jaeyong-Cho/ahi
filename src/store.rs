@@ -33,6 +33,12 @@ pub struct AcpSession {
 pub struct Record {
     /// The directory of the Space.
     pub directory: PathBuf,
+    /// Where the Agent works. `None`, as in a record of before there was one, is `directory`.
+    pub working_directory: Option<PathBuf>,
+    /// The name of the directory of the record of its Parent.
+    pub parent: Option<String>,
+    /// The title it was given, if it was.
+    pub name: Option<String>,
     /// The name of the Agent in `config.toml`.
     pub agent: String,
     pub acp: Option<AcpSession>,

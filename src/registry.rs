@@ -1,5 +1,6 @@
 //! The Spaces and the Sessions in each of them. Independent of GPUI.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,13 +30,21 @@ pub struct Session {
     /// The name of the Agent in `config.toml`.
     pub agent: String,
     pub conversation: Conversation,
+    /// Where its Agent works, which need not be the directory of its Space.
+    pub directory: PathBuf,
+    /// The Session whose Agent started it, which makes this its Child.
+    pub parent: Option<SessionId>,
+    /// The title it was given, if it was.
+    name: Option<String>,
     /// The process of the Agent. `None` once disconnected, and for a restored Session until
     /// [`Registry::resume`].
     pub connection: Option<Connection>,
     /// `None` until the Agent has one.
     acp: Option<AcpSession>,
-    /// What the Store knows it by.
+    /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
     key: String,
+    /// That of `parent`. Empty in a mirror.
+    parent_key: Option<String>,
     created: u64,
     changed: u64,
     /// Whether the Store is behind.
@@ -57,20 +66,26 @@ impl Session {
             id: self.id,
             agent: self.agent.clone(),
             conversation: self.conversation.clone(),
+            directory: self.directory.clone(),
+            parent: self.parent,
+            name: self.name.clone(),
             changed: self.changed,
             read_only,
         }
     }
 
-    /// The first line of the first prompt. `None` before there is one.
+    /// The one it was given, else the first line of the first prompt. `None` before there is
+    /// either.
     pub fn title(&self) -> Option<&str> {
-        self.conversation
-            .items()
-            .iter()
-            .find_map(|item| match item {
-                Item::User(text) => text.trim().lines().next().map(str::trim_end),
-                _ => None,
-            })
+        self.name.as_deref().or_else(|| {
+            self.conversation
+                .items()
+                .iter()
+                .find_map(|item| match item {
+                    Item::User(text) => text.trim().lines().next().map(str::trim_end),
+                    _ => None,
+                })
+        })
     }
 }
 
@@ -103,6 +118,30 @@ pub struct Space {
     pub sessions: Vec<Session>,
 }
 
+impl Space {
+    /// The Sessions, each followed by its Children, and by how many Parents each is under.
+    pub fn tree(&self) -> Vec<(usize, &Session)> {
+        let mut tree = Vec::with_capacity(self.sessions.len());
+        // One whose Parent is lost stands on its own.
+        let is_root = |session: &&Session| {
+            let parent = session.parent;
+            !self.sessions.iter().any(|s| Some(s.id) == parent)
+        };
+        for root in self.sessions.iter().filter(is_root) {
+            self.branch(root, 0, &mut tree);
+        }
+        tree
+    }
+
+    fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
+        tree.push((depth, of));
+        let children = self.sessions.iter().filter(|s| s.parent == Some(of.id));
+        for child in children {
+            self.branch(child, depth + 1, tree);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     spaces: Vec<Space>,
@@ -128,12 +167,19 @@ impl Registry {
         registry.spaces_unsaved = false;
         for session in stored.sessions {
             let record = session.record;
+            let directory = record
+                .working_directory
+                .unwrap_or_else(|| record.directory.clone());
             let space = registry.add_space(record.directory);
             registry.opened += 1;
             registry.spaces[space].sessions.push(Session {
                 id: SessionId(registry.opened),
                 agent: record.agent,
                 conversation: Conversation::restored(session.items),
+                directory,
+                parent: None,
+                parent_key: record.parent,
+                name: record.name,
                 connection: None,
                 acp: record.acp,
                 key: session.key,
@@ -143,8 +189,19 @@ impl Registry {
                 read_only: None,
             });
         }
+        registry.link_parents();
         registry.store = Some(store);
         (registry, stored.problems)
+    }
+
+    /// Gives each restored Child the id that its Parent has in this run.
+    fn link_parents(&mut self) {
+        let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
+        let ids: HashMap<String, SessionId> = sessions.map(|s| (s.key.clone(), s.id)).collect();
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            let parent = session.parent_key.as_ref();
+            session.parent = parent.and_then(|key| ids.get(key).copied());
+        }
     }
 
     /// A window's copy of what the Server holds, with no Agent and no Store of its own.
@@ -215,6 +272,8 @@ impl Registry {
             }
             Message::Problem(problem) => Change::Problem(problem),
             Message::Unsent { session, text } => Change::Unsent { session, text },
+            // Only for `ahi start`.
+            Message::Started { .. } => Change::Nothing,
             Message::Refused(why) => {
                 self.refused = Some(why);
                 Change::Nothing
@@ -235,9 +294,13 @@ impl Registry {
             id: session.id,
             agent: session.agent,
             conversation: session.conversation,
+            directory: session.directory,
+            parent: session.parent,
+            name: session.name,
             connection: None,
             acp: None,
             key: String::new(),
+            parent_key: None,
             created: 0,
             changed: session.changed,
             unsaved: false,
@@ -267,6 +330,9 @@ impl Registry {
                 }
                 let record = Record {
                     directory: space.directory.clone(),
+                    working_directory: Some(session.directory.clone()),
+                    parent: session.parent_key.clone(),
+                    name: session.name.clone(),
                     agent: session.agent.clone(),
                     acp: session.acp.clone(),
                     title: session.title().map(str::to_owned),
@@ -308,12 +374,11 @@ impl Registry {
     /// Starts `agent` for a restored Session, to go on with it. `None` unless it is
     /// [`Session::resumable`]. The receiver is as that of [`Registry::open_session`].
     pub fn resume(&mut self, id: SessionId, agent: &Agent) -> Option<Receiver<Event>> {
-        let (space, session) = self.spaces.iter_mut().find_map(|space| {
-            let session = space.sessions.iter_mut().find(|s| s.id == id)?;
-            Some((&space.directory, session))
-        })?;
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        let session = sessions.find(|session| session.id == id)?;
         let acp = session.acp.as_ref().filter(|_| session.resumable())?;
-        let (connection, events) = connection::resume(agent, space, &session.key, &acp.id);
+        let (connection, events) =
+            connection::resume(agent, &session.directory, &session.key, &acp.id);
         session.connection = Some(connection);
         Some(events)
     }
@@ -338,17 +403,50 @@ impl Registry {
     /// Starts `agent` for a new Session in the Space at `space`. Whoever calls this passes what
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
+        let directory = self.spaces[space].directory.clone();
+        self.open(space, agent, directory, None, None)
+    }
+
+    /// As [`Registry::open_session`], for a Child of `parent`, which is in the Space of that and
+    /// works in `directory`. `None` when there is no such Parent.
+    pub fn open_child(
+        &mut self,
+        parent: SessionId,
+        agent: &Agent,
+        directory: PathBuf,
+        name: Option<String>,
+    ) -> Option<(SessionId, Receiver<Event>)> {
+        let (space, parent_key) = self.spaces.iter().enumerate().find_map(|(index, space)| {
+            let session = space.sessions.iter().find(|s| s.id == parent)?;
+            Some((index, session.key.clone()))
+        })?;
+        Some(self.open(space, agent, directory, Some((parent, parent_key)), name))
+    }
+
+    fn open(
+        &mut self,
+        space: usize,
+        agent: &Agent,
+        directory: PathBuf,
+        parent: Option<(SessionId, String)>,
+        name: Option<String>,
+    ) -> (SessionId, Receiver<Event>) {
         let space = &mut self.spaces[space];
         self.opened += 1;
         let id = SessionId(self.opened);
         let now = now();
         // Unlike the id, never that of an earlier run, or of another window of the app.
         let key = format!("{now}-{}-{}", std::process::id(), id);
-        let (connection, events) = connection::connect(agent, &space.directory, &key);
+        let (connection, events) = connection::connect(agent, &directory, &key);
+        let (parent, parent_key) = parent.unzip();
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
             conversation: Conversation::default(),
+            directory,
+            parent,
+            parent_key,
+            name,
             connection: Some(connection),
             acp: None,
             key,
@@ -369,6 +467,17 @@ impl Registry {
     pub fn session(&self, id: SessionId) -> Option<&Session> {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         sessions.find(|session| session.id == id)
+    }
+
+    /// The Session that `ahi` names `key`.
+    pub fn keyed(&self, key: &str) -> Option<&Session> {
+        let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
+        sessions.find(|session| session.key == key)
+    }
+
+    /// What `ahi` names the Session of `id`.
+    pub fn key(&self, id: SessionId) -> Option<&str> {
+        self.session(id).map(|session| session.key.as_str())
     }
 
     /// Whether the Session came to need the user with this event.

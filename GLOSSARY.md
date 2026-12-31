@@ -24,6 +24,13 @@ _Avoid_: Host, remote
 One conversation with one **Agent** in a **Space**.
 _Avoid_: Chat, thread, pane, tab
 
+**Child Session**:
+A **Session** that the **Agent** of another **Session** started.
+_Avoid_: subagent, helper, worker
+
+**Parent**:
+The **Session** whose **Agent** started a **Child Session**.
+
 **Status**:
 Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), or done (the **Agent** finished its turn).
 _Avoid_: State, activity

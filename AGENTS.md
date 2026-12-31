@@ -8,8 +8,10 @@
 - `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
   `Request` of `src/protocol.rs`.
+- `src/cli.rs` holds what an Agent runs in its shell, such as `ahi start`. It asks the Server over
+  its socket; the Agent's `AHI_SESSION` names its Session.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
-  Blocks that ahi draws: keep them in step with `src/block.rs`.
+  Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those.
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
   stored as soon as it derives serde.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and

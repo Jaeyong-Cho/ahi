@@ -186,7 +186,14 @@ fn spawn(
     let (cancels, cancelled) = channel::unbounded();
     let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
-    let process = AcpAgent::new(AcpAgentConfig::new(&agent.command).args(agent.args.clone()));
+    let mut process = AcpAgentConfig::new(&agent.command)
+        .args(agent.args.clone())
+        // So that what the Agent runs in its shell knows its Session.
+        .env(mcp::SESSION, id);
+    if let Some(path) = path_with_this_program() {
+        process = process.env("PATH", path);
+    }
+    let process = AcpAgent::new(process);
     let directory = directory.to_owned();
     let servers = mcp_servers(id);
     let permissions = Permissions::default();
@@ -453,6 +460,15 @@ fn tool_call_update(update: AcpToolCallUpdate) -> ToolCallUpdate {
         status: update.fields.status.map(tool_status),
         content: update.fields.content.map(tool_content),
     }
+}
+
+/// The `PATH` of this process, with the directory of this program last, so that an Agent finds
+/// `ahi` wherever it was installed and keeps finding its own programs first.
+fn path_with_this_program() -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::env::split_paths(&path).chain([program.parent()?.to_owned()]);
+    std::env::join_paths(paths).ok()?.into_string().ok()
 }
 
 /// What an Agent is to run for the Session `id`: the MCP mode of this program. Empty when the

@@ -386,10 +386,10 @@ impl SpacesView {
         self.selected = Some(id);
         let view = self.views.entry(id).or_insert_with(|| {
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
-            let space = registry.read(cx).space_of(id);
-            let directory = space
+            let session = registry.read(cx).session(id);
+            let directory = session
                 .filter(|_| self.machine.is_none())
-                .map(|space| space.directory.clone());
+                .map(|session| session.directory.clone());
             cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
         });
         view.update(cx, |view, cx| view.focus(window, cx));
@@ -510,12 +510,11 @@ impl SpacesView {
                             ),
                     ),
             )
-            .children(
-                space
-                    .sessions
-                    .iter()
-                    .map(|session| self.session_row(session, cx)),
-            )
+            .children(space.tree().into_iter().map(|(depth, session)| {
+                div()
+                    .pl(px(12. * depth as f32))
+                    .child(self.session_row(session, cx))
+            }))
             .into_any_element()
     }
 

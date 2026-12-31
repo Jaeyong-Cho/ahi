@@ -187,6 +187,7 @@ fn main() -> ExitCode {
         Some(mcp::COMMAND) => return mcp_command(),
         Some("server") => return server_command(),
         Some("connect") => return connect_command(),
+        Some("start") => return ahi::cli::start(args),
         // `ahi --connect <host>`: the window is that of the Server of another machine.
         Some("--connect") => {
             let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {

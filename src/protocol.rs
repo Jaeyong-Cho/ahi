@@ -45,6 +45,17 @@ pub enum Request {
         request: u64,
         choice: String,
     },
+    /// `ahi start`, which the Agent of the Session `parent` runs: a Child Session is opened and
+    /// prompted with `task`. Answered with [`Message::Started`], or why not.
+    Start {
+        parent: String,
+        task: String,
+        /// Its name in `config.toml`. `None` is that of the Parent.
+        agent: Option<String>,
+        title: Option<String>,
+        /// Absolute. `None` is that of the Parent.
+        directory: Option<PathBuf>,
+    },
     /// Saves, ends every Agent and exits.
     Stop,
 }
@@ -82,7 +93,12 @@ pub enum Message {
         session: SessionId,
         text: String,
     },
-    /// Why the directory of an [`Request::AddSpace`] of this window made no Space.
+    /// The Child Session of a [`Request::Start`] of this client, as `ahi` names it.
+    Started {
+        session: String,
+    },
+    /// Why the directory of an [`Request::AddSpace`] of this window made no Space, or why a
+    /// [`Request::Start`] made no Session.
     Refused(String),
 }
 
@@ -106,6 +122,12 @@ pub struct SessionSnapshot {
     pub id: SessionId,
     pub agent: String,
     pub conversation: Conversation,
+    /// Where its Agent works.
+    pub directory: PathBuf,
+    /// The Session whose Agent started it.
+    pub parent: Option<SessionId>,
+    /// The title it was given, if it was.
+    pub name: Option<String>,
     /// Milliseconds since the Unix epoch.
     pub changed: u64,
     /// `None` while it takes prompts.

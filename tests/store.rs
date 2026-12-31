@@ -274,3 +274,21 @@ fn temp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
     let new = || tempfile::tempdir().unwrap();
     (new(), new(), new())
 }
+
+#[test]
+fn a_session_of_before_there_were_children_has_no_parent_and_works_in_its_space() {
+    let (dir, space, _) = temp();
+    let session = dir.path().join("sessions/1-2-3");
+    std::fs::create_dir_all(&session).unwrap();
+    let record = serde_json::json!({
+        "directory": space.path(), "agent": "Fake", "acp": null, "title": "hi",
+        "status": "Done", "created": 1, "changed": 1
+    });
+    std::fs::write(session.join("session.json"), record.to_string()).unwrap();
+
+    let registry = load(dir.path());
+
+    let session = &registry.spaces()[0].sessions[0];
+    assert_eq!(session.parent, None);
+    assert_eq!(session.directory, space.path());
+}

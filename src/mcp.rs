@@ -10,7 +10,7 @@ use rmcp::{ServerHandler, ServiceExt};
 /// What makes the ahi binary this server.
 pub const COMMAND: &str = "mcp";
 
-/// Names the Session that a server is of, in its environment.
+/// Names the Session that a server, or the Agent itself, is of, in its environment.
 pub const SESSION: &str = "AHI_SESSION";
 
 /// Claude Code keeps 4096 characters of it, and before 2.1.296 only 2048.
@@ -30,6 +30,12 @@ Write the visuals in the reply itself, not in a file:
 
 Other mermaid diagram types are not drawn. Keep labels short and diagrams small; split a large one \
 into several. A short factual answer needs no visual.
+
+To hand part of your work to another agent, run `ahi start \"<task>\"` in the shell. It starts a \
+Child Session, which the user sees under yours and can type into, and prints \
+{\"session\": \"<id>\"}. The child knows only the task, so make it complete. Options: \
+`--title <text>` to name it for the user, `--directory <dir>` for where it works, such as a \
+worktree of its own, and `--agent <name>` of ahi's config.toml. Both default to yours.
 ";
 
 struct Server;

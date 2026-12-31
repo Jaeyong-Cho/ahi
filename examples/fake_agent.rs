@@ -49,6 +49,11 @@ enum Step {
     McpServers,
     /// Replies with the id of the session.
     Session,
+    /// Plays these steps, only for a prompt of this text.
+    When(String, Vec<Step>),
+    /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
+    /// shell, and replies with what it prints.
+    Ahi(Vec<String>),
     /// The Agent can load a session, and replays these steps as its history: replies, tool calls,
     /// or a failure to load.
     LoadSession(Vec<Step>),
@@ -156,6 +161,19 @@ fn main() -> Result<()> {
                                 text.into(),
                             )))
                         };
+                        let prompt: String = request
+                            .prompt
+                            .iter()
+                            .filter_map(|block| match block {
+                                ContentBlock::Text(text) => Some(text.text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let steps = steps.into_iter().flat_map(|step| match step {
+                            Step::When(text, steps) if text == prompt => steps,
+                            Step::When(..) => Vec::new(),
+                            step => vec![step],
+                        });
                         for step in steps {
                             match step {
                                 Step::Reply(text) => reply(text)?,
@@ -199,7 +217,17 @@ fn main() -> Result<()> {
                                 Step::AwaitCancel => {
                                     let _ = cancelled.recv().await;
                                 }
-                                Step::Commands(_) | Step::LoadSession(_) => {}
+                                Step::Commands(_) | Step::LoadSession(_) | Step::When(..) => {}
+                                Step::Ahi(args) => {
+                                    let output = smol::process::Command::new("ahi")
+                                        .args(args)
+                                        .current_dir(&directory)
+                                        .output()
+                                        .await
+                                        .map_err(Error::into_internal_error)?;
+                                    let printed = [output.stdout, output.stderr].concat();
+                                    reply(String::from_utf8_lossy(&printed).into_owned())?
+                                }
                                 Step::Session => reply(request.session_id.to_string())?,
                                 Step::Exit(status) => std::process::exit(status),
                                 Step::Fail(message) => {

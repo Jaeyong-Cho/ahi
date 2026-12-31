@@ -244,14 +244,15 @@ impl Server {
                 let space = self.registry.add_space(directory.clone());
                 let (id, events) = self.registry.open_session(space, &agent);
                 self.forward(id, events);
-                let session = self.registry.session(id).expect("just opened");
-                let session = session.snapshot(None);
-                self.broadcast(|window| Message::SessionOpened {
-                    directory: directory.clone(),
-                    session: session.clone(),
-                    yours: window == client,
-                });
+                self.opened(client, id);
             }
+            Request::Start {
+                parent,
+                task,
+                agent,
+                title,
+                directory,
+            } => self.start_child(client, &parent, &task, agent, title, directory),
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
@@ -278,6 +279,52 @@ impl Server {
             }
             Request::Stop => unreachable!("handled as it arrives"),
         }
+    }
+
+    /// Tells the windows of the new Session of `id`, which `client` asked for.
+    fn opened(&self, client: ClientId, id: SessionId) {
+        let space = self.registry.space_of(id).expect("just opened");
+        let session = self.registry.session(id).expect("just opened");
+        let session = session.snapshot(None);
+        self.broadcast(|window| Message::SessionOpened {
+            directory: space.directory.clone(),
+            session: session.clone(),
+            yours: window == client,
+        });
+    }
+
+    fn start_child(
+        &mut self,
+        client: ClientId,
+        parent: &str,
+        task: &str,
+        agent: Option<String>,
+        title: Option<String>,
+        directory: Option<PathBuf>,
+    ) {
+        let Some(parent) = self.registry.keyed(parent) else {
+            let why = tr(
+                format!("There is no Session {parent}."),
+                format!("{parent} Session이 없습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        };
+        let name = agent.unwrap_or_else(|| parent.agent.clone());
+        let directory = directory.unwrap_or_else(|| parent.directory.clone());
+        let parent = parent.id;
+        if !directory.is_dir() {
+            return self.tell(client, Message::Refused(not_a_directory(&directory)));
+        }
+        let Some(agent) = self.agent(client, &name) else {
+            return;
+        };
+        let opened = self.registry.open_child(parent, &agent, directory, title);
+        let (id, events) = opened.expect("the Parent is there");
+        self.forward(id, events);
+        self.opened(client, id);
+        self.prompt(client, id, task);
+        let session = self.registry.key(id).expect("just opened").to_owned();
+        self.tell(client, Message::Started { session });
     }
 
     /// One turn at a time. The Agent of a restored Session starts with the first prompt for it.
@@ -316,12 +363,7 @@ impl Server {
         if directory.is_dir() {
             return Some(directory);
         }
-        let shown = directory.display();
-        let why = tr(
-            format!("{shown} is not a directory."),
-            format!("{shown}은(는) 디렉터리가 아닙니다."),
-        );
-        self.tell(client, Message::Refused(why));
+        self.tell(client, Message::Refused(not_a_directory(&directory)));
         None
     }
 
@@ -395,6 +437,14 @@ impl Server {
             }
         }
     }
+}
+
+fn not_a_directory(directory: &Path) -> String {
+    let shown = directory.display();
+    tr(
+        format!("{shown} is not a directory."),
+        format!("{shown}은(는) 디렉터리가 아닙니다."),
+    )
 }
 
 /// Has the system's notifier show `title` and `body`. They are its arguments, never part of the
