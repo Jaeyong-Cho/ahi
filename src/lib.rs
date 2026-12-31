@@ -1,2 +1,8 @@
 pub mod config;
 pub mod language;
+pub mod search_path;
+pub mod update;
+
+/// For a program that is run on Windows: no console flashes up.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;

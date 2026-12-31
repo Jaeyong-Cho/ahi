@@ -3,6 +3,29 @@
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
 visually. It is in early development: for now it opens an empty window.
 
+## Install
+
+The releases are for Macs with Apple silicon, and for Linux and Windows on x86_64.
+
+On macOS and Linux, this installs into `/Applications` on a Mac and into `~/.local` on Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/hai/release/install.sh | bash
+```
+
+On Windows, run this in PowerShell. It installs for your user, without administrator rights:
+
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/hai/release/install.ps1 | Out-String | iex
+```
+
+Each release also has a `.dmg` for macOS and a setup program for Windows.
+
+## Update
+
+When there is a newer release, an update button appears at the top right. It installs the release,
+and then restarts the app into it.
+
 ## Language
 
 The app is in English or Korean. It starts in Korean when the language of your system is Korean, and

@@ -8,6 +8,11 @@
   and `gpui-kit-assets` held at 1.1.0 by `Cargo.lock`. A plain `cargo update` moves them to a later
   version. Build and test with `--locked`.
 
+## Release
+
+Raise the version in `Cargo.toml` on `develop`, then `git push origin develop:release`. CI builds the
+assets and publishes them as `v<version>`. The update button runs the install script of that tag.
+
 ## Checking the screen
 
 The feature `driver` lets a script click, type and take screenshots in the real window, in the
