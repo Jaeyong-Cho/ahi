@@ -94,7 +94,7 @@ pub fn stop(directory: &Path) -> io::Result<()> {
     let Some(client) = unix::attach(directory)? else {
         return Ok(());
     };
-    let (client, _) = client.greet()?;
+    // No hello, as it is no window.
     client.send(Request::Stop);
     // Closed once it has ended them.
     while client.messages.recv_blocking().is_ok() {}

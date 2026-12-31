@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use ahi::client::{self, Client};
@@ -11,7 +11,7 @@ use ahi::config::{self, Agent, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::protocol::{Request, Snapshot};
-use ahi::registry::{Change, Registry, Session, SessionId, Space};
+use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -347,29 +347,15 @@ fn close_on_quit(client: Client, cx: &mut App) {
     .detach();
 }
 
-/// What a Space is called: the name of its directory.
-fn space_name(directory: &Path) -> String {
-    directory
-        .file_name()
-        .map_or(directory.as_os_str(), |name| name)
-        .to_string_lossy()
-        .into_owned()
-}
-
 /// The OS notification that a Session needs the user.
 fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
-    let Some(space) = registry
-        .spaces()
-        .iter()
-        .find(|space| space.sessions.iter().any(|session| session.id == id))
-    else {
+    let Some((title, body)) = registry.needs_you_notice(id) else {
         return;
     };
-    let title = registry.session(id).and_then(Session::title).unwrap_or("");
     cx.show_system_notification(SystemNotification {
         tag: id.to_string().into(),
-        title: space_name(&space.directory).into(),
-        body: tr(format!("Needs you: {title}"), format!("확인 필요: {title}")).into(),
+        title: title.into(),
+        body: body.into(),
         actions: Vec::new(),
     });
 }
