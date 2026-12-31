@@ -4,15 +4,17 @@
 
 mod common;
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ahi::client::{self, Client};
+use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, Status, ToolStatus};
-use ahi::protocol::{ReadOnly, Request};
+use ahi::protocol::{ReadOnly, Request, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
 
@@ -488,4 +490,111 @@ fn a_window_is_told_what_is_wrong_in_the_config_of_the_server() {
         "{:?}",
         snapshot.problems
     );
+}
+
+/// Stands in for a Server of another version: its hello is followed by a snapshot of a shape that
+/// this version does not know. Returns what it heard, once stopped or left.
+fn server_of_another_version(home: &Home) -> JoinHandle<Vec<String>> {
+    let listener = UnixListener::bind(home.directory().join(client::SOCKET)).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut heard = Vec::new();
+        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            let stop = line == r#""stop""#;
+            if line.contains("hello") {
+                let said = concat!(
+                    r#"{"hello":{"version":"0.0.0","working":2,"since":"then"}}"#,
+                    "\n",
+                    r#"{"snapshot":{"rooms":[]}}"#,
+                    "\n"
+                );
+                stream.write_all(said.as_bytes()).unwrap();
+            }
+            heard.push(line);
+            if stop {
+                break;
+            }
+        }
+        heard
+    })
+}
+
+/// What a window offers a restart for, and what the CLI fails with.
+#[test]
+fn a_server_of_another_version_is_refused() {
+    let home = Home::new("[]");
+    let server = server_of_another_version(&home);
+
+    let error = client::connect(&home.directory(), &mut home.command(&["server"]))
+        .err()
+        .unwrap();
+
+    let mismatch = error.get_ref().unwrap().downcast_ref::<Mismatch>().unwrap();
+    assert_eq!((mismatch.version.as_str(), mismatch.working), ("0.0.0", 2));
+    let said = error.to_string();
+    assert!(said.contains("0.0.0") && said.contains(VERSION), "{said}");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_of_another_version_is_stopped() {
+    let home = Home::new("[]");
+    let server = server_of_another_version(&home);
+
+    home.stop();
+
+    assert_eq!(server.join().unwrap(), [r#""stop""#]);
+}
+
+#[test]
+fn the_hello_of_the_server_says_how_many_sessions_are_working() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 60000}]"#);
+    let mut window = home.window();
+    let working = window.open_session(&home);
+    window.open_session(&home);
+    window.prompt(working, "hi");
+    window.until(working, |s| s.conversation.items().len() == 2);
+
+    let mut stream = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
+    stream
+        .write_all(b"{\"hello\":{\"version\":\"0.0.0\"}}\n")
+        .unwrap();
+    let mut said = String::new();
+    BufReader::new(stream).read_line(&mut said).unwrap();
+
+    assert_eq!(
+        said,
+        format!("{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1}}}}\n")
+    );
+}
+
+/// What a window on another machine is given, to show both versions.
+#[test]
+fn a_server_of_another_version_behind_ahi_connect_is_refused_as_such() {
+    let mut command = Command::new("sh");
+    let said = r#"echo '{"hello":{"version":"0.0.0","working":2}}'; read -r _"#;
+    command.args(["-c", said]);
+
+    let error = client::through(command).err().unwrap();
+
+    let mismatch = error.get_ref().and_then(|e| e.downcast_ref::<Mismatch>());
+    assert_eq!(
+        mismatch.map(|m| m.version.as_str()),
+        Some("0.0.0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_a_window_of_this_computer_stops_its_server_before_a_restart() {
+    let home = Home::new("[]");
+    home.window().client.close();
+    let socket = home.directory().join(client::SOCKET);
+
+    client::stop_before_restart(Some("far"), &home.directory()).unwrap();
+    assert!(socket.exists());
+
+    client::stop_before_restart(None, &home.directory()).unwrap();
+    assert!(!socket.exists());
 }

@@ -6,11 +6,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
-use ahi::client::{self, Client};
+use ahi::client::{self, Client, Mismatch};
 use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
-use ahi::protocol::{Request, Snapshot};
+use ahi::protocol::{Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -25,6 +25,7 @@ use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
 use crate::session_view::SessionView;
+use crate::update_button::{restart, warning};
 
 /// The machine of a Server that is not this one.
 struct Remote {
@@ -45,6 +46,8 @@ pub struct SpacesView {
     agents: Vec<String>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
+    /// The Server, when it is of another version and so was not attached to.
+    mismatch: Option<Mismatch>,
     views: HashMap<SessionId, Entity<SessionView>>,
     selected: Option<SessionId>,
     _subscription: Subscription,
@@ -65,6 +68,7 @@ impl SpacesView {
             .map(|problem| format!("config.toml: {problem}"))
             .collect();
         let mut agents = Vec::new();
+        let mut mismatch = None;
         let (mirror, requests) = match connect(host.as_deref()) {
             Ok((client, snapshot)) => {
                 let requests = client.requests();
@@ -86,10 +90,13 @@ impl SpacesView {
                 (Registry::mirror(snapshot.spaces), requests)
             }
             Err(error) => {
-                problems.push(tr(
-                    format!("Could not reach the Server: {error}"),
-                    format!("Server에 연결할 수 없습니다: {error}"),
-                ));
+                match error.get_ref().and_then(|e| e.downcast_ref::<Mismatch>()) {
+                    Some(found) => mismatch = Some(found.clone()),
+                    None => problems.push(tr(
+                        format!("Could not reach the Server: {error}"),
+                        format!("Server에 연결할 수 없습니다: {error}"),
+                    )),
+                }
                 // Nobody takes from it.
                 (Registry::default(), channel::unbounded().0)
             }
@@ -132,6 +139,7 @@ impl SpacesView {
             requests,
             agents,
             problems,
+            mismatch,
             views: HashMap::new(),
             selected: None,
             _subscription: subscription,
@@ -151,6 +159,60 @@ impl SpacesView {
             }
         }
         this
+    }
+
+    /// The machine of the Server, unless it is this one.
+    pub fn host(&self) -> Option<&str> {
+        self.remote.as_ref().map(|remote| remote.host.as_str())
+    }
+
+    /// How many Sessions a restart of the app would stop: those with a turn open in the Server of
+    /// this computer, attached to or not.
+    pub fn working(&self, cx: &App) -> usize {
+        if self.remote.is_some() {
+            return 0;
+        }
+        match &self.mismatch {
+            Some(mismatch) => mismatch.working,
+            None => self.registry.read(cx).working(),
+        }
+    }
+
+    /// The offer to restart a Server of another version. That of another machine is only named,
+    /// for the user to stop there.
+    fn offer_restart(&self, mismatch: &Mismatch, cx: &Context<Self>) -> AnyElement {
+        let server = &mismatch.version;
+        if let Some(host) = self.host() {
+            return div()
+                .px_4()
+                .py_2()
+                .child(tr(
+                    format!("The Server on {host} is ahi {server}, and this window is ahi {VERSION}. Run `ahi server stop` on {host}, then restart ahi."),
+                    format!("{host}의 Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. {host}에서 `ahi server stop`을 실행한 뒤 ahi를 다시 시작하세요."),
+                ))
+                .into_any_element();
+        }
+        v_flex()
+            .items_start()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .child(tr(
+                format!("The Server is ahi {server}, and this window is ahi {VERSION}. Restart the Server to go on."),
+                format!("Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. 계속하려면 Server를 다시 시작하세요."),
+            ))
+            .children(
+                warning(mismatch.working)
+                    .map(|warning| div().text_color(cx.theme().danger).child(warning)),
+            )
+            .child(
+                Button::new("restart-server")
+                    .primary()
+                    .small()
+                    .label(tr("Restart Server", "Server 다시 시작"))
+                    .on_click(|_, _, cx| restart(None, None, cx)),
+            )
+            .into_any_element()
     }
 
     /// Shows the last Session of the Space of `directory`, which is added, and given a Session,
@@ -473,7 +535,12 @@ impl Render for SpacesView {
                             .text_color(cx.theme().danger)
                             .child(problem.clone())
                     }))
-                    .when(view.is_none(), |this| {
+                    .children(
+                        self.mismatch
+                            .as_ref()
+                            .map(|mismatch| self.offer_restart(mismatch, cx)),
+                    )
+                    .when(view.is_none() && self.mismatch.is_none(), |this| {
                         this.child(
                             div()
                                 .p_4()

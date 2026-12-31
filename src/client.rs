@@ -1,5 +1,6 @@
 //! The window's end of the Server. Independent of GPUI.
 
+use std::fmt;
 use std::io;
 use std::path::Path;
 use std::process::Command;
@@ -7,11 +8,38 @@ use std::thread::JoinHandle;
 
 use smol::channel::{Receiver, Sender};
 
+use crate::language::tr;
 use crate::protocol::{Message, Request, Snapshot, VERSION};
 use crate::server;
 
 /// The socket of the Server, in the directory of ahi.
 pub const SOCKET: &str = "server.sock";
+
+/// The Server is of another version than this program. It is the error inside the [`io::Error`]
+/// that attaching to one ends with.
+#[derive(Clone, Debug)]
+pub struct Mismatch {
+    /// That of the Server.
+    pub version: String,
+    /// How many Sessions have a turn open there.
+    pub working: usize,
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let server = &self.version;
+        f.write_str(&tr(
+            format!(
+                "The Server is ahi {server}, and this is ahi {VERSION}. `ahi server stop` ends it."
+            ),
+            format!(
+                "Server는 ahi {server}, 이 프로그램은 ahi {VERSION}입니다. `ahi server stop`으로 끝낼 수 있습니다."
+            ),
+        ))
+    }
+}
+
+impl std::error::Error for Mismatch {}
 
 /// A window attached to the Server. Dropping it detaches.
 pub struct Client {
@@ -56,6 +84,10 @@ impl Client {
         loop {
             match self.messages.recv_blocking() {
                 Ok(Message::Snapshot(snapshot)) => return Ok((self, snapshot)),
+                // Before the snapshot, which may be of a shape that this version does not know.
+                Ok(Message::Hello { version, working }) if version != VERSION => {
+                    return Err(io::Error::other(Mismatch { version, working }));
+                }
                 Ok(_) => {}
                 Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
@@ -121,11 +153,21 @@ pub fn stop(directory: &Path) -> io::Result<()> {
     let Some(client) = unix::attach(directory)? else {
         return Ok(());
     };
-    // No hello, as it is no window.
+    // No hello, as it is no window, and so one of another version is stopped too.
     client.send(Request::Stop);
     // Closed once it has ended them.
     while client.messages.recv_blocking().is_ok() {}
     Ok(())
+}
+
+/// What an app does before it restarts: [`stop`], unless its window is that of the Server of `host`,
+/// as a window on another machine ends no Server.
+#[cfg(unix)]
+pub fn stop_before_restart(host: Option<&str>, directory: &Path) -> io::Result<()> {
+    match host {
+        Some(_) => Ok(()),
+        None => stop(directory),
+    }
 }
 
 #[cfg(unix)]
@@ -143,7 +185,7 @@ mod unix {
 
     use smol::channel;
 
-    use super::{Client, SOCKET};
+    use super::{Client, Mismatch, SOCKET};
     use crate::protocol::{self, Snapshot};
 
     /// How long a Server has to answer after it is started.
@@ -211,6 +253,10 @@ mod unix {
         });
         thread::spawn(move || child.wait());
         client(near)?.greet().map_err(|error| {
+            // Said by the Server, not by the program that carries it.
+            if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) {
+                return error;
+            }
             let said = said.join().unwrap_or_default();
             match said.trim() {
                 "" => io::Error::new(error.kind(), format!("{program}: {error}")),
@@ -244,12 +290,19 @@ mod unix {
         let mut started: Option<Child> = None;
         loop {
             // One that is stopping takes the connection and says nothing: try again.
-            if let Ok(Some(answered)) = attempt() {
-                // Reaps it, should it end before the window does.
-                if let Some(mut child) = started {
-                    thread::spawn(move || child.wait());
+            match attempt() {
+                Ok(Some(answered)) => {
+                    // Reaps it, should it end before the window does.
+                    if let Some(mut child) = started {
+                        thread::spawn(move || child.wait());
+                    }
+                    return Ok(answered);
                 }
-                return Ok(answered);
+                // Waiting would not change its version.
+                Err(error) if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) => {
+                    return Err(error);
+                }
+                _ => {}
             }
             if Instant::now() > deadline {
                 return Err(io::Error::other(format!(

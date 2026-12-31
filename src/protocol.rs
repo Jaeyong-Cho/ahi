@@ -1,6 +1,9 @@
 //! What a window and the Server say to each other: over its socket, one JSON object a line. The
 //! window says [`Request::Hello`] first, and the Server answers with [`Message::Hello`] and
 //! [`Message::Snapshot`]. Independent of GPUI.
+//!
+//! The two may be of different versions, which the hello tells. The two hellos and
+//! [`Request::Stop`] keep their shape across versions; all else may change with each.
 
 use std::path::PathBuf;
 
@@ -51,6 +54,9 @@ pub enum Request {
 pub enum Message {
     Hello {
         version: String,
+        /// How many Sessions have a turn open, which stopping the Server would end.
+        #[serde(default)]
+        working: usize,
     },
     /// All that the Server holds. Every change after it follows.
     Snapshot(Snapshot),

@@ -211,8 +211,8 @@ fn main() -> ExitCode {
                 let spaces = cx.new(|cx| SpacesView::new(config, host, window, cx));
                 cx.new(|cx| Ahi {
                     title,
+                    update: cx.new(|cx| UpdateButton::new(spaces.clone(), window, cx)),
                     spaces,
-                    update: cx.new(|cx| UpdateButton::new(window, cx)),
                 })
             })
             .detach_and_log_err(cx);
