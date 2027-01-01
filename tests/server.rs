@@ -13,8 +13,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ahi::client::{self, Client, Mismatch};
+use ahi::config::AgentIcon;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
-use ahi::protocol::{ReadOnly, Request, VERSION};
+use ahi::protocol::{ListedAgent, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
@@ -508,7 +509,11 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     let home = Home::new("[]");
     std::fs::create_dir(home.0.path().join("proj")).unwrap();
     let (client, snapshot) = client::through(home.command(&["connect"])).unwrap();
-    assert_eq!(snapshot.agents, ["Fake"]);
+    let fake = ListedAgent {
+        name: "Fake".into(),
+        icon: AgentIcon::Bot,
+    };
+    assert_eq!(snapshot.agents, [fake]);
     let mut window = Window::of((client, snapshot));
     let mut add = |directory: &str| {
         window.client.send(Request::AddSpace {
@@ -545,6 +550,26 @@ fn a_window_is_told_what_is_wrong_in_the_config_of_the_server() {
         snapshot.problems[0].starts_with("config.toml: language"),
         "{:?}",
         snapshot.problems
+    );
+}
+
+#[test]
+fn a_window_is_told_the_icon_of_each_agent_of_the_server() {
+    let home = Home::new("[]");
+    let config = "[[agents]]\nname = \"One\"\ncommand = \"true\"\nicon = \"codex\"\n\
+                  [[agents]]\nname = \"Two\"\ncommand = \"true\"\nicon = \"claude\"\n";
+    std::fs::write(home.directory().join("config.toml"), config).unwrap();
+
+    let (_client, snapshot) = client::through(home.command(&["connect"])).unwrap();
+
+    let listed: Vec<_> = snapshot
+        .agents
+        .iter()
+        .map(|agent| (agent.name.as_str(), agent.icon))
+        .collect();
+    assert_eq!(
+        listed,
+        [("One", AgentIcon::Codex), ("Two", AgentIcon::Claude)]
     );
 }
 

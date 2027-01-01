@@ -13,7 +13,7 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
-use ahi::protocol::{Request, Snapshot, VERSION};
+use ahi::protocol::{ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
+use crate::agent_icon::agent_icon;
 use crate::session_view::SessionView;
 use crate::update_button::{restart, warning};
 
@@ -52,8 +53,8 @@ pub struct SpacesView {
     registry: Entity<Registry>,
     /// To the Server.
     requests: Sender<Request>,
-    /// The names of those that the Server has. A new Space starts a Session of the first one.
-    agents: Vec<String>,
+    /// Those that the Server has. A new Space starts a Session of the first one.
+    agents: Vec<ListedAgent>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
     /// The Server, when it is of another version and so was not attached to.
@@ -405,7 +406,7 @@ impl SpacesView {
         };
         self.send(Request::OpenSession {
             directory: self.registry.read(cx).spaces()[space].directory.clone(),
-            agent: agent.clone(),
+            agent: agent.name.clone(),
         });
     }
 
@@ -611,12 +612,15 @@ impl SpacesView {
         let (view, agents) = (cx.entity(), self.agents.clone());
         button
             .dropdown_menu(move |menu, window, _| {
-                agents.iter().enumerate().fold(menu, |menu, (agent, name)| {
-                    let open = window.listener_for(&view, move |this, _, _, cx| {
-                        this.open_session(index, agent, cx)
-                    });
-                    menu.item(PopupMenuItem::new(name.clone()).on_click(open))
-                })
+                agents
+                    .iter()
+                    .enumerate()
+                    .fold(menu, |menu, (agent, listed)| {
+                        let open = window.listener_for(&view, move |this, _, _, cx| {
+                            this.open_session(index, agent, cx)
+                        });
+                        menu.item(PopupMenuItem::new(listed.name.clone()).on_click(open))
+                    })
             })
             .into_any_element()
     }
@@ -662,6 +666,9 @@ impl SpacesView {
     ) -> impl IntoElement + use<> {
         let id = session.id;
         let title = shown_title(session);
+        let agent = &session.agent;
+        let listed = self.agents.iter().find(|listed| listed.name == *agent);
+        let icon = listed.map(|listed| listed.icon).unwrap_or_default();
         let (status, color) = match status {
             Status::Working => (tr("working", "작업 중"), cx.theme().info),
             Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
@@ -672,12 +679,12 @@ impl SpacesView {
             .small()
             .w_full()
             .selected(self.selected == Some(id))
-            .accessibility_label(format!("{title}, {status}"))
+            .accessibility_label(format!("{title}, {agent}, {status}"))
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().size_2().flex_none().rounded_full().bg(color))
+                    .child(agent_icon(icon, cx))
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(div().flex_none().text_xs().text_color(color).child(status)),
             )
