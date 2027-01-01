@@ -284,6 +284,7 @@ fn a_command_that_does_not_exist_is_an_error() {
         args: Vec::new(),
         setup: None,
         login: None,
+        icon: Default::default(),
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -382,6 +383,7 @@ fn an_agent_that_does_not_start_says_how_to_set_it_up() {
         args: Vec::new(),
         setup: Some(Hint::Same("install it".into())),
         login: None,
+        icon: Default::default(),
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -399,6 +401,7 @@ fn an_agent_without_hints_is_guided_by_its_name_and_command() {
         args: Vec::new(),
         setup: None,
         login: None,
+        icon: Default::default(),
     };
     let text = |need| {
         Guidance {
@@ -465,6 +468,7 @@ mod process {
             args: vec!["-c".into(), "echo no such package >&2; exit 2".into()],
             setup: None,
             login: None,
+            icon: Default::default(),
         };
         let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 

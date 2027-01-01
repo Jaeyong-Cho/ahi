@@ -18,7 +18,9 @@ use crate::config::{Agent, Config};
 use crate::connection::{self, Event};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
-use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
+use crate::protocol::{
+    Awaited, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION, Waited,
+};
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, SessionId};
 use crate::store::Store;
@@ -264,7 +266,14 @@ impl Server {
                 problems.extend(config.shown_problems());
                 let snapshot = Snapshot {
                     spaces: self.registry.snapshot(&config.agents),
-                    agents: config.agents.into_iter().map(|a| a.name).collect(),
+                    agents: config
+                        .agents
+                        .into_iter()
+                        .map(|a| ListedAgent {
+                            name: a.name,
+                            icon: a.icon,
+                        })
+                        .collect(),
                     problems,
                 };
                 if let Some(window) = self.clients.get_mut(&client) {

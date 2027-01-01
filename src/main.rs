@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_icon;
 mod composer;
 mod diagram_view;
 mod model_picker;
@@ -216,7 +217,7 @@ fn main() -> ExitCode {
         eprintln!("could not save {}: {error}", file.display());
     }
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(agent_icon::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);

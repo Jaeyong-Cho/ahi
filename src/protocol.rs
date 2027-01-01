@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
@@ -254,10 +255,17 @@ enum StatusName {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub spaces: Vec<SpaceSnapshot>,
-    /// The names of those of the `config.toml` of the Server, which starts them.
+    /// Those of the `config.toml` of the Server, which starts them.
     #[serde(default)]
-    pub agents: Vec<String>,
+    pub agents: Vec<ListedAgent>,
     pub problems: Vec<String>,
+}
+
+/// What a window knows of an Agent of the Server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedAgent {
+    pub name: String,
+    pub icon: AgentIcon,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

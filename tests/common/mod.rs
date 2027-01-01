@@ -23,5 +23,6 @@ pub fn fake(dir: &Path, scenario: &str) -> Agent {
         args: vec![file.to_str().unwrap().into()],
         setup: None,
         login: None,
+        icon: Default::default(),
     }
 }
