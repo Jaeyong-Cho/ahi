@@ -1,9 +1,10 @@
 //! A Session on screen: its conversation and the composer under it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{EXIT, RESUME};
 use ahi::connection::Setting;
@@ -13,7 +14,9 @@ use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
+use ahi::shortcuts::{CLOSE_WITHIN, CtrlC, Interrupt, Interrupted};
 use ahi::usage::{nearly_full, short_count, time_left};
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -72,6 +75,11 @@ pub struct SessionView {
     waiting: Option<SharedString>,
     /// What became of the Agent Model Defaults, with the task that takes it away.
     notice: Option<(String, Task<()>)>,
+    interrupt: Interrupt,
+    /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
+    closing_hint: Option<Task<()>>,
+    /// Holds the keys of a read-only Session, which has no prompt to hold them.
+    read_only_focus: FocusHandle,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -104,6 +112,8 @@ impl SessionView {
         requests: Sender<Request>,
         // Of the Space, when it is on this computer.
         directory: Option<PathBuf>,
+        // Of the window, as `Interrupt` takes it.
+        c_down: Rc<Cell<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,6 +143,9 @@ impl SessionView {
             refocus: false,
             waiting: None,
             notice: None,
+            interrupt: Interrupt::new(c_down),
+            closing_hint: None,
+            read_only_focus: cx.focus_handle(),
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -232,10 +245,16 @@ impl SessionView {
         self.panel = None;
         self.refocus = false;
         self.waiting = None;
+        self.interrupt.disarm();
+        self.closing_hint = None;
     }
 
     /// Puts the cursor in the prompt input.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        let session = self.registry.read(cx).session(self.id);
+        if session.is_some_and(|session| session.read_only.is_some()) {
+            return self.read_only_focus.focus(window, cx);
+        }
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
@@ -408,6 +427,58 @@ impl SessionView {
             let session = self.id;
             let _ = self.requests.try_send(Request::Cancel { session });
         }
+    }
+
+    /// `Ctrl+C`, wherever the focus is in the Session. It comes after the key bindings, so one
+    /// that copied a selection never gets here. Not a binding itself, as an action does not tell a
+    /// held key from a pressed one.
+    fn ctrl_c(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.key != "c" || stroke.modifiers != Modifiers::control() {
+            return;
+        }
+        let Some(session) = self.registry.read(cx).session(self.id) else {
+            return;
+        };
+        let turn_open = session.conversation.status().turn_open();
+        let prompt = session.read_only.is_none() && !self.composer.read(cx).is_empty(cx);
+        let press = CtrlC {
+            mac: cfg!(target_os = "macos"),
+            linux: cfg!(target_os = "linux"),
+            selection: !TextSelection::selected_text(window, cx).trim().is_empty(),
+            prompt,
+            turn_open,
+            held: event.is_held,
+        };
+        match self.interrupt.press(press, Instant::now()) {
+            // The key bindings copy.
+            Interrupted::Copy => return,
+            Interrupted::Ignore => {}
+            Interrupted::ClearPrompt => {
+                self.closing_hint = None;
+                self.composer
+                    .update(cx, |composer, cx| composer.clear(window, cx));
+            }
+            Interrupted::Cancel => {
+                self.closing_hint = None;
+                self.cancel(cx);
+            }
+            Interrupted::Hint => {
+                self.closing_hint = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CLOSE_WITHIN).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.closing_hint = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            Interrupted::Close => {
+                self.closing_hint = None;
+                self.exit();
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Puts the keys on the permission request that waits, from a prompt with nothing typed.
@@ -1024,6 +1095,10 @@ impl Render for SessionView {
         v_flex()
             .flex_1()
             .min_h_0()
+            .when(read_only.is_some(), |this| {
+                this.track_focus(&self.read_only_focus)
+            })
+            .on_key_down(cx.listener(Self::ctrl_c))
             .capture_action(
                 cx.listener(|this, _: &IndentInline, window, cx| this.focus_permission(window, cx)),
             )
@@ -1057,6 +1132,19 @@ impl Render for SessionView {
                         .child(why),
                 ),
                 None => this.child(self.composer.clone()).child(line),
+            })
+            .when(self.closing_hint.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_4()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(
+                            "Press Ctrl+C again to close this Session",
+                            "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
+                        )),
+                )
             })
     }
 }

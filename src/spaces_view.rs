@@ -4,7 +4,7 @@
 
 mod shortcuts;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,8 @@ pub struct SpacesView {
     /// Until the Server has answered, or has not.
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
+    /// `c` is down since a `Ctrl+C` in a Session view, on Linux.
+    c_down: Rc<Cell<bool>>,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     selected: Option<Tab>,
     /// The Parents whose Children the sidebar leaves out.
@@ -156,6 +158,7 @@ impl SpacesView {
             mismatch: None,
             connecting: true,
             views: HashMap::new(),
+            c_down: Rc::default(),
             terminals: HashMap::new(),
             selected: None,
             collapsed: HashSet::new(),
@@ -586,7 +589,8 @@ impl SpacesView {
             let directory = session
                 .filter(|_| self.machine.is_none())
                 .map(|session| session.directory.clone());
-            cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
+            let c_down = self.c_down.clone();
+            cx.new(|cx| SessionView::new(registry, id, requests, directory, c_down, window, cx))
         });
         view.update(cx, |view, cx| view.focus(window, cx));
         self.see(window, cx);
@@ -1178,6 +1182,13 @@ impl Render for SpacesView {
             .flex()
             .flex_1()
             .min_h_0()
+            // Here, as the view that took the press may be gone. Whatever the modifiers: Ctrl
+            // may come up first.
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "c" {
+                    this.c_down.set(false);
+                }
+            }))
             .child(self.sidebar(cx))
             .child(
                 v_flex()
