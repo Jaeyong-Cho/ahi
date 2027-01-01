@@ -50,8 +50,8 @@ fn sessions_of_several_spaces_run_at_once_each_in_its_directory() {
     let agent = fake(scenario.path(), r#"["cwd", {"wait": 500}]"#);
     let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut registry = Registry::default();
-    let first = registry.add_space(one.path().into());
-    let second = registry.add_space(two.path().into());
+    let first = registry.find_or_add_space(one.path().into());
+    let second = registry.find_or_add_space(two.path().into());
     let sessions = [first, first, second].map(|space| registry.open_session(space, &agent));
     // A Session that nothing was sent to yet.
     assert!(all(&registry, Status::Idle));
@@ -81,7 +81,7 @@ fn a_session_is_named_after_its_first_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), r#"[{"reply": "yes"}]"#);
     let mut registry = Registry::default();
-    let space = registry.add_space(dir.path().into());
+    let space = registry.find_or_add_space(dir.path().into());
     let sessions = [registry.open_session(space, &agent)];
     let id = sessions[0].0;
     assert_eq!(registry.session(id).unwrap().title(), None);
@@ -93,6 +93,19 @@ fn a_session_is_named_after_its_first_prompt() {
     }
 
     assert_eq!(registry.session(id).unwrap().title(), Some("Fix the build"));
+}
+
+#[test]
+fn a_directory_can_have_several_spaces_and_adding_it_finds_the_oldest() {
+    let mut registry = Registry::default();
+
+    let first = registry.find_or_add_space("/work/a".into());
+    let other = registry.new_space("/work/a".into());
+
+    assert_ne!(other, first);
+    assert_eq!(registry.find_or_add_space("/work/a".into()), first);
+    assert_ne!(registry.find_or_add_space("/work/b".into()), first);
+    assert_eq!(registry.spaces().len(), 3);
 }
 
 #[test]
@@ -116,7 +129,7 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), "[]");
     let mut registry = Registry::default();
-    let space = registry.add_space(dir.path().into());
+    let space = registry.find_or_add_space(dir.path().into());
     let (parent, _events) = registry.open_session(space, &agent);
     let mut child_of = |of| {
         let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());
@@ -166,7 +179,7 @@ fn a_session_is_busy_while_it_or_one_below_it_has_a_turn_open() {
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), "[]");
     let mut registry = Registry::default();
-    let space = registry.add_space(dir.path().into());
+    let space = registry.find_or_add_space(dir.path().into());
     let (parent, _events) = registry.open_session(space, &agent);
     let mut child_of = |of| {
         let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());
@@ -193,7 +206,7 @@ fn the_ancestors_of_a_session_are_its_parents_up_to_the_root() {
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), "[]");
     let mut registry = Registry::default();
-    let space = registry.add_space(dir.path().into());
+    let space = registry.find_or_add_space(dir.path().into());
     let (parent, _events) = registry.open_session(space, &agent);
     let mut child_of = |of| {
         let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());

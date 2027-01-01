@@ -278,6 +278,7 @@ async fn serve(
     for id in terminals {
         server.locate(id);
     }
+    server.follow_first_tabs();
     server.save();
     server.registry.disconnect();
     server.clients
@@ -366,6 +367,8 @@ impl Server {
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
         }
+        // Whatever it was may have changed a first tab, or where one is.
+        self.follow_first_tabs();
         true
     }
 
@@ -406,22 +409,22 @@ impl Server {
                 let Some(directory) = self.directory_named(client, &directory) else {
                     return;
                 };
-                let space = self.registry.add_space(directory);
+                let space = self.registry.find_or_add_space(directory);
                 self.space_added(space, Some(client));
             }
             Request::NewSpace => self.new_space(client),
-            Request::OpenSession { space, agent } => {
+            Request::OpenSession { space, agent, from } => {
                 let Some(agent) = self.agent(client, &agent) else {
                     return;
                 };
-                if self.registry.space(space).is_none() {
+                let Some(directory) = self.start_directory(space, from) else {
                     return;
-                }
-                let (id, events) = self.registry.open_session(space, &agent);
+                };
+                let (id, events) = self.registry.open_in(space, &agent, directory, None);
                 self.forward(id, events);
                 self.opened(client, id);
             }
-            Request::OpenTerminal { space } => self.open_terminal(client, space),
+            Request::OpenTerminal { space, from } => self.open_terminal(client, space, from),
             Request::Run {
                 terminal,
                 program,
@@ -802,6 +805,7 @@ impl Server {
     }
 
     fn close_space(&mut self, space: SpaceId) {
+        self.registry.abandon_space(space);
         let Some(space) = self.registry.space(space) else {
             return;
         };
@@ -1004,8 +1008,21 @@ impl Server {
         self.broadcast(|window| Message::SpaceAdded {
             space: id,
             directory: space.directory.clone(),
+            home: space.home,
             yours: asker == Some(window),
         });
+    }
+
+    /// Tells the windows of the Spaces that are now elsewhere.
+    fn follow_first_tabs(&mut self) {
+        for id in self.registry.follow_first_tabs() {
+            let space = self.registry.space(id).expect("it moved");
+            self.broadcast(|_| Message::SpaceMoved {
+                space: id,
+                directory: space.directory.clone(),
+                home: space.home,
+            });
+        }
     }
 
     fn new_space(&mut self, client: ClientId) {
@@ -1027,14 +1044,30 @@ impl Server {
         }
     }
 
-    fn open_terminal(&mut self, client: ClientId, space: SpaceId) {
-        let Some(directory) = self.registry.space(space).map(|s| s.directory.clone()) else {
+    /// Where a new tab of the Space is to start: where the tab `from` now is, else the one that
+    /// choosing the Space shows, else the Space itself. `None` when there is no such Space.
+    fn start_directory(&mut self, id: SpaceId, from: Option<Tab>) -> Option<PathBuf> {
+        let space = self.registry.space(id)?;
+        // A closed Session is still held, and is no longer a tab to follow.
+        let from = from.filter(|&tab| match tab {
+            Tab::Session(id) => space.sessions.iter().any(|s| s.id == id && s.open),
+            Tab::Terminal(_) => space.holds(tab),
+        });
+        let tab = from.or_else(|| space.shown_tab());
+        if let Some(Tab::Terminal(id)) = tab {
+            // It may have moved without printing anything.
+            self.locate(id);
+        }
+        let space = self.registry.space(id)?;
+        let directory = tab.and_then(|tab| space.directory_of(tab));
+        let directory = directory.unwrap_or(&space.directory).to_owned();
+        Some(or_home(directory))
+    }
+
+    fn open_terminal(&mut self, client: ClientId, space: SpaceId, from: Option<Tab>) {
+        let Some(directory) = self.start_directory(space, from) else {
             return;
         };
-        // The shell would start elsewhere.
-        if !directory.is_dir() {
-            return self.tell(client, Message::Refused(not_a_directory(&directory)));
-        }
         match self.start_terminal(space, &directory) {
             Ok(terminal) => self.terminal_opened(client, space, terminal),
             Err(why) => self.tell(client, Message::Problem(why)),
@@ -1063,18 +1096,11 @@ impl Server {
 
     /// Starts a new shell for each restored Terminal, in the directory that the last one was in.
     fn restore_terminals(&mut self) {
-        let restored: Vec<(TerminalId, PathBuf, PathBuf)> = self
-            .registry
-            .spaces()
-            .iter()
-            .flat_map(|space| {
-                let terminals = space.terminals.iter();
-                terminals.map(|t| (t.id, t.directory.clone(), space.directory.clone()))
-            })
-            .collect();
-        for (id, last, space) in restored {
-            // Else that of the Space, should it be gone.
-            let directory = if last.is_dir() { last } else { space };
+        let terminals = self.registry.spaces().iter().flat_map(|s| &s.terminals);
+        let restored: Vec<(TerminalId, PathBuf)> =
+            terminals.map(|t| (t.id, t.directory.clone())).collect();
+        for (id, last) in restored {
+            let directory = or_home(last);
             if let Err(why) = self.start_shell(id, &directory) {
                 self.registry.close_terminal(id);
                 self.problems.push(why);
@@ -1661,6 +1687,12 @@ fn question_cancelled() -> String {
         "turn이 끝났거나 취소되어 질문이 취소됐습니다.",
     )
     .to_owned()
+}
+
+/// `directory`, or the home directory should it be gone.
+fn or_home(directory: PathBuf) -> PathBuf {
+    let home = (!directory.is_dir()).then(dirs::home_dir).flatten();
+    home.unwrap_or(directory)
 }
 
 fn not_a_directory(directory: &Path) -> String {

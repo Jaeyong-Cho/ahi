@@ -2,7 +2,7 @@
 
 Closing the window ended every Agent, so a long task could not be left to run. `ahi server` is now the one owner of the ACP connections, the Conversations and the store. A window is a client of it: it gets a snapshot on attaching, then every change, one JSON object a line over a Unix socket in the directory of ahi that only the user can open. The window starts the Server when none answers, and it runs until `ahi server stop` or logout. This replaces the consequence of ADR 0001 that closing the window ends the Agents.
 
-A window on another machine speaks the same protocol: `ahi --connect <host>` runs `ssh <host> ahi connect`, which joins its standard input and output to the socket there. So `ssh` does the authentication and the encryption, and no Server listens on the network. Such a window takes the Agents from the Server, adds a Space by a typed path, and reads no file of its own computer as one of the Server.
+A window on another machine speaks the same protocol: `ahi --connect <host>` runs `ssh <host> ahi connect`, which joins its standard input and output to the socket there. So `ssh` does the authentication and the encryption, and no Server listens on the network. Such a window takes the Agents from the Server, has a new Space open in the home directory of the Server (see [ADR 0007](0007-a-space-is-not-its-directory.md)), and reads no file of its own computer as one of the Server.
 
 ## Considered Options
 

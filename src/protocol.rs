@@ -41,7 +41,7 @@ pub enum Request {
     Hello {
         version: String,
     },
-    /// Takes the oldest open Space that is in `directory`, else makes one. Answered with
+    /// Takes the oldest open Space that is now in `directory`, else makes one. Answered with
     /// [`Message::SpaceAdded`].
     AddSpace {
         directory: PathBuf,
@@ -53,10 +53,15 @@ pub enum Request {
     OpenSession {
         space: SpaceId,
         agent: String,
+        /// The tab of the Space that the window last had in front, in whose directory the Session
+        /// is to be. Without one, that of [`crate::registry::Space::shown_tab`].
+        from: Option<Tab>,
     },
     /// Starts a shell for a new Terminal in the Space.
     OpenTerminal {
         space: SpaceId,
+        /// As of [`Request::OpenSession`].
+        from: Option<Tab>,
     },
     /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
     /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
@@ -257,8 +262,16 @@ pub enum Message {
     SpaceAdded {
         space: SpaceId,
         directory: PathBuf,
+        /// Whether that is the home directory of the Server.
+        home: bool,
         /// Whether this window asked for it by [`Request::AddSpace`].
         yours: bool,
+    },
+    /// The first tab of the Space is now in this directory.
+    SpaceMoved {
+        space: SpaceId,
+        directory: PathBuf,
+        home: bool,
     },
     SessionOpened {
         space: SpaceId,
@@ -484,6 +497,7 @@ pub struct ListedAgent {
 pub struct SpaceSnapshot {
     pub id: SpaceId,
     pub directory: PathBuf,
+    pub home: bool,
     pub sessions: Vec<SessionSnapshot>,
     pub terminals: Vec<Terminal>,
 }
