@@ -501,6 +501,10 @@ impl Conversation {
             Event::Failed(why) => {
                 // A dead Agent takes no more of what waits.
                 self.applying = 0;
+                // Work in the background is lost with a dead Agent, with no turn open for it.
+                if self.background {
+                    self.turn_end = Some(TurnEnd::Failed(why.clone()));
+                }
                 self.ended(TurnEnd::Failed(why.clone()));
                 self.end_turn();
                 self.stop_tool_calls();

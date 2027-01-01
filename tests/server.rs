@@ -2198,6 +2198,26 @@ fn the_background_work_of_a_child_ends_with_its_agent() {
 }
 
 #[test]
+fn ahi_wait_says_failed_for_a_child_whose_agent_died_during_background_work() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(
+        r#"{"wait": 1000}, {"exit": 3}"#,
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    window.prompt(parent, "delegate");
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    let child = &printed["sessions"][0];
+    assert_eq!(child["outcome"], "failed", "{printed}");
+    assert_eq!(
+        child["error"], "Process exited with exit status: 3",
+        "{printed}"
+    );
+}
+
+#[test]
 fn a_command_of_codex_that_goes_on_after_the_turn_keeps_the_child_working() {
     let home = Home::new(&format!(
         r#"[
