@@ -14,6 +14,7 @@ use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
 use crate::protocol::{Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot};
+use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
@@ -24,6 +25,24 @@ impl fmt::Display for SessionId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// Tells a Terminal apart. Its numbers are those of [`SessionId`], and none is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalId(u64);
+
+/// A Terminal of a Space and what it shows: to the Server, what it last told the windows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Terminal {
+    pub id: TerminalId,
+    pub screen: Screen,
+}
+
+/// What a Space shows as a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Terminal(TerminalId),
+    Session(SessionId),
 }
 
 pub struct Session {
@@ -57,6 +76,8 @@ pub struct Session {
     unsaved: bool,
     /// Why it takes no prompt, as the Server told the window. The Server itself does not set it.
     pub read_only: Option<ReadOnly>,
+    /// Where its tab stands: its number, or that of the Session it was resumed in place of.
+    pub place: u64,
 }
 
 impl Session {
@@ -101,6 +122,7 @@ impl Session {
             parent: self.parent,
             name: self.name.clone(),
             changed: self.changed,
+            place: self.place,
             read_only,
         }
     }
@@ -134,8 +156,18 @@ pub enum Change {
         /// Whether this window asked for it.
         yours: bool,
     },
-    /// The mirror no longer holds the Session.
-    SessionClosed(SessionId),
+    TerminalOpened {
+        terminal: TerminalId,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    /// The mirror no longer holds the Session or the Terminal, which was in the Space of `space`.
+    TabClosed {
+        tab: Tab,
+        space: PathBuf,
+        /// Where its tab stood, for [`Space::tab_beside`].
+        place: u64,
+    },
     /// What this window asked to list for the Session.
     Conversations {
         session: SessionId,
@@ -157,9 +189,48 @@ pub enum Change {
 pub struct Space {
     pub directory: PathBuf,
     pub sessions: Vec<Session>,
+    pub terminals: Vec<Terminal>,
 }
 
 impl Space {
+    /// Its Terminals and its Sessions of no Parent that is there, in the order of their places:
+    /// the oldest first, but a resumed one where the Session that it took over from was.
+    pub fn tabs(&self) -> Vec<Tab> {
+        let roots = self.tree().into_iter().filter(|(depth, _)| *depth == 0);
+        let sessions = roots.filter(|(_, session)| session.open);
+        let sessions = sessions.map(|(_, session)| Tab::Session(session.id));
+        let terminals = self.terminals.iter().map(|t| Tab::Terminal(t.id));
+        let mut tabs: Vec<Tab> = sessions.chain(terminals).collect();
+        tabs.sort_by_key(|&tab| self.place(tab));
+        tabs
+    }
+
+    /// Where `tab` stands: the number of its Terminal, or the place of its Session.
+    fn place(&self, tab: Tab) -> u64 {
+        match tab {
+            Tab::Terminal(id) => id.0,
+            Tab::Session(id) => {
+                let session = self.sessions.iter().find(|s| s.id == id);
+                session.map_or(id.0, |session| session.place)
+            }
+        }
+    }
+
+    /// The tab to show once the one at `closed` is gone: the one before it, else the first.
+    pub fn tab_beside(&self, closed: u64) -> Option<Tab> {
+        let tabs = self.tabs();
+        let before = tabs.iter().rev().find(|&&tab| self.place(tab) < closed);
+        before.or(tabs.first()).copied()
+    }
+
+    /// Whether `tab` is one of its Terminals or Sessions.
+    pub fn holds(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Terminal(id) => self.terminals.iter().any(|t| t.id == id),
+            Tab::Session(id) => self.sessions.iter().any(|s| s.id == id),
+        }
+    }
+
     /// The Sessions, each followed by its Children, and by how many Parents each is under.
     pub fn tree(&self) -> Vec<(usize, &Session)> {
         let mut tree = Vec::with_capacity(self.sessions.len());
@@ -265,6 +336,7 @@ impl Registry {
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
+                place: registry.opened,
                 unsaved: false,
                 read_only: None,
             });
@@ -289,7 +361,8 @@ impl Registry {
     pub fn mirror(spaces: Vec<SpaceSnapshot>) -> Registry {
         let mut registry = Registry::default();
         for space in spaces {
-            registry.add_space(space.directory.clone());
+            let at = registry.add_space(space.directory.clone());
+            registry.spaces[at].terminals = space.terminals;
             for session in space.sessions {
                 registry.insert(space.directory.clone(), session);
             }
@@ -310,6 +383,7 @@ impl Registry {
                     .filter(|session| session.open)
                     .map(|session| session.snapshot(session.read_only(agents)))
                     .collect(),
+                terminals: space.terminals.clone(),
             })
             .collect()
     }
@@ -335,12 +409,27 @@ impl Registry {
                 self.insert(directory, session);
                 Change::SessionOpened { session: id, yours }
             }
-            Message::SessionClosed { session } => {
-                for space in &mut self.spaces {
-                    space.sessions.retain(|s| s.id != session);
+            Message::SessionClosed { session } => self.remove(Tab::Session(session)),
+            Message::TerminalOpened {
+                directory,
+                terminal,
+                yours,
+            } => {
+                let id = terminal.id;
+                let space = self.add_space(directory);
+                self.spaces[space].terminals.push(terminal);
+                Change::TerminalOpened {
+                    terminal: id,
+                    yours,
                 }
-                Change::SessionClosed(session)
             }
+            Message::TerminalScreen { terminal, update } => {
+                if let Some(terminal) = self.terminal_mut(terminal) {
+                    terminal.screen.apply(update);
+                }
+                Change::Nothing
+            }
+            Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {
                     Change::NeedsYou(session)
@@ -372,6 +461,23 @@ impl Registry {
         }
     }
 
+    /// Takes `tab` out of a mirror.
+    fn remove(&mut self, tab: Tab) -> Change {
+        let Some(space) = self.spaces.iter_mut().find(|space| space.holds(tab)) else {
+            return Change::Nothing;
+        };
+        let place = space.place(tab);
+        match tab {
+            Tab::Terminal(id) => space.terminals.retain(|t| t.id != id),
+            Tab::Session(id) => space.sessions.retain(|s| s.id != id),
+        }
+        Change::TabClosed {
+            tab,
+            space: space.directory.clone(),
+            place,
+        }
+    }
+
     /// Closes every turn of a mirror: the Server, and with it every Agent, is gone.
     pub fn close_turns(&mut self) {
         for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
@@ -396,6 +502,7 @@ impl Registry {
             parent_key: None,
             created: 0,
             changed: session.changed,
+            place: session.place,
             unsaved: false,
             read_only: session.read_only,
         });
@@ -516,6 +623,7 @@ impl Registry {
             self.spaces.push(Space {
                 directory,
                 sessions: Vec::new(),
+                terminals: Vec::new(),
             });
             self.spaces_unsaved = true;
             self.spaces.len() - 1
@@ -575,10 +683,47 @@ impl Registry {
             key,
             created: now,
             changed: now,
+            place: id.0,
             unsaved: false,
             read_only: None,
         });
         (id, events)
+    }
+
+    /// A new Terminal in the Space at `space`, with an empty screen.
+    pub fn open_terminal(&mut self, space: usize) -> TerminalId {
+        self.opened += 1;
+        let id = TerminalId(self.opened);
+        let screen = Screen::default();
+        self.spaces[space].terminals.push(Terminal { id, screen });
+        id
+    }
+
+    pub fn close_terminal(&mut self, id: TerminalId) {
+        self.remove(Tab::Terminal(id));
+    }
+
+    pub fn terminal(&self, id: TerminalId) -> Option<&Terminal> {
+        let mut terminals = self.spaces.iter().flat_map(|space| &space.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    fn terminal_mut(&mut self, id: TerminalId) -> Option<&mut Terminal> {
+        let mut terminals = self.spaces.iter_mut().flat_map(|s| &mut s.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    /// Has the Terminal show `screen`, and returns what that changed.
+    pub fn show(&mut self, id: TerminalId, screen: Screen) -> Option<ScreenUpdate> {
+        let terminal = self.terminal_mut(id)?;
+        let update = terminal.screen.update_to(&screen);
+        terminal.screen = screen;
+        update
+    }
+
+    /// The Space that holds `tab`.
+    pub fn space_holding(&self, tab: Tab) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.holds(tab))
     }
 
     /// The id of a new Session, the time, and what the Store is to know it by.
@@ -644,17 +789,20 @@ impl Registry {
     }
 
     /// Opens the Session of `conversation` again, or else a new one in the Space of `space` for one
-    /// that ahi does not have, which [`Registry::resume`] then reads from the Agent.
+    /// that ahi does not have, which [`Registry::resume`] then reads from the Agent. Its tab
+    /// stands at `place`.
     pub fn reopen(
         &mut self,
         agent: &str,
         conversation: &str,
         space: PathBuf,
         directory: PathBuf,
+        place: u64,
     ) -> SessionId {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         if let Some(session) = sessions.find(|s| s.is_of(agent, conversation)) {
             session.open = true;
+            session.place = place;
             session.changed = now();
             session.unsaved = true;
             return session.id;
@@ -680,6 +828,7 @@ impl Registry {
             key,
             created: now,
             changed: now,
+            place,
             unsaved: false,
             read_only: None,
         });

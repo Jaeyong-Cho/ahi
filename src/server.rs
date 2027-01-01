@@ -5,7 +5,7 @@
 //! Everything that happens goes through one channel that one loop takes from, so that the snapshot
 //! a window gets and the changes after it neither lose nor repeat anything.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,11 +20,19 @@ use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
 use crate::question::{Answer, Question};
-use crate::registry::{Registry, Session, SessionId};
+use crate::registry::{Registry, Session, SessionId, TerminalId};
+use crate::screen::Size;
 use crate::store::Store;
+use crate::terminal::Shell;
 
 /// How long a change waits for more of them before it is saved: a Reply grows many times a second.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long what a shell prints waits for more of it before the windows are told: one frame.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How many messages a window may have yet to take before its screens are held back.
+const BACKLOG: usize = 8;
 
 /// Tells the clients apart.
 type ClientId = u64;
@@ -36,6 +44,12 @@ enum Input {
     Agent(SessionId, Event),
     /// The time of the [`Waiter`] of this client is over.
     TimedOut(ClientId),
+    /// The shell of the Terminal has printed something.
+    Printed(TerminalId),
+    /// The windows are to be told what the Terminal shows.
+    Flush(TerminalId),
+    /// The shell of the Terminal is over.
+    Exited(TerminalId),
     /// What an Agent listed, for the [`Request::Conversations`] of this client about the Session.
     Listed(ClientId, SessionId, Result<Vec<Listed>, String>),
 }
@@ -150,9 +164,20 @@ struct Server {
     askers: HashMap<ClientId, (SessionId, u64)>,
     /// The id of the latest Question.
     asked: u64,
+    terminals: HashMap<TerminalId, OpenTerminal>,
+    /// The windows that a screen was held back from, which are owed the whole of it.
+    behind: HashSet<(ClientId, TerminalId)>,
     clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
+}
+
+struct OpenTerminal {
+    shell: Shell,
+    /// The window that typed into it last, whose size it has.
+    typist: Option<ClientId>,
+    /// Whether an [`Input::Flush`] of it is on its way: never more than one is.
+    flush_pending: bool,
 }
 
 /// Takes `received` until a client says stop, then saves and ends the Agents. Returns the clients,
@@ -171,6 +196,8 @@ async fn serve(
         waiters: HashMap::new(),
         askers: HashMap::new(),
         asked: 0,
+        terminals: HashMap::new(),
+        behind: HashSet::new(),
         clients: HashMap::new(),
         inputs,
     };
@@ -224,10 +251,22 @@ impl Server {
             Input::Gone(id) => {
                 self.clients.remove(&id);
                 self.waiters.remove(&id);
+                self.behind.retain(|&(client, _)| client != id);
+                for terminal in self.terminals.values_mut() {
+                    terminal.typist.take_if(|typist| *typist == id);
+                }
                 if let Some((session, question)) = self.askers.remove(&id) {
                     self.cancel_question(session, question);
                 }
             }
+            Input::Printed(terminal) => self.flush_later(terminal),
+            Input::Flush(terminal) => {
+                if let Some(open) = self.terminals.get_mut(&terminal) {
+                    open.flush_pending = false;
+                }
+                self.flush(terminal);
+            }
+            Input::Exited(terminal) => self.close_terminal(terminal),
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
                     self.waited(client, &waiter, Reason::Timeout);
@@ -287,6 +326,24 @@ impl Server {
                 let (id, events) = self.registry.open_session(space, &agent);
                 self.forward(id, events);
                 self.opened(client, id);
+            }
+            Request::OpenTerminal { directory } => self.open_terminal(client, directory),
+            Request::Input {
+                terminal,
+                text,
+                size,
+            } => {
+                if let Some(open) = self.terminals.get_mut(&terminal) {
+                    open.typist = Some(client);
+                    open.shell.write(text);
+                    self.resize(terminal, size);
+                }
+            }
+            Request::Resize { terminal, size } => {
+                let open = self.terminals.get(&terminal);
+                if open.is_some_and(|open| open.typist.is_none_or(|typist| typist == client)) {
+                    self.resize(terminal, size);
+                }
             }
             Request::Start {
                 parent,
@@ -475,6 +532,7 @@ impl Server {
             return;
         };
         let (name, directory) = (session.agent.clone(), session.directory.clone());
+        let place = session.place;
         let known = self.registry.conversation(&name, conversation);
         if let Some(open) = known.filter(|s| s.open) {
             let session = open.id;
@@ -489,7 +547,9 @@ impl Server {
         // Closed first, as the one to open may be below it. Told last, so that no window has
         // nothing selected in between.
         let closed = self.registry.close(current);
-        let id = self.registry.reopen(&name, conversation, space, directory);
+        let id = self
+            .registry
+            .reopen(&name, conversation, space, directory, place);
         if self.registry.session(id).is_some_and(Session::unread) {
             self.resume(client, id);
         }
@@ -512,6 +572,122 @@ impl Server {
         }
         // Those that await one of them are told where it stands.
         self.settle();
+    }
+
+    fn open_terminal(&mut self, client: ClientId, directory: PathBuf) {
+        // The shell would start elsewhere.
+        if !directory.is_dir() {
+            return self.tell(client, Message::Refused(not_a_directory(&directory)));
+        }
+        let space = self.registry.add_space(directory.clone());
+        let id = self.registry.open_terminal(space);
+        let (printed, exited) = (self.inputs.clone(), self.inputs.clone());
+        let shell = Shell::spawn(
+            &directory,
+            move || {
+                let _ = printed.try_send(Input::Printed(id));
+            },
+            move || {
+                let _ = exited.try_send(Input::Exited(id));
+            },
+        );
+        let shell = match shell {
+            Ok(shell) => shell,
+            Err(error) => {
+                self.registry.close_terminal(id);
+                let why = tr(
+                    format!("Could not start a shell: {error}"),
+                    format!("셸을 시작할 수 없습니다: {error}"),
+                );
+                return self.tell(client, Message::Problem(why));
+            }
+        };
+        self.registry.show(id, shell.screen().0);
+        let typist = None;
+        let open = OpenTerminal {
+            shell,
+            typist,
+            flush_pending: false,
+        };
+        self.terminals.insert(id, open);
+        let terminal = self.registry.terminal(id).expect("just opened").clone();
+        self.broadcast(|window| Message::TerminalOpened {
+            directory: directory.clone(),
+            terminal: terminal.clone(),
+            yours: window == client,
+        });
+    }
+
+    fn resize(&mut self, id: TerminalId, size: Size) {
+        let open = self.terminals.get_mut(&id);
+        // The shell may print nothing about it.
+        if open.is_some_and(|open| open.shell.resize(size)) {
+            self.flush(id);
+        }
+    }
+
+    /// Tells the windows what changed of what the Terminal shows. One that has yet to take what
+    /// it was told is told the whole screen later, so that a flood of output piles up nowhere.
+    fn flush(&mut self, id: TerminalId) {
+        let Some(open) = self.terminals.get(&id) else {
+            return;
+        };
+        let (screen, drawing) = open.shell.screen();
+        if drawing {
+            return self.flush_later(id);
+        }
+        let update = self.registry.show(id, screen);
+        let shown = &self.registry.terminal(id).expect("it has a shell").screen;
+        let mut held_back = false;
+        for (&client, window) in self.clients.iter().filter(|(_, c)| c.greeted) {
+            let owed = self.behind.contains(&(client, id));
+            if !owed && update.is_none() {
+                continue;
+            }
+            if window.messages.len() > BACKLOG {
+                self.behind.insert((client, id));
+                held_back = true;
+                continue;
+            }
+            let update = match &update {
+                Some(update) if !owed => update.clone(),
+                _ => shown.whole(),
+            };
+            self.behind.remove(&(client, id));
+            let _ = window.messages.try_send(Message::TerminalScreen {
+                terminal: id,
+                update,
+            });
+        }
+        if held_back {
+            self.flush_later(id);
+        }
+    }
+
+    /// Has the Terminal of `id` flushed in a frame, unless that is to happen already. Each flush
+    /// that asks for another would otherwise add to those that what the shell prints asks for.
+    fn flush_later(&mut self, id: TerminalId) {
+        let Some(open) = self.terminals.get_mut(&id) else {
+            return;
+        };
+        if std::mem::replace(&mut open.flush_pending, true) {
+            return;
+        }
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            smol::Timer::after(FRAME).await;
+            let _ = inputs.try_send(Input::Flush(id));
+        })
+        .detach();
+    }
+
+    fn close_terminal(&mut self, id: TerminalId) {
+        if self.terminals.remove(&id).is_none() {
+            return;
+        }
+        self.behind.retain(|&(_, terminal)| terminal != id);
+        self.registry.close_terminal(id);
+        self.broadcast(|_| Message::TerminalClosed { terminal: id });
     }
 
     /// Tells the windows of the new Session of `id`, which `client` asked for.

@@ -7,6 +7,7 @@ mod permission_view;
 mod question_view;
 mod session_view;
 mod spaces_view;
+mod terminal_view;
 mod theme;
 mod tool_call_view;
 mod update_button;
@@ -220,6 +221,7 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             theme::init(cx);
             permission_view::init(cx);
+            terminal_view::init(cx);
             let quit = if cfg!(target_os = "macos") {
                 "cmd-q"
             } else {
