@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ahi::client::{self, Client, Mismatch};
+use ahi::connection::picked;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::protocol::{ReadOnly, Request, VERSION};
 use ahi::question::Answer;
@@ -1643,6 +1644,16 @@ fn send_apply(window: &Window, session: SessionId, settings: &[(&str, &str)]) {
     window.client.send(Request::Apply { session, settings });
 }
 
+/// Applies what the picker of a window asks for once the user picked `picks`.
+fn send_picks(window: &Window, session: SessionId, picks: &[(&str, &str)]) {
+    let picks = picks
+        .iter()
+        .map(|&(id, value)| (id.into(), value.into()))
+        .collect();
+    let settings = picked(&window.session(session).conversation.settings, &picks);
+    window.client.send(Request::Apply { session, settings });
+}
+
 /// Applies `settings` and waits until the Server has saved what the Agent confirmed.
 fn apply(window: &mut Window, session: SessionId, settings: &[(&str, &str)]) {
     send_apply(window, session, settings);
@@ -1895,7 +1906,7 @@ fn a_default_that_a_later_one_reset_is_reported() {
     assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/32K");
     let failures = &window.session(session).conversation.default_failures;
     assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].starts_with("context_window_size = 64K"));
+    assert!(failures[0].starts_with("Context window size = 64K"));
 }
 
 #[test]
@@ -1923,11 +1934,12 @@ fn a_value_that_the_new_model_lacks_is_skipped_told_and_not_saved() {
 
     apply(&mut window, session, &[("model", "a"), ("effort", "High")]);
 
+    // By the names that the picker shows.
     let error = window.session(session).conversation.setting_error.clone();
     assert!(
         error
             .as_ref()
-            .is_some_and(|e| e.starts_with("effort = High")),
+            .is_some_and(|e| e.starts_with("Reasoning effort = High")),
         "{error:?}"
     );
     let next = window.open_session(&home);
@@ -1955,6 +1967,27 @@ fn an_apply_during_a_turn_waits_for_its_end_and_every_window_knows() {
         "b"
     );
     assert_eq!(replied(&turn(&mut second, session, "two")), "b/Medium/32K");
+}
+
+#[test]
+fn an_apply_during_a_turn_leaves_alone_what_the_user_did_not_pick() {
+    let home = Home::new(r#"["status","toggle",{"wait":1500},"model_settings"]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+    window.prompt(session, "one");
+
+    send_picks(&window, session, &[("model", "b")]);
+    window.until(session, |s| s.conversation.applying());
+    // The Session still has the old model, which the user does not ask for again.
+    send_picks(&window, session, &[("fast", "true")]);
+    window.until(session, |s| done(s) && !s.conversation.applying());
+
+    let next = window.open_session(&home);
+    assert_eq!(
+        replied(&turn(&mut window, next, "first")),
+        "b/Medium/32K/fast"
+    );
 }
 
 #[test]

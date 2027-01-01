@@ -159,6 +159,22 @@ pub struct Setting {
     /// Whether it is on or off, as the values `true` and `false`.
     pub toggle: bool,
 }
+
+impl Setting {
+    pub fn offers(&self, value: &str) -> bool {
+        self.choices.iter().any(|(offered, _)| offered == value)
+    }
+}
+
+/// What applying `picks`, by the id of the setting, asks of `settings`.
+pub fn picked(settings: &[Setting], picks: &HashMap<String, String>) -> ModelDefaults {
+    let pairs = settings.iter().map(|s| {
+        let value = picks.get(&s.id).filter(|pick| s.offers(pick));
+        (s.id.clone(), value.unwrap_or(&s.current).clone())
+    });
+    pairs.collect()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tokens {
     pub total: u64,

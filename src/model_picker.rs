@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use ahi::connection::Setting;
+use ahi::connection::{Setting, picked};
 use ahi::conversation::Conversation;
 use ahi::language::tr;
 use ahi::protocol::Request;
@@ -74,15 +74,12 @@ impl Picker {
     fn value<'a>(&'a self, setting: &'a Setting) -> &'a str {
         self.picks
             .get(&setting.id)
-            .filter(|pick| setting.choices.iter().any(|(value, _)| value == *pick))
+            .filter(|pick| setting.offers(pick))
             .unwrap_or(&setting.current)
     }
 
     pub fn wanted(&self, settings: &[Setting]) -> Vec<(String, String)> {
-        let pairs = settings
-            .iter()
-            .map(|s| (s.id.clone(), self.value(s).to_owned()));
-        pairs.collect()
+        picked(settings, &self.picks)
     }
 
     /// The highlighted setting, of those that are not the model.
