@@ -1103,6 +1103,14 @@ impl Registry {
         self.spaces[to].sessions.last_mut()
     }
 
+    /// Marks a closed Child open again, where it was. Its Agent has yet to be started.
+    pub(crate) fn reopen_child(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.open = true;
+            session.unsaved = true;
+        }
+    }
+
     /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
     /// asks for one. Its Agent has yet to be started.
     pub fn direct(&mut self, id: SessionId, directory: PathBuf, model: Option<String>) {

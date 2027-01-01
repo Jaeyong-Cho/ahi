@@ -2674,6 +2674,56 @@ fn a_closed_child_answers_its_waiting_parent_and_takes_nothing_more() {
 }
 
 #[test]
+fn ahi_send_opens_a_closed_child_again_under_its_parent() {
+    let home =
+        Home::new(r#"[{"when":["go",[{"ahi":["start","$AHI_SESSION","--role","reviewer"]}]]}]"#);
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child.
+    home.play(r#"["status","roles",{"load_session":[]},"role","model_settings"]"#);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    let printed: serde_json::Value = match &window.items(parent)[2] {
+        Item::Reply { text, .. } => serde_json::from_str(text).unwrap(),
+        item => panic!("{item:?}"),
+    };
+    let to = printed["session"].as_str().unwrap().to_owned();
+    let Item::User(from) = &window.items(child)[0] else {
+        panic!("{:?}", window.items(child))
+    };
+    let from = from.clone();
+    let mut second = home.window();
+    let before = window.items(child).to_vec();
+    window.client.send(Request::Close { session: child });
+    for window in [&mut window, &mut second] {
+        while window.sessions().count() > 1 {
+            window.next();
+        }
+    }
+
+    assert_eq!(home.send(&from, &to, "more"), "{\"queued\":false}\n");
+
+    for window in [&mut window, &mut second] {
+        let reopened = window.child();
+        assert_eq!(reopened, child);
+        window.until(child, |s| done(s) && s.conversation.items().len() == 4);
+        assert_eq!(window.session(child).parent, Some(parent));
+        assert_eq!(window.items(child)[..2], before);
+        let title = window.session(parent).title().unwrap();
+        assert_eq!(
+            window.items(child)[2],
+            user(&format!("<ahi from=\"{from} {title}\">more</ahi>"))
+        );
+        // The Agent goes on with its session, which had the Role.
+        assert_eq!(window.reply_of(child), "reviewer/ba/Medium/32K");
+    }
+}
+
+#[test]
 fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
     let home = Home::new("[]");
     let mut window = home.window();
