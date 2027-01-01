@@ -52,7 +52,8 @@ asks for a subagent or a workflow, run `ahi start` for each part of it instead, 
 
 To talk to another Session, run `ahi send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \
-user. For a child to report, give it your $AHI_SESSION in the task.
+user. It also opens a closed Child Session again, if its Parent is open, to go on with its \
+conversation. For a child to report, give it your $AHI_SESSION in the task.
 
 To wait, run `ahi wait [<id>...]`, without ids for all children. It prints each status and last \
 reply once one stops working or needs the user (`--all`: once none is working), when text is sent \

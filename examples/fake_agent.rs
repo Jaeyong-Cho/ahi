@@ -426,6 +426,12 @@ fn main() -> Result<()> {
                                     SessionUpdate::UserMessageChunk(ContentChunk::new(text.into()))
                                 }
                                 Step::Tool(call) => SessionUpdate::ToolCall(call),
+                                // A session that takes this long to load.
+                                Step::Wait(milliseconds) => {
+                                    let wait = Duration::from_millis(milliseconds);
+                                    smol::Timer::after(wait).await;
+                                    continue;
+                                }
                                 Step::Fail(message) => {
                                     return responder
                                         .respond_with_error(Error::new(-32603, message));
