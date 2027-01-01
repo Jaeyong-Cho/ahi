@@ -80,7 +80,7 @@ impl SpacesView {
         if self.shortcuts.overlay.is_some() {
             return self.overlay_key(&stroke.key, window, cx);
         }
-        // A click took the focus elsewhere.
+        // Something took the focus elsewhere.
         if self.shortcuts.prefix.armed() && !self.shortcuts.keys.is_focused(window) {
             self.shortcuts.reset();
         }
@@ -289,18 +289,11 @@ impl SpacesView {
         cx.notify();
     }
 
-    /// A click elsewhere is done with the overlay. What was clicked keeps the focus it takes.
-    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let held = window.focused(cx);
-        self.shortcuts.overlay = None;
-        // The click has yet to move the focus, and on a spot that takes none it never does.
-        cx.defer_in(window, move |this, window, cx| {
-            let now = window.focused(cx);
-            if now.is_none() || now == held {
-                this.focus_back(window, cx);
-            }
-        });
-        cx.notify();
+    /// A click elsewhere is done with the prefix and the overlay. The focus goes back ahead of
+    /// the click, so that what was clicked can take it, and a menu it opens can return it.
+    fn clicked_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts.prefix.disarm();
+        self.close_overlay(window, cx);
     }
 
     fn overlay_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -381,7 +374,7 @@ impl SpacesView {
                     .overflow_y_scroll()
                     .occlude()
                     .on_mouse_down_out(
-                        cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
+                        cx.listener(|this, _, window, cx| this.clicked_away(window, cx)),
                     )
                     .p_2()
                     .rounded(cx.theme().radius)
@@ -396,7 +389,16 @@ impl SpacesView {
         div()
             .absolute()
             .inset_0()
-            .child(div().track_focus(&self.shortcuts.keys))
+            .child(
+                div()
+                    .track_focus(&self.shortcuts.keys)
+                    // Of no size, so every click is outside it. The overlay sees to its own.
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        if this.shortcuts.overlay.is_none() {
+                            this.clicked_away(window, cx);
+                        }
+                    })),
+            )
             .children(panel)
     }
 }
