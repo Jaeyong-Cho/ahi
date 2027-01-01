@@ -4326,6 +4326,7 @@ fn a_session_stays_open_when_no_new_one_can_be_opened() {
     std::fs::remove_dir(home.0.path().join("project")).unwrap();
     window.client.send(Request::Clear { session });
     assert!(problem(&mut window).contains("project"));
+    std::fs::create_dir(home.0.path().join("project")).unwrap();
 
     std::fs::write(home.directory().join("config.toml"), "").unwrap();
     window.client.send(Request::Clear { session });

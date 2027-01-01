@@ -23,12 +23,18 @@ pub struct Token {
     pub query: String,
 }
 
-/// The command of ahi itself, which lists past conversations. An Agent's of the same name gives
-/// way to it.
+/// The command of ahi itself that lists past conversations.
 pub const RESUME: &str = "resume";
+
+/// The commands of ahi that open a new Session in place of this one. Both do the same.
+pub const CLEAR: &str = "clear";
+pub const NEW: &str = "new";
 
 /// The command of ahi that closes the Session.
 pub const EXIT: &str = "exit";
+
+/// The commands of ahi itself. An Agent's of the same name gives way to them.
+pub const OWN: [&str; 4] = [RESUME, CLEAR, NEW, EXIT];
 
 /// The most files the walk takes: an app started from Finder sits in `/`.
 const MOST_FILES: usize = 20_000;
