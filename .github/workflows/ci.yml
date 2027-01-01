@@ -1,7 +1,7 @@
 name: CI
 
 # The build takes up to 25 minutes, so it runs only for `release`. Run
-# `cargo test --release --locked` locally before merging into `develop`.
+# `scripts/test.sh` locally before merging into `develop`.
 # To release: raise the version in Cargo.toml on `develop`, then
 # `git push origin develop:release`.
 on:
