@@ -4,7 +4,7 @@
 use ahi::keys::Key;
 use ahi::language::tr;
 use ahi::protocol::{Closing, Request};
-use ahi::registry::{Space, SpaceId, Tab, space_name};
+use ahi::registry::{Space, SpaceId, Tab};
 use ahi::shortcuts::{Command, ListPress, Prefix, Press, list_press};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -129,10 +129,7 @@ impl SpacesView {
             return;
         }
         match command {
-            Command::NewSpace => match self.host() {
-                Some(_) => self.path.update(cx, |path, cx| path.focus(window, cx)),
-                None => self.choose_space(window, cx),
-            },
+            Command::NewSpace => self.new_space(window, cx),
             Command::NewTab => {
                 let Some(space) = self.current_space(cx) else {
                     return;
@@ -174,7 +171,7 @@ impl SpacesView {
             Command::ChooseSpace => {
                 let spaces = self.registry.read(cx).spaces();
                 let listed = spaces.iter().filter_map(|space| {
-                    let name = SharedString::from(space_name(&space.directory));
+                    let name = SharedString::from(space.name());
                     space.shown_tab().map(|tab| (name, tab, space))
                 });
                 let listed: Vec<(SharedString, Tab, &Space)> = listed.collect();

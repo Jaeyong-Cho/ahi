@@ -17,15 +17,12 @@ use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
-use ahi::registry::{
-    Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId, space_name,
-};
+use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
@@ -53,9 +50,6 @@ pub struct SpacesView {
     machines: Vec<Machine>,
     /// Whether the sidebar lists the machines under their heading.
     machines_open: bool,
-    /// Where the user types the directory of a new Space on another machine, as no folder picker
-    /// shows those of one.
-    path: Entity<InputState>,
     /// Detaches from the Server when dropped or taken, with what listens to it.
     attachment: Option<Attachment>,
     /// Reaching the Server. Dropped for one that another machine was chosen over.
@@ -80,7 +74,7 @@ pub struct SpacesView {
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
     shortcuts: Shortcuts,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 2],
 }
 
 /// What holds a window to a Server.
@@ -135,21 +129,10 @@ impl SpacesView {
                 });
             });
         });
-        let path = cx.new(|cx| InputState::new(window, cx));
-        let typed = cx.subscribe(&path, |this, path, event, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let typed = path.read(cx).value();
-                let directory = PathBuf::from(typed.trim());
-                if !directory.as_os_str().is_empty() {
-                    this.send(Request::AddSpace { directory });
-                }
-            }
-        });
         let mut this = Self {
             machine,
             machines,
             machines_open: config.machines_open,
-            path,
             attachment: None,
             attaching: None,
             registry,
@@ -165,7 +148,7 @@ impl SpacesView {
             front: HashMap::new(),
             collapsed: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
-            _subscriptions: [observed, activated, typed],
+            _subscriptions: [observed, activated],
         };
         this.attach(window, cx);
         this
@@ -219,8 +202,6 @@ impl SpacesView {
         self.front.clear();
         self.collapsed.clear();
         self.shortcuts.reset();
-        self.path
-            .update(cx, |path, cx| path.set_value("", window, cx));
         self.attach(window, cx);
         cx.notify();
     }
@@ -392,7 +373,7 @@ impl SpacesView {
             ),
             &Closing::Space(space) => {
                 let space = self.registry.read(cx).space(space);
-                let name = space.map(|s| space_name(&s.directory)).unwrap_or_default();
+                let name = space.map(Space::name).unwrap_or_default();
                 let title = tr(format!("Close {name}?"), format!("{name}을(를) 닫을까요?"));
                 (title, tr("Close Space", "Space 닫기"))
             }
@@ -448,12 +429,7 @@ impl SpacesView {
     /// Does what a change that the Server told of asks of the window.
     fn follow(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         match change {
-            Change::SpaceAdded { space, yours: true } => {
-                // Kept until now, to be mended when it names no directory.
-                self.path
-                    .update(cx, |path, cx| path.set_value("", window, cx));
-                self.show_space(space, window, cx)
-            }
+            Change::SpaceAdded { space, yours: true } => self.show_space(space, window, cx),
             Change::SessionOpened { session, yours } => {
                 // A command in the Terminal in front of the user opens one in its place.
                 let opened = self.registry.read(cx).session(session);
@@ -520,6 +496,16 @@ impl SpacesView {
         if !self.problems.contains(&problem) {
             self.problems.push(problem);
             cx.notify();
+        }
+    }
+
+    /// A new Space with a shell in the home directory of the Server. Where there are no Terminals,
+    /// the user picks its directory instead.
+    fn new_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if TERMINALS {
+            self.send(Request::NewSpace);
+        } else {
+            self.choose_space(window, cx);
         }
     }
 
@@ -696,24 +682,15 @@ impl SpacesView {
                     .child(heading(tr("Spaces", "Space")))
                     .children(space_rows)
             }))
-            .child(match self.host() {
-                Some(host) => v_flex()
-                    .gap_1()
-                    .child(div().text_xs().child(tr(
-                        format!("Add Space: a path on {host}"),
-                        format!("Space 추가: {host}의 경로"),
-                    )))
-                    .child(Input::new(&self.path).small().disabled(unattached))
-                    .into_any_element(),
-                None => Button::new("add-space")
+            .child(
+                Button::new("add-space")
                     .ghost()
                     .small()
                     .icon(IconName::FolderPlus)
                     .label(tr("Add Space", "Space 추가"))
                     .disabled(unattached)
-                    .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx)))
-                    .into_any_element(),
-            })
+                    .on_click(cx.listener(|this, _, window, cx| this.new_space(window, cx))),
+            )
             .children((!session_rows.is_empty()).then(|| {
                 v_flex()
                     .gap_1()
@@ -791,7 +768,7 @@ impl SpacesView {
 
     /// The Space at `index`, which shows [`Space::shown_tab`] of it when clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
-        let name: SharedString = space_name(&space.directory).into();
+        let name: SharedString = space.name().into();
         let latest = space.shown_tab();
         let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
@@ -819,7 +796,7 @@ impl SpacesView {
 
     /// The Sessions of `space`, each followed by its Children.
     fn session_rows(&self, space: &Space, cx: &Context<Self>) -> Vec<AnyElement> {
-        let name = space_name(&space.directory);
+        let name = space.name();
         let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
         // Rows deeper than this are below a collapsed Parent.
         let mut hidden_below = None;
@@ -879,7 +856,7 @@ impl SpacesView {
         space: &Space,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = space_name(&space.directory);
+        let name = space.name();
         let space = space.id;
         Button::new(("new-terminal", index))
             .ghost()
@@ -1163,6 +1140,7 @@ impl Render for SpacesView {
                 .into_any_element(),
         });
         let startable = TERMINALS || !self.agents.is_empty();
+        let hint = !self.connecting && startable;
         let empty: SharedString = match (self.connecting, startable) {
             (true, _) => match self.host() {
                 Some(host) => tr(
@@ -1172,11 +1150,18 @@ impl Render for SpacesView {
                 .into(),
                 None => tr("Connecting…", "연결하는 중…").into(),
             },
-            (false, true) => tr(
-                "Add a directory as a Space to start.",
-                "디렉터리를 Space로 추가해 시작하세요.",
-            )
-            .into(),
+            (false, true) => {
+                let chord = if cfg!(target_os = "macos") {
+                    "⌘N"
+                } else {
+                    "Ctrl+Shift+N"
+                };
+                tr(
+                    format!("Press {chord} to add a Space."),
+                    format!("{chord}을 눌러 Space를 추가하세요."),
+                )
+                .into()
+            }
             (false, false) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
         div()
@@ -1213,6 +1198,10 @@ impl Render for SpacesView {
                         this.child(
                             div()
                                 .p_4()
+                                // The hint on what to do is in the middle of the empty screen.
+                                .when(hint, |this| {
+                                    this.flex_1().flex().items_center().justify_center()
+                                })
                                 .text_color(cx.theme().muted_foreground)
                                 .child(empty),
                         )

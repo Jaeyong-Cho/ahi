@@ -278,6 +278,7 @@ async fn serve(
     for id in terminals {
         server.locate(id);
     }
+    server.follow_first_tabs();
     server.save();
     server.registry.disconnect();
     server.clients
@@ -366,6 +367,8 @@ impl Server {
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
         }
+        // Whatever it was may have changed a first tab, or where one is.
+        self.follow_first_tabs();
         true
     }
 
@@ -756,6 +759,7 @@ impl Server {
     }
 
     fn close_space(&mut self, space: SpaceId) {
+        self.registry.abandon_space(space);
         let Some(space) = self.registry.space(space) else {
             return;
         };
@@ -958,8 +962,21 @@ impl Server {
         self.broadcast(|window| Message::SpaceAdded {
             space: id,
             directory: space.directory.clone(),
+            home: space.home,
             yours: asker == Some(window),
         });
+    }
+
+    /// Tells the windows of the Spaces that are now elsewhere.
+    fn follow_first_tabs(&mut self) {
+        for id in self.registry.follow_first_tabs() {
+            let space = self.registry.space(id).expect("it moved");
+            self.broadcast(|_| Message::SpaceMoved {
+                space: id,
+                directory: space.directory.clone(),
+                home: space.home,
+            });
+        }
     }
 
     fn new_space(&mut self, client: ClientId) {

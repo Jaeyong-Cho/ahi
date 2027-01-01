@@ -9,11 +9,16 @@ record.
 
 ## Terminals
 
-On macOS and Linux, a newly added Space opens a terminal with your shell, and the `+` of a Space
-opens another. The terminals and conversations of a Space are tabs. A new tab, also one of an Agent
-from the `+` menu, starts where the tab that you last had in front in that Space now is. A shell
-goes on while the window is closed, until it exits, which closes its tab, or the Server stops.
-Windows has no terminals yet.
+On macOS and Linux, Add Space opens a new Space with your shell in your home directory, without
+asking for a folder: `cd` to where you work. Running `ahi` in a project directory opens the Space of
+that directory. The `+` of a Space opens another terminal. The terminals and conversations of a
+Space are tabs. A new tab, also one of an Agent from the `+` menu, starts where the tab that you last
+had in front in that Space now is. A shell goes on while the window is closed, until it exits, which
+closes its tab, or the Server stops. Windows has no terminals yet.
+
+A Space is named after the directory that its first tab is in, and `~` at home: `cd` there and the
+name follows. Running `ahi` in a directory goes to the oldest open Space that is now in it, and adds
+one when there is none.
 
 When the Server starts again, the tabs are as you left them, also after it was killed: in their
 order and with their names, each terminal with a new shell in the directory that the last one was
@@ -37,7 +42,7 @@ give it to the shell or the prompt.
 
 | Chord | After `Ctrl+A` | What it does |
 | --- | --- | --- |
-| `N` | | Adds a Space |
+| `N` | | Adds a Space: a shell in your home directory (on Windows, of a folder you pick) |
 | `T` | `c` | Opens a terminal in the Space (on Windows, a conversation) |
 | `W` | `x` | Closes the tab, with its shell and conversation, or the Child Session shown |
 | | `&` | Closes the Space: all its terminals and conversations |
@@ -130,9 +135,9 @@ ahi = "~/bin/ahi"         # where `ahi` is there, if it is not found by itself
 
 Sign in with a key, as the window asks for no password. ahi must be installed there: it is looked
 for on the `PATH` of a command that `ssh` runs, in `~/.local/bin` and in `/Applications`. The Agents
-are those of the `config.toml` on that computer, and a Space is added by typing its path there.
-Leaving a machine, or closing the window, leaves its Agents running. `ahi --connect <host>` starts
-attached to a host that the list may not have.
+are those of the `config.toml` on that computer, and Add Space opens a Space in the home directory
+there. Leaving a machine, or closing the window, leaves its Agents running. `ahi --connect <host>`
+starts attached to a host that the list may not have.
 
 ## Install
 
