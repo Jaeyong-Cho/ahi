@@ -37,9 +37,12 @@ impl Machine {
     /// The `ssh` that runs `ahi connect` there.
     pub fn ssh(&self) -> Command {
         let mut ssh = Command::new("ssh");
-        // No password is asked for, as there is nowhere to type it. `--`, so that no name of a
-        // host reads as an option of `ssh`.
-        ssh.args(["-T", "-o", "BatchMode=yes", "--", &self.host]);
+        // No password is asked for, as there is nowhere to type it.
+        ssh.args(["-T", "-o", "BatchMode=yes"]);
+        // Else a link that drops is noticed late or never: `ssh` ends after three unanswered.
+        ssh.args(["-o", "ServerAliveInterval=15", "-o", "ConnectTimeout=15"]);
+        // `--`, so that no name of a host reads as an option of `ssh`.
+        ssh.args(["--", &self.host]);
         ssh.arg(match &self.ahi {
             // Unquoted by the shell that reads it, so that `~` is the home there.
             Some(ahi) => format!("{ahi} connect"),
