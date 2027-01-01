@@ -13,11 +13,11 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
-use ahi::protocol::{Request, Snapshot, VERSION};
+use ahi::protocol::{ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
+use crate::agent_icon::agent_icon;
 use crate::session_view::SessionView;
 use crate::update_button::{restart, warning};
 
@@ -39,6 +40,8 @@ pub struct SpacesView {
     machine: Option<Machine>,
     /// Those that can be attached to beside this computer.
     machines: Vec<Machine>,
+    /// Whether the sidebar lists the machines under their heading.
+    machines_open: bool,
     /// Where the user types the directory of a new Space on another machine, as no folder picker
     /// shows those of one.
     path: Entity<InputState>,
@@ -50,8 +53,8 @@ pub struct SpacesView {
     registry: Entity<Registry>,
     /// To the Server.
     requests: Sender<Request>,
-    /// The names of those that the Server has. A new Space starts a Session of the first one.
-    agents: Vec<String>,
+    /// Those that the Server has. A new Space starts a Session of the first one.
+    agents: Vec<ListedAgent>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
     /// The Server, when it is of another version and so was not attached to.
@@ -125,6 +128,7 @@ impl SpacesView {
         let mut this = Self {
             machine,
             machines,
+            machines_open: config.machines_open,
             path,
             attachment: None,
             attaching: None,
@@ -142,6 +146,17 @@ impl SpacesView {
         };
         this.attach(window, cx);
         this
+    }
+
+    /// Lists the machines or not, and remembers the choice.
+    fn set_machines_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.machines_open = open;
+        if let Some(file) = crate::config_file()
+            && let Err(error) = config::save_machines_open(&file, open)
+        {
+            eprintln!("could not save {}: {error}", file.display());
+        }
+        cx.notify();
     }
 
     /// Leaves the Server for that of `machine`, and remembers the choice. The Agents go on where
@@ -391,7 +406,7 @@ impl SpacesView {
         };
         self.send(Request::OpenSession {
             directory: self.registry.read(cx).spaces()[space].directory.clone(),
-            agent: agent.clone(),
+            agent: agent.name.clone(),
         });
     }
 
@@ -454,7 +469,7 @@ impl SpacesView {
             })
     }
 
-    /// This computer and the others, when there are others.
+    /// This computer and the others, when there are others. Closed, only the heading.
     fn machine_list(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.machines.is_empty() && self.machine.is_none() {
             return None;
@@ -467,33 +482,54 @@ impl SpacesView {
         let machines = std::iter::once(None)
             .chain(unlisted.map(Some))
             .chain(self.machines.iter().map(Some));
-        let rows =
-            machines.enumerate().map(|(index, machine)| {
-                let name: SharedString = match machine {
-                    Some(machine) => machine.name.clone().into(),
-                    None => tr("This computer", "이 컴퓨터").into(),
-                };
-                let machine = machine.cloned();
-                Button::new(("machine", index))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .selected(machine == self.machine)
-                    .accessibility_label(name.clone())
-                    .child(div().w_full().truncate().child(name))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch(machine.clone(), window, cx)
-                    }))
-            });
-        Some(
-            v_flex()
-                .gap_1()
+        let open = self.machines_open;
+        let rows = machines.enumerate().map(|(index, machine)| {
+            let (icon, name): (_, SharedString) = match machine {
+                Some(machine) => (IconName::Server, machine.name.clone().into()),
+                None => (IconName::Laptop, tr("This computer", "이 컴퓨터").into()),
+            };
+            let machine = machine.cloned();
+            Button::new(("machine", index))
+                .ghost()
+                .small()
+                .w_full()
+                .selected(machine == self.machine)
+                .accessibility_label(name.clone())
                 .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Icon::new(icon))
+                        .child(div().min_w_0().truncate().child(name)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_machines_open(false, cx);
+                    this.switch(machine.clone(), window, cx)
+                }))
+        });
+        let (chevron, label) = if open {
+            (IconName::ChevronDown, tr("Collapse Machines", "머신 접기"))
+        } else {
+            (IconName::ChevronRight, tr("Expand Machines", "머신 펼치기"))
+        };
+        let heading = Button::new("machines")
+            .ghost()
+            .small()
+            .w_full()
+            .accessibility_label(label)
+            .child(
+                h_flex().w_full().gap_1().child(Icon::new(chevron)).child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(tr("Machines", "머신")),
-                )
-                .children(rows),
+                ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_machines_open(!open, cx)));
+        Some(
+            v_flex()
+                .gap_1()
+                .child(heading)
+                .when(open, |list| list.children(rows)),
         )
     }
 
@@ -576,12 +612,15 @@ impl SpacesView {
         let (view, agents) = (cx.entity(), self.agents.clone());
         button
             .dropdown_menu(move |menu, window, _| {
-                agents.iter().enumerate().fold(menu, |menu, (agent, name)| {
-                    let open = window.listener_for(&view, move |this, _, _, cx| {
-                        this.open_session(index, agent, cx)
-                    });
-                    menu.item(PopupMenuItem::new(name.clone()).on_click(open))
-                })
+                agents
+                    .iter()
+                    .enumerate()
+                    .fold(menu, |menu, (agent, listed)| {
+                        let open = window.listener_for(&view, move |this, _, _, cx| {
+                            this.open_session(index, agent, cx)
+                        });
+                        menu.item(PopupMenuItem::new(listed.name.clone()).on_click(open))
+                    })
             })
             .into_any_element()
     }
@@ -627,6 +666,9 @@ impl SpacesView {
     ) -> impl IntoElement + use<> {
         let id = session.id;
         let title = shown_title(session);
+        let agent = &session.agent;
+        let listed = self.agents.iter().find(|listed| listed.name == *agent);
+        let icon = listed.map(|listed| listed.icon).unwrap_or_default();
         let (status, color) = match status {
             Status::Working => (tr("working", "작업 중"), cx.theme().info),
             Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
@@ -637,12 +679,12 @@ impl SpacesView {
             .small()
             .w_full()
             .selected(self.selected == Some(id))
-            .accessibility_label(format!("{title}, {status}"))
+            .accessibility_label(format!("{title}, {agent}, {status}"))
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().size_2().flex_none().rounded_full().bg(color))
+                    .child(agent_icon(icon, cx))
                     .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(div().flex_none().text_xs().text_color(color).child(status)),
             )

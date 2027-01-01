@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ahi::config::{Agent, Config, Hint, save_language};
+use ahi::config::{Agent, AgentIcon, Config, Hint, save_language, save_machines_open};
 use ahi::language::Language;
 
 #[test]
@@ -62,6 +62,35 @@ fn saving_leaves_a_malformed_file_alone() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "language = ");
 }
 
+#[test]
+fn the_machines_are_closed_until_saved_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert!(!Config::load(&file).machines_open);
+
+    save_machines_open(&file, true).unwrap();
+    assert!(Config::load(&file).machines_open);
+    save_machines_open(&file, false).unwrap();
+
+    assert!(!Config::load(&file).machines_open);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\nmachines_open = false\n"
+    );
+}
+
+#[test]
+fn a_bad_machines_open_is_a_problem_and_closes_them() {
+    let config = load("machines_open = \"yes\"\n");
+
+    assert!(!config.machines_open);
+    let [problem] = &config.problems[..] else {
+        panic!("{:?}", config.problems);
+    };
+    assert!(problem.contains("machines_open"), "{problem}");
+}
+
 fn load(text: &str) -> Config {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
@@ -94,6 +123,7 @@ fn reads_the_agents_in_their_order() {
             args: vec!["--acp".into()],
             setup: None,
             login: None,
+            icon: AgentIcon::Bot,
         }
     );
     assert!(config.problems.is_empty());
@@ -133,6 +163,46 @@ fn a_default_agent_says_in_both_languages_how_to_set_it_up_and_sign_in() {
     };
     let command = "npx @agentclientprotocol/codex-acp cli login";
     assert!(en.contains(command) && ko.contains(command), "{en}\n{ko}");
+}
+
+fn icons(config: &Config) -> Vec<AgentIcon> {
+    config.agents.iter().map(|agent| agent.icon).collect()
+}
+
+#[test]
+fn an_agent_has_the_icon_that_the_file_gives_it_or_else_the_bot() {
+    let listed = load(
+        "[[agents]]\nname = \"a\"\ncommand = \"a\"\nicon = \"claude\"\n\
+         [[agents]]\nname = \"b\"\ncommand = \"b\"\nicon = \"codex\"\n\
+         [[agents]]\nname = \"c\"\ncommand = \"c\"\nicon = \"bot\"\n\
+         [[agents]]\nname = \"Claude Code\"\ncommand = \"claude\"\n",
+    );
+
+    assert_eq!(
+        icons(&listed),
+        [
+            AgentIcon::Claude,
+            AgentIcon::Codex,
+            AgentIcon::Bot,
+            AgentIcon::Bot
+        ]
+    );
+    assert!(listed.problems.is_empty(), "{:?}", listed.problems);
+    assert_eq!(icons(&load("")), [AgentIcon::Claude, AgentIcon::Codex]);
+}
+
+#[test]
+fn an_unknown_icon_is_a_problem_and_keeps_the_agent() {
+    for icon in ["\"gemini\"", "\"Claude\"", "1"] {
+        let config = load(&format!("{CODEX}icon = {icon}\n"));
+
+        assert_eq!(names(&config), ["Codex"], "{icon}");
+        assert_eq!(icons(&config), [AgentIcon::Bot], "{icon}");
+        let [problem] = &config.problems[..] else {
+            panic!("{icon}: {:?}", config.problems);
+        };
+        assert!(problem.contains("Codex: icon"), "{problem}");
+    }
 }
 
 #[test]
