@@ -30,14 +30,13 @@ use crate::conversation::{
     ToolStatus,
 };
 use crate::guidance::{Guidance, Need};
+use crate::language::tr;
 use crate::mcp;
 use crate::question::Question;
 use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
-
-const EXITED: &str = "the Agent process exited";
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -406,7 +405,7 @@ async fn run(
                     // Stdout closes before the exit is seen. A failed exit ends the connection
                     // meanwhile, with its status and what the Agent wrote to stderr.
                     smol::Timer::after(EXIT_WAIT).await;
-                    Err(Error::internal_error().data(EXITED))
+                    Err(Error::internal_error().data(exited()))
                 };
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
@@ -567,10 +566,18 @@ fn tool_content(content: Vec<ToolCallContent>) -> Vec<ToolContent> {
         .collect()
 }
 
+fn exited() -> String {
+    tr(
+        "The Agent process exited.",
+        "Agent 프로세스가 종료됐습니다.",
+    )
+    .to_owned()
+}
+
 /// The error without the JSON around it.
 fn describe(error: &Error) -> String {
     if is_incoming_transport_closed(error) {
-        return EXITED.to_owned();
+        return exited();
     }
     match error.data.as_ref().and_then(|data| data.as_str()) {
         Some(data) => data.to_owned(),

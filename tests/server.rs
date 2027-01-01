@@ -1539,3 +1539,18 @@ fn the_prompt_after_a_session_failed_to_load_loads_it_again() {
 
     assert_eq!(replied(&turn(&mut window, id, "three")), "back");
 }
+
+#[test]
+fn an_agent_that_exited_is_told_of_in_the_language_of_config_toml() {
+    let home = Home::new(r#"[{"exit": 0}]"#);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let items = turn(&mut window, id, "hi");
+
+    let why = "Agent 프로세스가 종료됐습니다.".into();
+    assert_eq!(items, [user("hi"), Item::Error(why)]);
+}
