@@ -41,6 +41,9 @@ pub struct Session {
     pub connection: Option<Connection>,
     /// `None` until the Agent has one.
     acp: Option<AcpSession>,
+    /// The model settings its Agent is to hold: the Agent Model Defaults it was opened with, until
+    /// the Agent confirms its own. Empty in a mirror.
+    settings: ModelDefaults,
     /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
     key: String,
     /// That of `parent`. Empty in a mirror.
@@ -205,6 +208,7 @@ impl Registry {
                 name: record.name,
                 connection: None,
                 acp: record.acp,
+                settings: record.settings,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
@@ -326,6 +330,7 @@ impl Registry {
             name: session.name,
             connection: None,
             acp: None,
+            settings: Vec::new(),
             key: String::new(),
             parent_key: None,
             created: 0,
@@ -363,6 +368,7 @@ impl Registry {
                     name: session.name.clone(),
                     agent: session.agent.clone(),
                     acp: session.acp.clone(),
+                    settings: session.settings.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
                     created: session.created,
@@ -377,7 +383,6 @@ impl Registry {
         problems
     }
 
-    /// Writes the new map before publishing it to subsequent opens.
     pub(crate) fn set_agent_defaults(
         &mut self,
         agent: &str,
@@ -428,9 +433,10 @@ impl Registry {
             return None;
         }
         let (directory, key) = (&session.directory, &session.key);
+        let settings = session.settings.clone();
         let (connection, events) = match &session.acp {
-            Some(acp) => connection::resume(agent, directory, key, &acp.id),
-            None => connection::connect(agent, directory, key, Vec::new()),
+            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
+            None => connection::connect(agent, directory, key, settings),
         };
         session.connection = Some(connection);
         Some(events)
@@ -494,7 +500,7 @@ impl Registry {
             .get(&agent.name)
             .cloned()
             .unwrap_or_default();
-        let (connection, events) = connection::connect(agent, &directory, &key, defaults);
+        let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
@@ -505,6 +511,7 @@ impl Registry {
             name,
             connection: Some(connection),
             acp: None,
+            settings: defaults,
             key,
             created: now,
             changed: now,
@@ -556,9 +563,16 @@ impl Registry {
                 session.acp = Some(acp.clone());
                 session.unsaved = true;
             }
+            Event::Settings(settings) => {
+                let confirmed = connection::values(settings);
+                if session.settings != confirmed {
+                    session.settings = confirmed;
+                    session.unsaved = true;
+                }
+            }
             // Not stored.
             Event::Commands(_)
-            | Event::Settings(_)
+            | Event::DefaultsRequested { .. }
             | Event::SettingFailed(_)
             | Event::DefaultsFeedback(_)
             | Event::DefaultsFailed(_)

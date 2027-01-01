@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
-use crate::connection::Event;
+use crate::connection::{self, Event};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
@@ -233,6 +233,9 @@ impl Server {
             }
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
+            Input::Agent(session, Event::DefaultsRequested { client, save }) => {
+                self.set_agent_defaults(client, session, save);
+            }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
@@ -301,12 +304,7 @@ impl Server {
                 let Some(s) = self.registry.session(session) else {
                     return;
                 };
-                if let Some(connection) = &s.connection
-                    && s.conversation
-                        .settings
-                        .iter()
-                        .any(|o| o.id == id && o.choices.iter().any(|(v, _)| v == &value))
-                {
+                if let Some(connection) = &s.connection {
                     connection.select(id, value);
                 } else {
                     let why = tr(
@@ -317,10 +315,10 @@ impl Server {
                 }
             }
             Request::SaveAgentDefaults { session } => {
-                self.set_agent_defaults(client, session, true)
+                self.change_agent_defaults(client, session, true)
             }
             Request::ClearAgentDefaults { session } => {
-                self.set_agent_defaults(client, session, false)
+                self.change_agent_defaults(client, session, false)
             }
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
@@ -361,6 +359,15 @@ impl Server {
         }
     }
 
+    /// Behind the selections that its Agent has yet to confirm, if it runs one.
+    fn change_agent_defaults(&mut self, client: ClientId, session: SessionId, save: bool) {
+        let open = self.registry.session(session);
+        match open.and_then(|open| open.connection.as_ref()) {
+            Some(connection) => connection.change_defaults(client, save),
+            None => self.set_agent_defaults(client, session, save),
+        }
+    }
+
     fn set_agent_defaults(&mut self, client: ClientId, session: SessionId, save: bool) {
         let Some(open) = self.registry.session(session) else {
             return;
@@ -374,28 +381,23 @@ impl Server {
             )
             .to_owned()
         } else {
-            let settings = save.then(|| {
-                confirmed
-                    .iter()
-                    .map(|o| (o.id.clone(), o.current.clone()))
-                    .collect()
-            });
+            let settings = save.then(|| connection::values(confirmed));
             match self.registry.set_agent_defaults(&agent, settings) {
                 Ok(()) if save => tr(
-                    format!("Defaults saved for {agent}."),
-                    format!("{agent}의 기본값을 저장했습니다."),
+                    format!("Agent Model Defaults saved for {agent}."),
+                    format!("{agent}의 Agent Model Defaults를 저장했습니다."),
                 ),
                 Ok(()) => tr(
-                    format!("Defaults cleared for {agent}."),
-                    format!("{agent}의 기본값을 해제했습니다."),
+                    format!("Agent Model Defaults cleared for {agent}."),
+                    format!("{agent}의 Agent Model Defaults를 해제했습니다."),
                 ),
                 Err(error) if save => tr(
-                    format!("Could not save defaults for {agent}. {error}"),
-                    format!("{agent}의 기본값을 저장하지 못했습니다. {error}"),
+                    format!("Could not save Agent Model Defaults for {agent}. {error}"),
+                    format!("{agent}의 Agent Model Defaults를 저장하지 못했습니다. {error}"),
                 ),
                 Err(error) => tr(
-                    format!("Could not clear defaults for {agent}. {error}"),
-                    format!("{agent}의 기본값을 해제하지 못했습니다. {error}"),
+                    format!("Could not clear Agent Model Defaults for {agent}. {error}"),
+                    format!("{agent}의 Agent Model Defaults를 해제하지 못했습니다. {error}"),
                 ),
             }
         };

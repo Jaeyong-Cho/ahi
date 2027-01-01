@@ -1692,7 +1692,7 @@ fn defaults_survive_a_restart_for_new_sessions_but_resume_uses_its_own_settings(
     window
         .client
         .send(Request::SaveAgentDefaults { session: source });
-    defaults_feedback(&mut window, source, "Defaults saved for Fake.");
+    defaults_feedback(&mut window, source, "Agent Model Defaults saved for Fake.");
 
     select_setting(&mut window, source, "effort", "Medium");
     select_setting(&mut window, source, "context_window_size", "64K");
@@ -1729,7 +1729,11 @@ fn defaults_survive_a_restart_for_new_sessions_but_resume_uses_its_own_settings(
     window
         .client
         .send(Request::ClearAgentDefaults { session: regular });
-    defaults_feedback(&mut window, regular, "Defaults cleared for Fake.");
+    defaults_feedback(
+        &mut window,
+        regular,
+        "Agent Model Defaults cleared for Fake.",
+    );
     assert_eq!(
         replied(&turn(&mut window, regular, "still running")),
         "b/High/128K"
@@ -1782,10 +1786,177 @@ fn a_failed_defaults_write_is_reported_and_keeps_the_previous_defaults() {
     assert_eq!(replied(&turn(&mut window, session, "first")), "b");
     select_setting(&mut window, session, "model", "a");
     window.client.send(Request::SaveAgentDefaults { session });
-    defaults_feedback(&mut window, session, "Could not save defaults for Fake.");
+    defaults_feedback(
+        &mut window,
+        session,
+        "Could not save Agent Model Defaults for Fake.",
+    );
     window.client.send(Request::ClearAgentDefaults { session });
-    defaults_feedback(&mut window, session, "Could not clear defaults for Fake.");
+    defaults_feedback(
+        &mut window,
+        session,
+        "Could not clear Agent Model Defaults for Fake.",
+    );
 
     let next = window.open_session(&home);
     assert_eq!(replied(&turn(&mut window, next, "first")), "b");
+}
+
+/// A Home whose stored Agent Model Defaults for the fake Agent are `settings`, as JSON pairs.
+fn home_with_defaults(scenario: &str, settings: &str) -> Home {
+    let home = Home::new(scenario);
+    std::fs::write(
+        home.directory().join("agent-model-defaults.json"),
+        format!(r#"{{"Fake":{settings}}}"#),
+    )
+    .unwrap();
+    home
+}
+
+#[test]
+fn a_reopened_session_keeps_a_setting_its_agent_forgot() {
+    let home = Home::new(r#"["status",{"load_session":[]},"model_settings"]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    turn(&mut window, session, "one");
+    select_setting(&mut window, session, "model", "b");
+    window.client.close();
+    home.stop();
+
+    let mut window = home.window();
+    let session = window.registry.latest().unwrap();
+
+    assert_eq!(replied(&turn(&mut window, session, "two")), "b/Medium/32K");
+    assert_eq!(
+        window.session(session).conversation.settings[0].current,
+        "b"
+    );
+}
+
+#[test]
+fn a_session_that_failed_before_it_had_an_acp_session_keeps_its_defaults() {
+    let home = home_with_defaults(r#"["status","model"]"#, r#"[["model","b"]]"#);
+    std::fs::write(
+        home.directory().join("config.toml"),
+        "[[agents]]\nname = \"Fake\"\ncommand = \"ahi-no-such-agent\"\n",
+    )
+    .unwrap();
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| {
+        matches!(s.conversation.items().last(), Some(Item::Guidance(_)))
+    });
+
+    home.play(r#"["status","model"]"#);
+
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b");
+}
+
+#[test]
+fn a_default_that_is_valid_only_after_a_later_one_is_applied() {
+    let home = home_with_defaults(
+        r#"["status","model_settings"]"#,
+        r#"[["model","b"],["context_window_size","128K"],["effort","High"]]"#,
+    );
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/128K");
+    let failures = &window.session(session).conversation.default_failures;
+    assert_eq!(failures, &Vec::<String>::new());
+}
+
+#[test]
+fn a_default_that_a_later_one_reset_is_reported() {
+    let home = home_with_defaults(
+        r#"["status","model_settings"]"#,
+        r#"[["model","b"],["context_window_size","64K"],["effort","High"]]"#,
+    );
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/32K");
+    let failures = &window.session(session).conversation.default_failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].starts_with("context_window_size = 64K"));
+}
+
+#[test]
+fn a_save_waits_for_the_selection_before_it() {
+    let home = Home::new(r#"["status","model",{"slow_select":500}]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+
+    window.client.send(Request::Select {
+        session,
+        id: "model".into(),
+        value: "b".into(),
+    });
+    window.client.send(Request::SaveAgentDefaults { session });
+    window.until(session, |s| s.conversation.defaults_feedback.is_some());
+
+    let next = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, next, "first")), "b");
+}
+
+#[test]
+fn a_selection_that_the_one_before_it_withdrew_is_not_sent() {
+    let home = Home::new(r#"["status","model_settings",{"slow_select":300}]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+    select_setting(&mut window, session, "model", "b");
+
+    for (id, value) in [("model", "a"), ("effort", "High")] {
+        window.client.send(Request::Select {
+            session,
+            id: id.into(),
+            value: value.into(),
+        });
+    }
+
+    assert_eq!(
+        replied(&turn(&mut window, session, "first")),
+        "a/Medium/32K"
+    );
+    assert!(window.session(session).conversation.setting_error.is_some());
+}
+
+#[test]
+fn a_boolean_model_setting_is_selected_saved_and_restored() {
+    let home = Home::new(r#"["status","toggle",{"load_session":[]},"model_settings"]"#);
+    let mut window = home.window();
+    let source = window.open_session(&home);
+    window.until(source, |s| !s.conversation.settings.is_empty());
+    assert!(
+        window
+            .session(source)
+            .conversation
+            .settings
+            .iter()
+            .any(|o| o.id == "fast" && o.current == "false"),
+        "{:?}",
+        window.session(source).conversation.settings
+    );
+    turn(&mut window, source, "one");
+    select_setting(&mut window, source, "fast", "true");
+    window
+        .client
+        .send(Request::SaveAgentDefaults { session: source });
+    window.until(source, |s| s.conversation.defaults_feedback.is_some());
+    window.client.close();
+    home.stop();
+
+    let mut window = home.window();
+    let source = window.registry.latest().unwrap();
+    assert_eq!(
+        replied(&turn(&mut window, source, "two")),
+        "a/Medium/32K/fast"
+    );
+    let next = window.open_session(&home);
+    assert_eq!(
+        replied(&turn(&mut window, next, "first")),
+        "a/Medium/32K/fast"
+    );
 }

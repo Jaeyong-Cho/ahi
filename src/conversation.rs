@@ -269,6 +269,7 @@ impl Conversation {
             Event::SettingFailed(error) => self.setting_error = Some(error),
             Event::DefaultsFeedback(message) => self.defaults_feedback = Some(message),
             Event::DefaultsFailed(failures) => self.default_failures = failures,
+            Event::DefaultsRequested { .. } => {}
             Event::Usage { context, cost } => {
                 self.context = context;
                 self.cost = cost;

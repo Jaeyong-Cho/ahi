@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,18 +11,19 @@ use std::time::Duration;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock, EnvVariable,
-    ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
-    QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory as Category, SessionConfigSelectOptions, SessionConfigValueId,
-    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
-    SystemPrompt, TokenUsageCapabilities, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
+    BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
+    ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
+    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    PromptRequest, QuotaPool, QuotaStatusRequest, QuotaStatusUpdateNotification,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory as Category, SessionConfigOptionValue,
+    SessionConfigOptionsCapabilities, SessionConfigSelectOptions, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason, SystemPrompt, TokenUsageCapabilities,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
+    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcRequest, Responder, V1,
     is_incoming_transport_closed,
 };
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,12 @@ pub enum Event {
     SettingFailed(String),
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
+    /// The Agent confirmed every selection asked for before `client` asked to save its settings as
+    /// Agent Model Defaults, or to clear those. For the Server alone.
+    DefaultsRequested {
+        client: u64,
+        save: bool,
+    },
     Usage {
         context: Option<(u64, u64)>,
         cost: Option<String>,
@@ -132,12 +139,16 @@ pub struct Command {
     pub description: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setting {
     pub id: String,
     pub name: String,
     pub current: String,
     pub choices: Vec<(String, String)>,
+    /// Whether it picks the model.
+    pub model: bool,
+    /// Whether it is on or off, as the values `true` and `false`.
+    pub toggle: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tokens {
@@ -170,89 +181,199 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
             ) {
                 return None;
             }
-            let SessionConfigKind::Select(select) = o.kind else {
-                return None;
-            };
-            let values = match select.options {
-                SessionConfigSelectOptions::Ungrouped(v) => v,
-                SessionConfigSelectOptions::Grouped(groups) => {
-                    groups.into_iter().flat_map(|g| g.options).collect()
+            let model = matches!(o.category, Some(Category::Model)) || &*o.id.0 == "model";
+            let (current, choices, toggle) = match o.kind {
+                SessionConfigKind::Select(select) => {
+                    let values = match select.options {
+                        SessionConfigSelectOptions::Ungrouped(v) => v,
+                        SessionConfigSelectOptions::Grouped(groups) => {
+                            groups.into_iter().flat_map(|g| g.options).collect()
+                        }
+                        _ => return None,
+                    };
+                    let choices = values
+                        .into_iter()
+                        .map(|v| (v.value.to_string(), v.name))
+                        .collect();
+                    (select.current_value.to_string(), choices, false)
+                }
+                SessionConfigKind::Boolean(boolean) => {
+                    let choices = vec![
+                        ("true".to_owned(), tr("On", "켜기").to_owned()),
+                        ("false".to_owned(), tr("Off", "끄기").to_owned()),
+                    ];
+                    (boolean.current_value.to_string(), choices, true)
                 }
                 _ => return None,
             };
             Some(Setting {
                 id: o.id.to_string(),
                 name: o.name,
-                current: select.current_value.to_string(),
-                choices: values
-                    .into_iter()
-                    .map(|v| (v.value.to_string(), v.name))
-                    .collect(),
+                current,
+                choices,
+                model,
+                toggle,
             })
         })
         .collect()
 }
 
+/// The settings as their ids and current values, which is how they are stored.
+pub(crate) fn values(settings: &[Setting]) -> ModelDefaults {
+    let pairs = settings.iter().map(|s| (s.id.clone(), s.current.clone()));
+    pairs.collect()
+}
+
+/// The model settings the Agent last offered. Only what handles its messages changes them, so that
+/// they follow the order of those.
+#[derive(Clone)]
+struct Offered {
+    offer: Arc<Mutex<Offer>>,
+    events: Sender<Event>,
+}
+
+struct Offer {
+    /// `None` until the Agent offers any.
+    settings: Option<Vec<Setting>>,
+    /// Whether the session still starts, and so nothing is told of it.
+    held: bool,
+}
+
+impl Offered {
+    fn new(events: Sender<Event>) -> Self {
+        let offer = Offer {
+            settings: None,
+            held: true,
+        };
+        Self {
+            offer: Arc::new(Mutex::new(offer)),
+            events,
+        }
+    }
+
+    fn get(&self) -> Vec<Setting> {
+        let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.settings.clone().unwrap_or_default()
+    }
+
+    fn set(&self, options: Vec<SessionConfigOption>) {
+        let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.settings = Some(model_settings(options));
+        self.tell(&offer);
+    }
+
+    fn release(&self) {
+        let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.held = false;
+        self.tell(&offer);
+    }
+
+    /// Sent under the lock, so that no older settings are told after newer ones.
+    fn tell(&self, offer: &Offer) {
+        if let (false, Some(settings)) = (offer.held, &offer.settings) {
+            let _ = self.events.try_send(Event::Settings(settings.clone()));
+        }
+    }
+}
+
+/// Sends `request`, and runs `then` on its response before any later message of the Agent is
+/// handled.
+async fn in_order<R: JsonRpcRequest>(
+    connection: &ConnectionTo<Peer>,
+    request: R,
+    then: impl FnOnce(&R::Response) + Send + 'static,
+) -> Result<R::Response, Error> {
+    let (answer, answered) = channel::bounded(1);
+    connection
+        .prepare_request(request)
+        .on_receiving_result(async move |result| {
+            if let Ok(response) = &result {
+                then(response);
+            }
+            let _ = answer.try_send(result);
+            Ok(())
+        })?;
+    answered.recv().await.map_err(Error::into_internal_error)?
+}
+
+/// Asks the Agent for `value`, if it offers it at this moment.
 async fn select(
     connection: &ConnectionTo<Peer>,
     session: &SessionId,
+    offered: &Offered,
     id: &str,
     value: &str,
-) -> Result<Vec<Setting>, Error> {
-    let request = SetSessionConfigOptionRequest::new(
-        session.clone(),
-        id.to_owned(),
-        SessionConfigValueId::new(value.to_owned()),
-    );
-    let response = connection.send_request(request).block_task().await?;
-    Ok(model_settings(response.config_options))
+) -> Result<(), Error> {
+    let settings = offered.get();
+    let setting = settings
+        .iter()
+        .find(|s| s.id == id && s.choices.iter().any(|(v, _)| v == value));
+    let Some(setting) = setting else {
+        return Err(Error::invalid_params().data(tr(
+            "This setting or value is no longer available.",
+            "이 설정 또는 값은 더 이상 사용할 수 없습니다.",
+        )));
+    };
+    let value = if setting.toggle {
+        SessionConfigOptionValue::boolean(value == "true")
+    } else {
+        SessionConfigOptionValue::value_id(value.to_owned())
+    };
+    let request = SetSessionConfigOptionRequest::new(session.clone(), id.to_owned(), value);
+    let offered = offered.clone();
+    in_order(connection, request, move |response| {
+        offered.set(response.config_options.clone());
+    })
+    .await?;
+    Ok(())
 }
 
-async fn apply_defaults(
+/// Brings the session to the `wanted` settings, and returns those it does not hold in the end. One
+/// setting can reset another, or offer what it lacked, so it goes on until nothing changes.
+async fn apply_settings(
     connection: &ConnectionTo<Peer>,
     session: &SessionId,
-    options: Vec<SessionConfigOption>,
-    mut defaults: ModelDefaults,
-) -> (Vec<Setting>, Vec<String>) {
-    defaults.sort_by_key(|(id, _)| {
-        id != "model"
-            && !options.iter().any(|option| {
-                &*option.id.0 == id && matches!(option.category, Some(Category::Model))
-            })
-    });
-    let mut settings = model_settings(options);
-    let mut failures = Vec::new();
-    for (id, value) in defaults {
-        let choice = settings.iter().find(|option| option.id == id);
-        let reason = match choice {
-            Some(option) if option.choices.iter().any(|(v, _)| v == &value) => {
-                if option.current == value {
-                    continue;
-                }
-                match select(connection, session, &id, &value).await {
-                    Ok(updated) => {
-                        settings = updated;
-                        if settings.iter().any(|o| o.id == id && o.current == value) {
-                            continue;
-                        }
-                        tr(
-                            "The Agent did not confirm this value.",
-                            "Agent가 이 값을 확인하지 않았습니다.",
-                        )
-                        .to_owned()
-                    }
-                    Err(error) => describe(&error),
-                }
+    offered: &Offered,
+    mut wanted: ModelDefaults,
+) -> Result<Vec<String>, Error> {
+    let first = offered.get();
+    wanted.sort_by_key(|(id, _)| !first.iter().any(|s| &s.id == id && s.model));
+    let mut reasons = HashMap::new();
+    for _ in 0..=wanted.len() {
+        let before = offered.get();
+        for (id, value) in &wanted {
+            if offered
+                .get()
+                .iter()
+                .any(|s| &s.id == id && &s.current == value)
+            {
+                continue;
             }
-            _ => tr(
-                "This setting or value is no longer available.",
-                "이 설정 또는 값은 더 이상 사용할 수 없습니다.",
-            )
-            .to_owned(),
-        };
-        failures.push(format!("{id} = {value}. {reason}"));
+            match select(connection, session, offered, id, value).await {
+                Ok(()) => reasons.remove(id),
+                Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                Err(error) => reasons.insert(id.clone(), describe(&error)),
+            };
+        }
+        if offered.get() == before {
+            break;
+        }
     }
-    (settings, failures)
+    let held = values(&offered.get());
+    wanted.retain(|setting| !held.contains(setting));
+    Ok(wanted
+        .into_iter()
+        .map(|(id, value)| {
+            let reason = reasons.remove(&id).unwrap_or_else(|| {
+                tr(
+                    "The Agent did not confirm this value.",
+                    "Agent가 이 값을 확인하지 않았습니다.",
+                )
+                .to_owned()
+            });
+            format!("{id} = {value}. {reason}")
+        })
+        .collect())
 }
 
 fn quota(pools: Vec<QuotaPool>) -> Event {
@@ -273,11 +394,17 @@ fn quota(pools: Vec<QuotaPool>) -> Event {
 enum Operation {
     Prompt(String),
     Select(String, String),
+    /// [`Connection::change_defaults`] behind a selection.
+    ChangeDefaults {
+        client: u64,
+        save: bool,
+    },
 }
 
+/// How the ACP session comes to be, and the model settings to bring it to.
 enum Startup {
     New(ModelDefaults),
-    Resume(String),
+    Resume(String, ModelDefaults),
 }
 
 /// The ends that the thread of a Connection holds.
@@ -286,6 +413,8 @@ struct Channels {
     cancels: Receiver<()>,
     events: Sender<Event>,
     permissions: Permissions,
+    /// How many selections are not through yet.
+    selecting: Arc<AtomicUsize>,
 }
 
 /// A running Agent. Dropping it kills the process.
@@ -296,6 +425,7 @@ pub struct Connection {
     stale_cancels: Receiver<()>,
     events: Sender<Event>,
     permissions: Permissions,
+    selecting: Arc<AtomicUsize>,
     /// Closing the channel stops the thread.
     running: Option<(Sender<()>, JoinHandle<()>)>,
 }
@@ -314,7 +444,23 @@ impl Connection {
         let _ = self.prompts.try_send(Operation::Prompt(text));
     }
     pub fn select(&self, id: String, value: String) {
+        self.selecting.fetch_add(1, Ordering::SeqCst);
         let _ = self.prompts.try_send(Operation::Select(id, value));
+    }
+
+    /// Has [`Event::DefaultsRequested`] follow what the selections before it came to. Without any
+    /// it follows at once, and does not wait for a turn to end.
+    pub(crate) fn change_defaults(&self, client: u64, save: bool) {
+        let queued = self.selecting.load(Ordering::SeqCst) > 0
+            && self
+                .prompts
+                .try_send(Operation::ChangeDefaults { client, save })
+                .is_ok();
+        if !queued {
+            let _ = self
+                .events
+                .try_send(Event::DefaultsRequested { client, save });
+        }
     }
 
     /// Gives the Agent the user's choice for the request of `id`. Nothing happens if it no longer
@@ -360,14 +506,17 @@ pub fn connect(
 }
 
 /// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
-/// history it replays is not passed on: whoever resumes has it already.
+/// history it replays is not passed on: whoever resumes has it already. The session is brought back
+/// to `settings`.
 pub fn resume(
     agent: &Agent,
     directory: &Path,
     id: &str,
     session: &str,
+    settings: ModelDefaults,
 ) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, id, Startup::Resume(session.to_owned()))
+    let startup = Startup::Resume(session.to_owned(), settings);
+    spawn(agent, directory, id, startup)
 }
 
 fn spawn(
@@ -392,11 +541,13 @@ fn spawn(
     let directory = directory.to_owned();
     let servers = mcp_servers(id);
     let permissions = Permissions::default();
+    let selecting = Arc::new(AtomicUsize::new(0));
     let channels = Channels {
         prompts: queued,
         cancels: cancelled,
         events: events.clone(),
         permissions: permissions.clone(),
+        selecting: selecting.clone(),
     };
     let agent = agent.clone();
     let thread = thread::spawn(move || {
@@ -421,8 +572,16 @@ fn spawn(
             }
             report(&channels.events, &agent, describe(&error), need);
             // No other Agent can go on with its session, so each prompt fails the same way.
-            while loads == Some(false) && channels.prompts.recv().await.is_ok() {
-                report(&channels.events, &agent, describe(&error), need);
+            while loads == Some(false)
+                && let Ok(operation) = channels.prompts.recv().await
+            {
+                match operation {
+                    Operation::ChangeDefaults { client, save } => {
+                        let event = Event::DefaultsRequested { client, save };
+                        let _ = channels.events.try_send(event);
+                    }
+                    _ => report(&channels.events, &agent, describe(&error), need),
+                }
             }
         };
         smol::block_on(smol::future::or(work, async {
@@ -435,6 +594,7 @@ fn spawn(
         stale_cancels,
         events,
         permissions,
+        selecting,
         running: Some((stop, thread)),
     };
     (connection, received)
@@ -452,15 +612,17 @@ async fn run(
         cancels,
         events,
         permissions,
+        selecting,
     } = channels;
     // The names of the skills, from each list of commands.
     let (listed, lists) = channel::unbounded();
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
-    if let Startup::Resume(id) = &startup {
+    if let Startup::Resume(id, _) = &startup {
         let _ = active.set(SessionId::new(id.clone()));
     }
+    let offered = Offered::new(events.clone());
     Client
         .v1()
         .name("ahi")
@@ -479,6 +641,7 @@ async fn run(
                 let events = events.clone();
                 let replaying = replaying.clone();
                 let active = active.clone();
+                let offered = offered.clone();
                 async move |notification: SessionNotification, _| {
                     if active
                         .get()
@@ -505,7 +668,8 @@ async fn run(
                     }
                     let event = match notification.update {
                         SessionUpdate::ConfigOptionUpdate(u) => {
-                            Some(Event::Settings(model_settings(u.config_options)))
+                            offered.set(u.config_options);
+                            None
                         }
                         SessionUpdate::TokenUsage(u) => {
                             let t = u.usage;
@@ -612,6 +776,10 @@ async fn run(
                     InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                         ClientCapabilities::new().session(
                             ClientSessionCapabilities::new()
+                                .config_options(
+                                    SessionConfigOptionsCapabilities::new()
+                                        .boolean(BooleanConfigOptionCapabilities::new()),
+                                )
                                 .token_usage(TokenUsageCapabilities::new()),
                         ),
                     ),
@@ -626,33 +794,37 @@ async fn run(
                     .agent_info
                     .is_some_and(|info| info.name == CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let (session, options, defaults) = match startup {
-                Startup::New(defaults) => {
-                    let result = connection
-                        .send_request(
-                            NewSessionRequest::new(directory)
-                                .mcp_servers(servers)
-                                .system_prompt(system_prompt),
-                        )
-                        .block_task()
-                        .await?;
-                    (result.session_id, result.config_options, defaults)
+            let (session, wanted) = match startup {
+                Startup::New(wanted) => {
+                    let request = NewSessionRequest::new(directory)
+                        .mcp_servers(servers)
+                        .system_prompt(system_prompt);
+                    let offered = offered.clone();
+                    let result = in_order(&connection, request, move |response| {
+                        if let Some(options) = &response.config_options {
+                            offered.set(options.clone());
+                        }
+                    })
+                    .await?;
+                    (result.session_id, wanted)
                 }
-                Startup::Resume(id) => {
+                Startup::Resume(id, wanted) => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
-                    let result = connection
-                        .send_request(
-                            LoadSessionRequest::new(id.clone(), directory)
-                                .mcp_servers(servers)
-                                .system_prompt(system_prompt),
-                        )
-                        .block_task()
-                        .await?;
+                    let request = LoadSessionRequest::new(id.clone(), directory)
+                        .mcp_servers(servers)
+                        .system_prompt(system_prompt);
+                    let offered = offered.clone();
+                    in_order(&connection, request, move |response| {
+                        if let Some(options) = &response.config_options {
+                            offered.set(options.clone());
+                        }
+                    })
+                    .await?;
                     replaying.store(false, Ordering::Relaxed);
-                    (id, result.config_options, Vec::new())
+                    (id, wanted)
                 }
             };
             let _ = active.set(session.clone());
@@ -661,21 +833,12 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
-            if defaults.is_empty() {
-                if let Some(options) = options {
-                    let _ = events.try_send(Event::Settings(model_settings(options)));
-                }
+            if wanted.is_empty() {
+                offered.release();
             } else {
-                let has_options = options.is_some();
-                let (settings, failures) =
-                    apply_defaults(&connection, &session, options.unwrap_or_default(), defaults)
-                        .await;
-                if has_options {
-                    let _ = events.try_send(Event::Settings(settings));
-                }
-                if !failures.is_empty() {
-                    let _ = events.try_send(Event::DefaultsFailed(failures));
-                }
+                let failures = apply_settings(&connection, &session, &offered, wanted).await?;
+                offered.release();
+                let _ = events.try_send(Event::DefaultsFailed(failures));
             }
             if initialized.agent_capabilities.quota.is_some() {
                 let agent = connection.clone();
@@ -712,11 +875,15 @@ async fn run(
                 let text = match text {
                     Operation::Prompt(text) => skills.as_sent(text).await,
                     Operation::Select(id, value) => {
-                        let event = match select(&connection, &session, &id, &value).await {
-                            Ok(settings) => Event::Settings(settings),
-                            Err(e) => Event::SettingFailed(describe(&e)),
-                        };
-                        let _ = events.try_send(event);
+                        if let Err(e) = select(&connection, &session, &offered, &id, &value).await {
+                            let _ = events.try_send(Event::SettingFailed(describe(&e)));
+                        }
+                        // After what it came to is sent, for `change_defaults` to follow it.
+                        selecting.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    Operation::ChangeDefaults { client, save } => {
+                        let _ = events.try_send(Event::DefaultsRequested { client, save });
                         continue;
                     }
                 };

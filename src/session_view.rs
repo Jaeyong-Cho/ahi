@@ -437,11 +437,17 @@ fn status_line(
         .settings
         .iter()
         .map(|s| {
-            s.choices
+            let current = s
+                .choices
                 .iter()
                 .find(|(v, _)| v == &s.current)
                 .map(|(_, n)| n.as_str())
-                .unwrap_or(&s.current)
+                .unwrap_or(&s.current);
+            if s.toggle {
+                format!("{}: {current}", s.name)
+            } else {
+                current.to_owned()
+            }
         })
         .collect::<Vec<_>>()
         .join(" · ");
@@ -511,8 +517,8 @@ fn status_line(
     if !c.default_failures.is_empty() {
         line = line
             .child(tr(
-                "Some Agent defaults could not be applied.",
-                "일부 Agent 기본값을 적용하지 못했습니다.",
+                "Some Agent Model Defaults or Session settings could not be applied.",
+                "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
             ))
             .child(
                 v_flex()
@@ -607,7 +613,10 @@ fn model_settings(
             Button::new("save-agent-defaults")
                 .ghost()
                 .xsmall()
-                .label(tr("Save as Agent defaults", "Agent 기본값으로 저장"))
+                .label(tr(
+                    "Save as Agent Model Defaults",
+                    "Agent Model Defaults로 저장",
+                ))
                 .disabled(c.settings.is_empty())
                 .on_click(cx.listener(|this, _, _, _| {
                     let _ = this
@@ -619,7 +628,10 @@ fn model_settings(
             Button::new("clear-agent-defaults")
                 .ghost()
                 .xsmall()
-                .label(tr("Clear Agent defaults", "Agent 기본값 해제"))
+                .label(tr(
+                    "Clear Agent Model Defaults",
+                    "Agent Model Defaults 해제",
+                ))
                 .on_click(cx.listener(|this, _, _, _| {
                     let _ = this
                         .requests
