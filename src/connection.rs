@@ -33,7 +33,7 @@ use crate::conversation::{
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
 use crate::mcp;
-use crate::protocol::Letter;
+use crate::protocol::{Letter, Split};
 use crate::question::Question;
 use crate::store::AcpSession;
 
@@ -423,9 +423,11 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
-            // The name the Agent takes for each skill, by the name it is shown by.
-            let mut skills = HashMap::new();
-            let mut first = true;
+            let mut skills = Skills {
+                lists,
+                sent: HashMap::new(),
+                first: true,
+            };
             loop {
                 let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
                 // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
@@ -439,22 +441,7 @@ async fn run(
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
                 };
-                // The first prompt may be here before the commands it names one of.
-                let names_command = Letter::split(&text).1.starts_with('/');
-                if std::mem::take(&mut first) && names_command && lists.is_empty() {
-                    let list = async { lists.recv().await.ok() };
-                    let late = async {
-                        smol::Timer::after(LIST_WAIT).await;
-                        None
-                    };
-                    if let Some(list) = smol::future::or(list, late).await {
-                        skills = list;
-                    }
-                }
-                while let Ok(list) = lists.try_recv() {
-                    skills = list;
-                }
-                let text = as_sent(text, &skills);
+                let text = skills.as_sent(text).await;
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task();
@@ -512,17 +499,48 @@ fn name_skills(commands: &mut [Command]) -> HashMap<String, String> {
     skills
 }
 
-/// The prompt `text` as the Agent takes it: one that runs a skill, or delivers a letter that
-/// does, names it by its own name.
-fn as_sent(text: String, skills: &HashMap<String, String>) -> String {
-    let (head, body, tail) = Letter::split(&text);
-    let Some(rest) = body.strip_prefix('/') else {
-        return text;
-    };
-    let (name, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
-    match skills.get(name) {
-        Some(sent) => format!("{head}{sent}{rest}{tail}"),
-        None => text,
+/// The skills of an Agent, as its lists of commands name them.
+struct Skills {
+    /// What [`name_skills`] returned for each list.
+    lists: Receiver<HashMap<String, String>>,
+    /// That of the last list taken.
+    sent: HashMap<String, String>,
+    /// Whether no prompt was sent yet.
+    first: bool,
+}
+
+impl Skills {
+    /// The prompt `text` as the Agent takes it: one that runs a skill, or delivers a letter that
+    /// does, names it by its own name.
+    async fn as_sent(&mut self, text: String) -> String {
+        let Split {
+            head,
+            text: body,
+            tail,
+        } = Letter::split(&text);
+        let command = body.strip_prefix('/');
+        // The first prompt may be here before the commands it names one of.
+        if std::mem::take(&mut self.first) && command.is_some() && self.lists.is_empty() {
+            let list = async { self.lists.recv().await.ok() };
+            let late = async {
+                smol::Timer::after(LIST_WAIT).await;
+                None
+            };
+            if let Some(list) = smol::future::or(list, late).await {
+                self.sent = list;
+            }
+        }
+        while let Ok(list) = self.lists.try_recv() {
+            self.sent = list;
+        }
+        let Some(rest) = command else {
+            return text;
+        };
+        let (name, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        match self.sent.get(name) {
+            Some(sent) => format!("{head}{sent}{rest}{tail}"),
+            None => text,
+        }
     }
 }
 

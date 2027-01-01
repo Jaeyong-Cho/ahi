@@ -31,6 +31,9 @@ use smol::channel::{self, Receiver, Sender};
 use crate::session_view::SessionView;
 use crate::update_button::{restart, warning};
 
+/// Which of `agents` a Session starts with when the user is not asked.
+const FIRST_AGENT: usize = 0;
+
 pub struct SpacesView {
     /// The machine of the Server. `None` is this computer.
     machine: Option<Machine>,
@@ -309,7 +312,7 @@ impl SpacesView {
         let found = spaces.iter().position(|s| s.directory == directory);
         match found.map(|space| (space, spaces[space].sessions.last().map(|s| s.id))) {
             Some((_, Some(id))) => self.select(id, window, cx),
-            Some((space, None)) => self.open_session(space, 0, cx),
+            Some((space, None)) => self.open_session(space, FIRST_AGENT, cx),
             // Comes back here once the Server has it.
             None => self.send(Request::AddSpace { directory }),
         }
@@ -565,7 +568,9 @@ impl SpacesView {
             .tooltip(tr("New Session", "새 Session"));
         if self.agents.len() < 2 {
             return button
-                .on_click(cx.listener(move |this, _, _, cx| this.open_session(index, 0, cx)))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.open_session(index, FIRST_AGENT, cx)),
+                )
                 .into_any_element();
         }
         let (view, agents) = (cx.entity(), self.agents.clone());

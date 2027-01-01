@@ -182,6 +182,14 @@ pub struct Letter {
 const LETTER_OPEN: &str = "<ahi from=\"";
 const LETTER_CLOSE: &str = "</ahi>";
 
+/// A prompt in three: what [`Letter::wrapped`] put before the text, the text, and what it put
+/// after. A prompt that delivers no letter is all text.
+pub(crate) struct Split<'a> {
+    pub head: &'a str,
+    pub text: &'a str,
+    pub tail: &'a str,
+}
+
 impl Letter {
     /// The prompt that delivers it, which tells the Agent who says it. `title` is that of the
     /// sender.
@@ -194,17 +202,20 @@ impl Letter {
         format!("{LETTER_OPEN}{from} {title}\">{text}{LETTER_CLOSE}")
     }
 
-    /// `prompt` in three: what [`Self::wrapped`] put before the text, the text, and what it put
-    /// after. A prompt that delivers no letter is all text.
-    pub(crate) fn split(prompt: &str) -> (&str, &str, &str) {
+    pub(crate) fn split(prompt: &str) -> Split<'_> {
         let parts = || {
             let inner = prompt.strip_prefix(LETTER_OPEN)?;
             // The title has no `"`, so the first `">` ends the opening tag.
             let text = inner.split_once("\">")?.1.strip_suffix(LETTER_CLOSE)?;
             let (head, tail) = prompt.split_at(prompt.len() - LETTER_CLOSE.len());
-            Some((&head[..head.len() - text.len()], text, tail))
+            let head = &head[..head.len() - text.len()];
+            Some(Split { head, text, tail })
         };
-        parts().unwrap_or(("", prompt, ""))
+        parts().unwrap_or(Split {
+            head: "",
+            text: prompt,
+            tail: "",
+        })
     }
 }
 

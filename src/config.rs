@@ -56,7 +56,6 @@ impl Hint {
 /// Windows finds no `npx` without the extension.
 const NPX: &str = if cfg!(windows) { "npx.cmd" } else { "npx" };
 
-/// `claude_code` and `codex` are what `config.toml` has when it lists no Agent.
 impl Agent {
     fn claude_code() -> Agent {
         Agent {
@@ -115,7 +114,8 @@ pub struct Config {
     pub machine: Option<String>,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
-    /// Empty only when the file is there and lists none that can be read.
+    /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
+    /// read, or lists none that can be.
     pub agents: Vec<Agent>,
     /// What in the file could not be read, for the user to fix.
     pub problems: Vec<String>,

@@ -40,6 +40,17 @@ impl Session {
         }
     }
 
+    /// As [`Self::of`], with the session the Agent knows as `earlier`.
+    fn resumed(agent: Agent, dir: tempfile::TempDir) -> Self {
+        let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier");
+        Self {
+            connection,
+            events,
+            conversation: Conversation::default(),
+            _dir: dir,
+        }
+    }
+
     /// Applies events until the Conversation is as `reached` says.
     fn until(&mut self, reached: impl Fn(&Conversation) -> bool) {
         while !reached(&self.conversation) {
@@ -816,13 +827,7 @@ fn a_resumed_session_runs_a_skill_of_its_first_prompt() {
             r#"[{CODEX_COMMANDS}, {{"commands_after": {delay}}}, {{"load_session": []}}, "prompt"]"#
         );
         let agent = fake(dir.path(), &scenario);
-        let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier");
-        let mut session = Session {
-            connection,
-            events,
-            conversation: Conversation::default(),
-            _dir: dir,
-        };
+        let mut session = Session::resumed(agent, dir);
 
         session.prompt_and_finish("/commit");
 
@@ -851,16 +856,10 @@ fn system_prompt(named: &str, resumed: bool) -> serde_json::Value {
     let dir = tempfile::tempdir().unwrap();
     let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "system_prompt"]"#);
     let agent = fake(dir.path(), &scenario);
-    let (connection, events) = if resumed {
-        connection::resume(&agent, dir.path(), "7", "earlier")
+    let mut session = if resumed {
+        Session::resumed(agent, dir)
     } else {
-        connection::connect(&agent, dir.path(), "7")
-    };
-    let mut session = Session {
-        connection,
-        events,
-        conversation: Conversation::default(),
-        _dir: dir,
+        Session::of(agent, dir)
     };
     session.prompt_and_finish("hi");
     let Item::Reply { text, .. } = &session.conversation.items()[1] else {
