@@ -81,6 +81,8 @@ struct AttachedClient {
     /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
     /// them. A client that only commands the Server says none, and is no window.
     greeted: bool,
+    /// The Session that it has in front of the user.
+    shows: Option<SessionId>,
 }
 
 /// To attach clients to a running Server.
@@ -301,6 +303,7 @@ impl Server {
                 let client = AttachedClient {
                     messages,
                     greeted: false,
+                    shows: None,
                 };
                 self.clients.insert(id, client);
             }
@@ -389,6 +392,8 @@ impl Server {
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
         }
+        // Whatever it was may have taken the last reason of a Child to stay open.
+        self.close_finished_children();
         // Whatever it was may have changed a first tab, or where one is.
         self.follow_first_tabs();
         true
@@ -524,7 +529,9 @@ impl Server {
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
                 self.held.remove(&session);
-                if !self.prompt(client, session, &text) {
+                if self.prompt(client, session, &text) {
+                    self.registry.prompted(session);
+                } else {
                     self.tell(client, Message::Unsent { session, text });
                 }
             }
@@ -566,6 +573,11 @@ impl Server {
                 // A turn that is open now is yet to be seen.
                 if shown.is_some_and(|s| s.status() == Status::Done) {
                     self.record(session, Event::Seen);
+                }
+            }
+            Request::Showing { session } => {
+                if let Some(window) = self.clients.get_mut(&client) {
+                    window.shows = session;
                 }
             }
             Request::Answer {
@@ -847,6 +859,33 @@ impl Server {
         for id in sessions {
             self.close(id);
         }
+    }
+
+    /// Closes every Child that has no reason left to stay open. Closing one may take the last
+    /// reason of its Parent.
+    fn close_finished_children(&mut self) {
+        while let Some(id) = self.finished_child() {
+            self.close(id);
+        }
+    }
+
+    /// An open Child that a turn of ended, with no reason to stay.
+    fn finished_child(&self) -> Option<SessionId> {
+        let sessions = || self.registry.spaces().iter().flat_map(|s| &s.sessions);
+        let finished = sessions().find(|session| {
+            let id = session.id;
+            session.parent.is_some()
+                && session.open
+                && session.turn_ended
+                && !session.prompted
+                // Nor is there work of its Agent in the background.
+                && !session.status().turn_open()
+                && !self.starting.contains_key(&id)
+                && self.inboxes.get(&id).is_none_or(VecDeque::is_empty)
+                && !sessions().any(|below| below.open && below.parent == Some(id))
+                && !self.clients.values().any(|client| client.shows == Some(id))
+        });
+        finished.map(|session| session.id)
     }
 
     /// Ends what goes with the Sessions that the Registry closed, and tells the windows.

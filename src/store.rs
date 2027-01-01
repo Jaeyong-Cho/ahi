@@ -77,6 +77,9 @@ pub struct Record {
     /// Whether no `ahi wait` of its Parent has told of that.
     #[serde(default)]
     pub untold: bool,
+    /// Whether the user ever prompted it, which keeps a Child open.
+    #[serde(default)]
+    pub prompted: bool,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,

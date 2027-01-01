@@ -76,6 +76,10 @@ pub struct Session {
     pub open: bool,
     /// Whether its latest turn ended and no `ahi wait` of its Parent has told of it.
     pub untold: bool,
+    /// Whether a turn of it ended since the Server started. Not stored.
+    pub turn_ended: bool,
+    /// Whether a prompt of the user ever started a turn of it.
+    pub prompted: bool,
     /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
     /// Terminal has no tab of its own.
     pub terminal: Option<TerminalId>,
@@ -119,6 +123,8 @@ impl Session {
             parent: None,
             open: true,
             untold: false,
+            turn_ended: false,
+            prompted: false,
             terminal: None,
             picks: false,
             name: None,
@@ -150,6 +156,7 @@ impl Session {
     fn note_end(&mut self, was_in_turn: bool) {
         if was_in_turn && self.conversation.turn_end.is_some() {
             self.untold = true;
+            self.turn_ended = true;
         }
     }
 
@@ -467,6 +474,7 @@ impl Registry {
                 },
                 open: record.open,
                 untold: record.untold,
+                prompted: record.prompted,
                 parent_key: record.parent,
                 name: record.name,
                 acp: record.acp,
@@ -787,6 +795,7 @@ impl Registry {
                     open: session.open,
                     turn_end: session.conversation.turn_end.clone(),
                     untold: session.untold,
+                    prompted: session.prompted,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -1461,6 +1470,14 @@ impl Registry {
         session.conversation.apply(event);
         session.note_end(before.turn_open());
         became_needs_you(before, session.conversation.status())
+    }
+
+    /// A prompt of the user started a turn of it.
+    pub(crate) fn prompted(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.prompted = true;
+            session.unsaved = true;
+        }
     }
 
     /// Its Parent has been told how its latest turn ended.

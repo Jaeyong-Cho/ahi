@@ -133,6 +133,11 @@ pub enum Request {
     Seen {
         session: SessionId,
     },
+    /// The Session that the window now has in front of the user, active or not, or that it has
+    /// none. A Child Session stays open while a window shows it.
+    Showing {
+        session: Option<SessionId>,
+    },
     /// The past conversations of the Agent of the Session in its directory, which `/resume`
     /// offers. Answered with [`Message::Conversations`].
     Conversations {
