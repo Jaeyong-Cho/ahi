@@ -1,6 +1,7 @@
 //! The model picker: above the status line, where the model and its settings are picked together
 //! and applied at once.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use ahi::connection::{Setting, picked};
@@ -59,6 +60,8 @@ pub struct Picker {
     picks: HashMap<String, String>,
     /// Of the models.
     scroll: ScrollHandle,
+    /// Whether the current model was scrolled into view, once the Agent offered the models.
+    shown: Cell<bool>,
 }
 
 impl Picker {
@@ -135,24 +138,11 @@ impl Picker {
     }
 }
 
-/// The name of a setting in the language of the user, for those that ahi knows.
-fn title(setting: &Setting) -> String {
-    match setting.name.as_str() {
-        "Model" => tr("Model", "모델").to_owned(),
-        "Reasoning Effort" | "Reasoning effort" | "Effort" => {
-            tr("Reasoning effort", "추론 강도").to_owned()
-        }
-        "Context window size" | "Context Window Size" => {
-            tr("Context window size", "컨텍스트 창 크기").to_owned()
-        }
-        _ => setting.name.clone(),
-    }
-}
-
 pub fn view(
     picker: &Picker,
     c: &Conversation,
     focus: &FocusHandle,
+    window: &Window,
     cx: &Context<SessionView>,
 ) -> impl IntoElement {
     let row = picker.row(&c.settings).map(|s| s.id.clone());
@@ -183,6 +173,9 @@ pub fn view(
         .popover_style(cx)
         .p_3()
         .w(px(360.))
+        // In a low window the models give way first, and then the whole panel scrolls.
+        .max_h(window.viewport_size().height - px(16.))
+        .overflow_y_scroll()
         .gap_2()
         .text_xs();
     if c.settings.is_empty() {
@@ -190,6 +183,15 @@ pub fn view(
             "No model settings available.",
             "사용 가능한 모델 설정이 없습니다.",
         ));
+    }
+    if !picker.shown.get()
+        && let Some(model) = c.settings.iter().find(|s| s.model)
+    {
+        picker.shown.set(true);
+        let value = picker.value(model);
+        if let Some(at) = model.choices.iter().position(|(v, _)| v == value) {
+            picker.scroll.scroll_to_item(at);
+        }
     }
     // The model first, as a list.
     let mut settings: Vec<&Setting> = c.settings.iter().collect();
@@ -223,6 +225,7 @@ pub fn view(
         let choices = if setting.model {
             v_flex()
                 .id("models")
+                .min_h(px(72.))
                 .max_h(px(240.))
                 .overflow_y_scroll()
                 .track_scroll(&picker.scroll)
@@ -237,6 +240,13 @@ pub fn view(
         };
         panel = panel.child(
             v_flex()
+                .map(|this| {
+                    if setting.model {
+                        this.min_h(px(96.))
+                    } else {
+                        this.flex_shrink_0()
+                    }
+                })
                 .px_1()
                 .rounded(cx.theme().radius)
                 // On every row, so that the highlight moves nothing.
@@ -249,12 +259,13 @@ pub fn view(
                 .child(
                     div()
                         .text_color(cx.theme().muted_foreground)
-                        .child(title(setting)),
+                        .child(setting.title()),
                 )
                 .child(choices),
         );
     }
     let actions = h_flex()
+        .flex_shrink_0()
         .gap_1()
         .child(
             Button::new("apply-model-settings")

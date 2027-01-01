@@ -34,6 +34,10 @@ The window opens the picker for the prompts `/model` and `/effort`, and applies 
 written after them, instead of sending them to the Agent, which could only answer with
 text. An Agent that offers no such setting over ACP still gets the prompt.
 
+The picker sends only the values the user picked, also one equal to what the Session holds.
+The values it shows can be older than an apply that waits for the turn to end, and sending
+them all would undo that one. The Server still saves all that the Agent confirms.
+
 An Agent offers the efforts of a model only once the session uses that model. The picker
 so applies the model and the other settings together, and when the new model lacks a
 value, the Session takes and saves what the Agent confirmed, and says so. Asking for the

@@ -181,8 +181,9 @@ impl SessionView {
             return;
         };
         let settings = picker.wanted(&session.conversation.settings);
-        // There is nothing to apply before the Agent offers any.
-        if settings.is_empty() {
+        // There is nothing to apply before the Agent offers any. With nothing picked, applying
+        // still saves what the Session holds as the defaults.
+        if session.conversation.settings.is_empty() {
             return;
         }
         self.send_request(|session| Request::Apply { session, settings });
@@ -561,12 +562,13 @@ fn status_line(
                 .label(models)
                 .accessibility_label(tr("Model settings", "모델 설정")),
         )
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             view.update(cx, |this, cx| {
                 let session = this.registry.read(cx).session(this.id);
                 match (&this.panel, session) {
                     (Some(Panel::Model(picker)), Some(session)) => {
-                        model_picker::view(picker, &session.conversation, &this.picker_focus, cx)
+                        let c = &session.conversation;
+                        model_picker::view(picker, c, &this.picker_focus, window, cx)
                             .into_any_element()
                     }
                     _ => Empty.into_any_element(),

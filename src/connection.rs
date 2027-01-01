@@ -161,16 +161,31 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// The name the user reads, in their language for the settings that ahi knows.
+    pub fn title(&self) -> String {
+        match self.name.as_str() {
+            "Model" => tr("Model", "모델").to_owned(),
+            "Reasoning Effort" | "Reasoning effort" | "Effort" => {
+                tr("Reasoning effort", "추론 강도").to_owned()
+            }
+            "Context window size" | "Context Window Size" => {
+                tr("Context window size", "컨텍스트 창 크기").to_owned()
+            }
+            _ => self.name.clone(),
+        }
+    }
+
     pub fn offers(&self, value: &str) -> bool {
         self.choices.iter().any(|(offered, _)| offered == value)
     }
 }
 
-/// What applying `picks`, by the id of the setting, asks of `settings`.
+/// What applying `picks`, by the id of the setting, asks for. What the user did not pick stays out:
+/// `settings` can be older than an apply that still waits, and would undo it.
 pub fn picked(settings: &[Setting], picks: &HashMap<String, String>) -> ModelDefaults {
-    let pairs = settings.iter().map(|s| {
-        let value = picks.get(&s.id).filter(|pick| s.offers(pick));
-        (s.id.clone(), value.unwrap_or(&s.current).clone())
+    let pairs = settings.iter().filter_map(|s| {
+        let pick = picks.get(&s.id).filter(|pick| s.offers(pick))?;
+        Some((s.id.clone(), pick.clone()))
     });
     pairs.collect()
 }
@@ -263,6 +278,8 @@ struct Offered {
 struct Offer {
     /// `None` until the Agent offers any.
     settings: Option<Vec<Setting>>,
+    /// Every setting and choice ever offered, to name one that is gone.
+    seen: Vec<Setting>,
     /// Whether the session still starts, and so nothing is told of it.
     held: bool,
 }
@@ -271,6 +288,7 @@ impl Offered {
     fn new(events: Sender<Event>) -> Self {
         let offer = Offer {
             settings: None,
+            seen: Vec::new(),
             held: true,
         };
         Self {
@@ -286,8 +304,33 @@ impl Offered {
 
     fn set(&self, options: Vec<SessionConfigOption>) {
         let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
-        offer.settings = Some(model_settings(options));
+        let settings = model_settings(options);
+        for setting in &settings {
+            match offer.seen.iter_mut().find(|s| s.id == setting.id) {
+                Some(seen) => {
+                    for choice in &setting.choices {
+                        if !seen.offers(&choice.0) {
+                            seen.choices.push(choice.clone());
+                        }
+                    }
+                }
+                None => offer.seen.push(setting.clone()),
+            }
+        }
+        offer.settings = Some(settings);
         self.tell(&offer);
+    }
+
+    /// The names of the setting of `id` and of its `value`, as the picker showed them. The raw
+    /// ones where the Agent never offered them.
+    fn names(&self, id: &str, value: &str) -> (String, String) {
+        let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        let setting = offer.seen.iter().find(|s| s.id == id);
+        let choice = setting.and_then(|s| s.choices.iter().find(|(v, _)| v == value));
+        (
+            setting.map_or_else(|| id.to_owned(), Setting::title),
+            choice.map_or_else(|| value.to_owned(), |(_, name)| name.clone()),
+        )
     }
 
     fn release(&self) {
@@ -401,9 +444,11 @@ async fn apply_settings(
             });
             let now = held.iter().find(|(held, _)| held == &id);
             let now = now.map_or_else(String::new, |(_, now)| {
+                let now = offered.names(&id, now).1;
                 tr(format!(" It is {now}."), format!(" 현재 값은 {now}입니다."))
             });
-            format!("{id} = {value}. {reason}{now}")
+            let (setting, value) = offered.names(&id, &value);
+            format!("{setting} = {value}. {reason}{now}")
         })
         .collect())
 }

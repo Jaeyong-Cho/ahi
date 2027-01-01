@@ -1783,7 +1783,12 @@ fn unavailable_or_rejected_defaults_leave_the_session_usable_and_identify_each_f
     assert_eq!(replied(&turn(&mut window, session, "first")), "b");
     let failures = &window.session(session).conversation.default_failures;
     assert_eq!(failures.len(), 3);
-    for pair in ["retired = x", "effort = High", "context_window_size = 256K"] {
+    for pair in [
+        // Never offered, so there is no name for it.
+        "retired = x",
+        "Reasoning effort = High",
+        "Context window size = 256K",
+    ] {
         assert!(
             failures.iter().any(|failure| failure.starts_with(pair)),
             "{failures:?}"
