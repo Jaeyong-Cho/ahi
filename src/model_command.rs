@@ -9,7 +9,8 @@ use crate::language::tr;
 pub enum ModelCommand {
     /// It is for the Agent.
     Pass,
-    /// It may be a command of ahi: the Agent has yet to tell its settings.
+    /// It may be a command of ahi: the Agent has yet to tell its settings, or an apply that waits
+    /// for it may yet offer the setting.
     Wait,
     /// The model picker opens with the setting of the id `row` highlighted, or the effort.
     Open {
@@ -31,8 +32,9 @@ fn setting<'a>(settings: &'a [Setting], name: &str) -> Option<&'a Setting> {
     })
 }
 
-/// What `text` asks for, with `None` for `settings` that the Agent has yet to tell.
-pub fn interpret(text: &str, settings: Option<&[Setting]>) -> ModelCommand {
+/// What `text` asks for, with `None` for `settings` that the Agent has yet to tell, and `applying`
+/// while some wait for it.
+pub fn interpret(text: &str, settings: Option<&[Setting]>, applying: bool) -> ModelCommand {
     // A command is one line, which starts with it.
     let line = text.trim_end();
     let (word, value) = line.split_once(' ').unwrap_or((line, ""));
@@ -44,7 +46,11 @@ pub fn interpret(text: &str, settings: Option<&[Setting]>) -> ModelCommand {
         return ModelCommand::Wait;
     };
     let Some(setting) = setting(settings, name) else {
-        return ModelCommand::Pass;
+        return if applying {
+            ModelCommand::Wait
+        } else {
+            ModelCommand::Pass
+        };
     };
     let row = (!setting.model).then(|| setting.id.clone());
     let value = value.trim();

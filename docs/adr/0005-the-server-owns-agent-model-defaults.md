@@ -32,7 +32,8 @@ describe how to start the Agent.
 
 The window opens the picker for the prompts `/model` and `/effort`, and applies a value
 written after them, instead of sending them to the Agent, which could only answer with
-text. An Agent that offers no such setting over ACP still gets the prompt.
+text. An Agent that offers no such setting over ACP still gets the prompt. While an
+apply waits for the Agent, which may then offer the setting, the command waits too.
 
 The picker sends only the values the user picked, also one equal to what the Session holds.
 The values it shows can be older than an apply that waits for the turn to end, and sending

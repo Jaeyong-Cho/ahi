@@ -62,8 +62,8 @@ pub struct SessionView {
     picker_focus: FocusHandle,
     /// Set from the close of a panel until the prompt takes the focus back.
     refocus: bool,
-    /// A `/model` or `/effort` that waits for the Agent to tell its settings. The composer keeps
-    /// it meanwhile, and editing it there calls it off.
+    /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
+    /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
@@ -230,8 +230,9 @@ impl SessionView {
         if text.trim().is_empty() || session.read_only.is_some() {
             return;
         }
-        let settings = session.conversation.offered_settings();
-        match model_command::interpret(text, settings) {
+        let conversation = &session.conversation;
+        let settings = conversation.offered_settings();
+        match model_command::interpret(text, settings, conversation.applying()) {
             ModelCommand::Pass => {
                 if session.conversation.status() != Status::Done {
                     return;
@@ -269,14 +270,16 @@ impl SessionView {
             .update(cx, |composer, cx| composer.clear(window, cx));
     }
 
-    /// Sends the command that waits, once the Agent has told its settings.
+    /// Sends the command that waits, once it no longer has to.
     fn send_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let known = self
-            .registry
-            .read(cx)
-            .session(self.id)
-            .is_some_and(|session| session.conversation.offered_settings().is_some());
-        if !known {
+        let ready = self.registry.read(cx).session(self.id).is_some_and(|s| {
+            let c = &s.conversation;
+            self.waiting.as_ref().is_some_and(|text| {
+                model_command::interpret(text, c.offered_settings(), c.applying())
+                    != ModelCommand::Wait
+            })
+        });
+        if !ready {
             return;
         }
         if let Some(text) = self.waiting.take()
