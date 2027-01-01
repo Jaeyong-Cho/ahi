@@ -33,6 +33,18 @@ pub struct Agent {
     /// What to tell the user when the Agent wants them to sign in.
     #[serde(default)]
     pub login: Option<Hint>,
+    /// What the rows of its Sessions show.
+    #[serde(default)]
+    pub icon: AgentIcon,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentIcon {
+    Claude,
+    Codex,
+    #[default]
+    Bot,
 }
 
 /// A Markdown text of `config.toml`: one for both languages, or `{ en = "…", ko = "…" }`.
@@ -78,6 +90,7 @@ impl Agent {
                      ```sh\nnpx @agentclientprotocol/claude-agent-acp --cli auth login\n```"
                     .into(),
             }),
+            icon: AgentIcon::Claude,
         }
     }
 
@@ -102,6 +115,7 @@ impl Agent {
                      ```sh\nnpx @agentclientprotocol/codex-acp cli login\n```"
                     .into(),
             }),
+            icon: AgentIcon::Codex,
         }
     }
 }
@@ -177,9 +191,23 @@ impl Config {
         }
         match values.get("agents").map(Vec::<Value>::deserialize) {
             Some(Ok(entries)) if !entries.is_empty() => {
-                for entry in entries {
+                for mut entry in entries {
+                    // On its own, so that a bad one does not cost the Agent.
+                    let icon = entry.as_object_mut().and_then(|entry| entry.remove("icon"));
                     match Agent::deserialize(entry) {
-                        Ok(agent) => config.agents.push(agent),
+                        Ok(mut agent) => {
+                            match icon.map(AgentIcon::deserialize) {
+                                Some(Ok(icon)) => agent.icon = icon,
+                                Some(Err(error)) => {
+                                    let name = &agent.name;
+                                    config
+                                        .problems
+                                        .push(format!("agents: {name}: icon: {error}"));
+                                }
+                                None => {}
+                            }
+                            config.agents.push(agent);
+                        }
                         Err(error) => config.problems.push(format!("agents: {error}")),
                     }
                 }
