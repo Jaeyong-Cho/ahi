@@ -507,7 +507,7 @@ impl Server {
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
                     && let Some(connection) = &open.connection
-                    && open.conversation.status().turn_open()
+                    && open.conversation.turn_open()
                 {
                     connection.cancel();
                     // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
@@ -540,7 +540,7 @@ impl Server {
             Request::Seen { session } => {
                 let shown = self.registry.session(session);
                 // A turn that is open now is yet to be seen.
-                if shown.is_some_and(|s| s.conversation.status() == Status::Done) {
+                if shown.is_some_and(|s| s.status() == Status::Done) {
                     self.record(session, Event::Seen);
                 }
             }
@@ -1302,7 +1302,7 @@ impl Server {
             );
             return self.tell(client, Message::Refused(why));
         }
-        let (id, queued) = (receiver.id, receiver.conversation.status().turn_open());
+        let (id, queued) = (receiver.id, receiver.conversation.turn_open());
         let letter = Letter { from, text };
         if queued {
             self.inboxes.entry(id).or_default().push_back(letter);
@@ -1329,7 +1329,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else it would stay to take what is sent to a later turn.
-        if !waiting.conversation.status().turn_open() {
+        if !waiting.conversation.turn_open() {
             return self.tell(client, Message::Refused(wait_ended()));
         }
         let from = waiting.id;
@@ -1383,7 +1383,7 @@ impl Server {
                 None => {
                     let statuses = waiter.awaited.iter().filter_map(|&id| {
                         let session = self.registry.session(id)?;
-                        Some(session.conversation.status())
+                        Some(session.status())
                     });
                     let statuses: Vec<Status> = statuses.collect();
                     let working = |status: &Status| *status == Status::Working;
@@ -1413,7 +1413,7 @@ impl Server {
             let reply = session.conversation.latest_reply().map(str::to_owned);
             Some(Awaited {
                 id: self.registry.key(id)?.to_owned(),
-                status: session.conversation.status(),
+                status: session.status(),
                 reply,
             })
         });
@@ -1439,7 +1439,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else no turn would end the Question.
-        if !asking.conversation.status().turn_open() {
+        if !asking.conversation.turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
         let session = asking.id;
@@ -1526,13 +1526,13 @@ impl Server {
         let Some(session) = self.registry.session(id) else {
             return false;
         };
-        if session.conversation.status().turn_open() {
+        if session.conversation.turn_open() {
             return false;
         }
         self.resume(client, id);
         // It may have its history to read first.
         let session = self.registry.session(id);
-        if session.is_some_and(|s| s.conversation.status().turn_open()) {
+        if session.is_some_and(|s| s.conversation.turn_open()) {
             return false;
         }
         self.start_turn(id, text)
@@ -1602,7 +1602,7 @@ impl Server {
     fn record(&mut self, session: SessionId, event: Event) {
         let open = |registry: &Registry| {
             let session = registry.session(session);
-            session.is_some_and(|session| session.conversation.status().turn_open())
+            session.is_some_and(|session| session.conversation.turn_open())
         };
         // Its snapshot, once it begins, holds what came of this. An Agent that was removed may
         // still have events on their way.

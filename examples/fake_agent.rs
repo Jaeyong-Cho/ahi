@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::*;
-use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
+use agent_client_protocol::{Agent, Client, Error, Responder, Result, Stdio, UntypedMessage, V1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize)]
@@ -93,6 +93,11 @@ enum Step {
     Roles,
     /// Replies with the Role and the model that runs, as `<role>/<model>`.
     Role,
+    /// Sends a message of Claude's SDK, as `claude-agent-acp` does for a client that asks for it by
+    /// `emitRawSDKMessages`.
+    Sdk(serde_json::Value),
+    /// Answers the prompt. The steps after it are work in the background, played with no turn open.
+    EndTurn,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -498,8 +503,25 @@ fn main() -> Result<()> {
                             Step::When(..) => Vec::new(),
                             step => vec![step],
                         });
+                        // `None` once the prompt is answered.
+                        let mut responder = Some(responder);
                         for step in steps {
                             match step {
+                                Step::Sdk(message) => {
+                                    connection.send_notification(UntypedMessage::new(
+                                        "_claude/sdkMessage",
+                                        serde_json::json!({
+                                            "sessionId": request.session_id,
+                                            "message": message,
+                                        }),
+                                    )?)?;
+                                }
+                                Step::EndTurn => {
+                                    if let Some(responder) = responder.take() {
+                                        responder
+                                            .respond(PromptResponse::new(StopReason::EndTurn))?;
+                                    }
+                                }
                                 Step::Status => {
                                     update(SessionUpdate::TokenUsage(TokenUsage::new(
                                         Usage::new(100).input_tokens(80).output_tokens(20),
@@ -563,9 +585,7 @@ fn main() -> Result<()> {
                                         }
                                         _ => {
                                             reply("denied by cancel".into())?;
-                                            return responder.respond(PromptResponse::new(
-                                                StopReason::Cancelled,
-                                            ));
+                                            return answer(responder, StopReason::Cancelled);
                                         }
                                     }
                                 }
@@ -578,8 +598,7 @@ fn main() -> Result<()> {
                                     let cancel = async { cancelled.recv().await.is_ok() };
                                     if smol::future::or(wait, cancel).await {
                                         reply("cancelled".into())?;
-                                        return responder
-                                            .respond(PromptResponse::new(StopReason::Cancelled));
+                                        return answer(responder, StopReason::Cancelled);
                                     }
                                 }
                                 Step::AwaitCancel => {
@@ -632,11 +651,19 @@ fn main() -> Result<()> {
                                 Step::Session => reply(request.session_id.to_string())?,
                                 Step::Exit(status) => std::process::exit(status),
                                 Step::Fail(message) => {
-                                    return responder
-                                        .respond_with_error(Error::new(-32603, message));
+                                    return match responder {
+                                        Some(responder) => responder
+                                            .respond_with_error(Error::new(-32603, message)),
+                                        None => Ok(()),
+                                    };
                                 }
                                 Step::AuthRequired => {
-                                    return responder.respond_with_error(Error::auth_required());
+                                    return match responder {
+                                        Some(responder) => {
+                                            responder.respond_with_error(Error::auth_required())
+                                        }
+                                        None => Ok(()),
+                                    };
                                 }
                                 Step::Cwd => reply(directory.clone())?,
                                 Step::Pid => reply(std::process::id().to_string())?,
@@ -645,7 +672,7 @@ fn main() -> Result<()> {
                                 Step::Meta => reply(meta.clone())?,
                             }
                         }
-                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        answer(responder, StopReason::EndTurn)
                     })
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -659,6 +686,14 @@ fn main() -> Result<()> {
             )
             .connect_to(Stdio::new()),
     )
+}
+
+/// Ends the turn of the prompt that `responder` answers, unless it has ended.
+fn answer(responder: Option<Responder<PromptResponse, V1>>, reason: StopReason) -> Result<()> {
+    match responder {
+        Some(responder) => responder.respond(PromptResponse::new(reason)),
+        None => Ok(()),
+    }
 }
 
 fn announce(

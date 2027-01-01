@@ -1709,6 +1709,150 @@ fn ahi_wait_returns_with_what_is_sent_to_the_caller_and_no_turn_starts_with_it()
     assert_eq!(window.items(parent)[3], user("more"));
 }
 
+/// A Claude Code that leaves a shell running for the task "work", and says of it what the adapter
+/// says: the live tasks, how one ended, and that it is idle again after the Reply that follows.
+/// Started by `START_WORK`.
+fn claude_with_a_shell_in_the_background(then: &str) -> String {
+    format!(
+        r#"[
+            {{"named": "@agentclientprotocol/claude-agent-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"sdk": {{"type": "system", "subtype": "background_tasks_changed",
+                    "tasks": [{{"task_id": "a"}}]}}}},
+                {{"reply": "started"}},
+                "end_turn",
+                {then}
+            ]]}},
+            {{"when": ["more", [{{"reply": "yes"}}]]}},
+            {{"when": ["delegate", [{{"ahi": ["start", "work"]}}, {{"ahi": ["wait"]}}]]}}
+        ]"#
+    )
+}
+
+const START_WORK: &str = r#"{"when": ["go", [{"ahi": ["start", "work"]}]]}"#;
+
+/// The shell ends, and then the Reply that follows it. Between the two no task is live.
+const SHELL_ENDS: &str = r#"
+    {"wait": 1000},
+    {"sdk": {"type": "system", "subtype": "task_notification", "status": "completed"}},
+    {"sdk": {"type": "system", "subtype": "background_tasks_changed", "tasks": []}},
+    {"wait": 500},
+    {"reply": "finished"},
+    {"sdk": {"type": "system", "subtype": "session_state_changed", "state": "idle"}}"#;
+
+#[test]
+fn a_child_with_a_shell_in_the_background_is_working_until_the_reply_after_it_ends() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        s.conversation.items().last() == Some(&reply("started", true))
+    });
+    assert_eq!(window.session(child).status(), Status::Working);
+
+    window.until(child, |s| s.status() == Status::Done);
+    assert_eq!(
+        window.items(child),
+        [
+            user("work"),
+            reply("started", true),
+            reply("finished", true)
+        ]
+    );
+}
+
+#[test]
+fn ahi_wait_waits_for_the_shell_of_a_child_and_gives_the_reply_after_it() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    window.prompt(parent, "delegate");
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let mut printed = last_printed(window.reply_of(parent));
+    printed["sessions"][0]["id"].take();
+    let expected = serde_json::json!({"reason": "done", "sessions": [
+        {"id": null, "status": "done", "reply": "finished"},
+    ]});
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn a_child_with_a_shell_in_the_background_takes_a_prompt_and_what_is_sent_at_once() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(r#"{"wait": 0}"#));
+    let mut window = home.window();
+    let [_, (child, key)] = parent_and_child(&mut window, &home);
+
+    window.prompt(child, "more");
+    window.until(child, |s| {
+        s.conversation.items().len() == 4 && s.status() == Status::Working
+    });
+    window.until(child, |s| s.conversation.items()[3] == reply("yes", true));
+    assert_eq!(home.send(&key, &key, "more"), "{\"queued\":false}\n");
+}
+
+#[test]
+fn the_background_work_of_a_child_ends_with_its_agent() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(
+        r#"{"wait": 1000}, {"exit": 0}"#,
+    ));
+    let mut window = home.window();
+    let [_, (child, _)] = parent_and_child(&mut window, &home);
+
+    window.until(child, |s| s.status() == Status::Done);
+    assert!(matches!(window.items(child).last(), Some(Item::Error(_))));
+}
+
+#[test]
+fn a_command_of_codex_that_goes_on_after_the_turn_keeps_the_child_working() {
+    let home = Home::new(&format!(
+        r#"[
+            {{"named": "@agentclientprotocol/codex-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"tool": {{"toolCallId": "1", "title": "sleep 9", "kind": "execute",
+                    "status": "in_progress"}}}},
+                "end_turn",
+                {{"wait": 1000}},
+                {{"tool_update": {{"toolCallId": "1", "status": "completed"}}}}
+            ]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        s.conversation.items().len() == 2 && !s.conversation.turn_open()
+    });
+    assert_eq!(window.session(child).status(), Status::Working);
+    window.until(child, |s| s.status() == Status::Done);
+}
+
+#[test]
+fn a_session_with_no_parent_is_done_while_its_shell_runs() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    window.prompt(session, "work");
+    window.until(session, |s| {
+        !s.conversation.items().is_empty() && !s.conversation.turn_open()
+    });
+    assert_eq!(window.session(session).status(), Status::Done);
+    // And the Reply after the shell is no turn of its own.
+    window.until(session, |s| {
+        s.conversation.items().last() == Some(&reply("finished", true))
+    });
+    assert_eq!(window.session(session).status(), Status::Done);
+}
+
 impl Home {
     /// `ahi wait` as the Session `from` runs it, left running.
     fn waiting(&self, from: &str) -> std::process::Child {

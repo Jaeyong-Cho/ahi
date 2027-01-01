@@ -133,6 +133,16 @@ impl Session {
         }
     }
 
+    /// The Status to show: that of its conversation, but a Child whose Agent has work in the
+    /// background is working until that is over, unless it needs the user.
+    pub fn status(&self) -> Status {
+        let background = self.parent.is_some() && self.conversation.background_work();
+        match self.conversation.status() {
+            Status::Done | Status::Idle if background => Status::Working,
+            status => status,
+        }
+    }
+
     /// Whether it has no Agent running and one can be started to go on with it: to load its
     /// session, or to make the one that none ever made. One that is neither this nor connected can
     /// only be read.
@@ -362,9 +372,7 @@ impl Space {
         };
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
-        let statuses = tree
-            .iter()
-            .map(|(_, session)| session.conversation.status());
+        let statuses = tree.iter().map(|(_, session)| session.status());
         let most_urgent = statuses.max_by_key(urgency);
         most_urgent.expect("`of` is in its own tree")
     }
@@ -377,11 +385,11 @@ impl Space {
         latest.or_else(|| self.tabs().last().copied())
     }
 
-    /// Whether `of` or one below it has a turn open, which closing it would end.
+    /// Whether `of` or one below it is at work, which closing it would end.
     pub fn busy(&self, of: &Session) -> bool {
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
-        let mut statuses = tree.iter().map(|(_, s)| s.conversation.status());
+        let mut statuses = tree.iter().map(|(_, s)| s.status());
         statuses.any(Status::turn_open)
     }
 
@@ -763,7 +771,7 @@ impl Registry {
                     settings: session.settings.clone(),
                     role: session.role.clone(),
                     title: session.title().map(str::to_owned),
-                    status: session.conversation.status(),
+                    status: session.status(),
                     open: session.open,
                     created: session.created,
                     changed: session.changed,
@@ -817,7 +825,7 @@ impl Registry {
     /// for the user.
     pub fn ending(&self) -> Ending {
         let open: Vec<&Session> = self.sessions().filter(|session| session.open).collect();
-        let working = open.iter().filter(|s| s.conversation.status().turn_open());
+        let working = open.iter().filter(|s| s.status().turn_open());
         Ending {
             working: working.count(),
             sessions: open.len(),

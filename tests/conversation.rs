@@ -917,13 +917,19 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
     // Without a Unix socket it cannot, so it keeps them.
     let meta = if cfg!(unix) {
+        let messages = [
+            "background_tasks_changed",
+            "task_notification",
+            "session_state_changed",
+        ]
+        .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
-        }}})
+        }, "emitRawSDKMessages": messages}})
     } else {
         serde_json::Value::Null
     };
@@ -941,6 +947,58 @@ fn another_agent_is_not_told_which_tools_to_leave_out() {
 
         assert_eq!(received, serde_json::Value::Null, "resumed: {resumed}");
     }
+}
+
+/// Whether the Agent of this name has background work once the turn of `steps` is over.
+fn background_after(named: &str, steps: &str) -> bool {
+    let mut session = Session::start(&format!(r#"[{{"named": "{named}"}}, {steps}]"#));
+    session.prompt_and_finish("hi");
+    session.conversation.background_work()
+}
+
+const CODEX: &str = "@agentclientprotocol/codex-acp";
+
+/// A command of `codex-acp`, as its tool call has it.
+fn command_call(kind: &str, status: &str) -> String {
+    format!(
+        r#"{{"tool": {{"toolCallId": "1", "title": "x", "kind": "{kind}", "status": "{status}"}}}}"#
+    )
+}
+
+#[test]
+fn only_a_command_that_codex_leaves_in_progress_is_background_work() {
+    let running = command_call("execute", "in_progress");
+    assert!(background_after(CODEX, &running));
+    assert!(!background_after("other", &running));
+    assert!(!background_after(
+        CODEX,
+        &command_call("read", "in_progress")
+    ));
+    // As a command of a cancelled turn, which fails before its turn ends.
+    let failed = r#"{"tool_update": {"toolCallId": "1", "status": "failed"}}"#;
+    assert!(!background_after(CODEX, &format!("{running}, {failed}")));
+}
+
+#[test]
+fn a_task_of_claude_code_that_is_stopped_in_its_turn_leaves_no_background_work() {
+    let sdk = |message: &str| format!(r#"{{"sdk": {{"type": "system", {message}}}}}"#);
+    let steps = [
+        sdk(r#""subtype": "background_tasks_changed", "tasks": [{"task_id": "a"}]"#),
+        sdk(r#""subtype": "task_notification", "status": "stopped""#),
+        sdk(r#""subtype": "background_tasks_changed", "tasks": []"#),
+        r#"{"reply": "killed"}, "end_turn""#.to_owned(),
+        sdk(r#""subtype": "session_state_changed", "state": "idle""#),
+        r#"{"reply": "over"}"#.to_owned(),
+    ]
+    .join(",");
+    let mut session = Session::start(&format!(
+        r#"[{{"named": "@agentclientprotocol/claude-agent-acp"}}, {steps}]"#
+    ));
+
+    session.prompt("hi");
+    session.until(|c| c.items().len() == 2 && c.latest_reply() == Some("killedover"));
+
+    assert!(!session.conversation.background_work());
 }
 
 #[test]

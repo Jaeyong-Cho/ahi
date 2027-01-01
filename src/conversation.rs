@@ -209,6 +209,9 @@ pub struct Conversation {
     working: bool,
     /// Whether the user has yet to see how its latest turn went.
     unseen: bool,
+    /// Whether the Agent has work that goes on with no turn open, and the Reply that follows it.
+    #[serde(default)]
+    background: bool,
 }
 
 impl Conversation {
@@ -225,6 +228,7 @@ impl Conversation {
     /// Ends the open turn when its Agent is gone and can tell no more.
     pub fn close(&mut self) {
         self.working = false;
+        self.background = false;
         self.applying = 0;
         for item in &mut self.items {
             if let Item::Reply { ended, .. } = item {
@@ -281,6 +285,15 @@ impl Conversation {
     fn has_open_question(&self) -> bool {
         let mut items = self.items.iter();
         items.any(|item| matches!(item, Item::Question { outcome: None, .. }))
+    }
+
+    pub fn background_work(&self) -> bool {
+        self.background
+    }
+
+    /// Whether a prompt of its own has a turn open, which background work has not.
+    pub fn turn_open(&self) -> bool {
+        self.status().turn_open()
     }
 
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
@@ -341,6 +354,13 @@ impl Conversation {
             // The Registry's to keep.
             Event::Started(_) => {}
             Event::Seen => self.unseen = false,
+            Event::BackgroundWork(there) => {
+                self.background = there;
+                // No end of a turn ends the Reply that followed the work.
+                if !there && !self.working {
+                    self.end_reply();
+                }
+            }
             // All of it is about to be replayed, whatever an earlier try left.
             Event::Loading => {
                 self.items.clear();

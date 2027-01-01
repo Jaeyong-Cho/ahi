@@ -340,7 +340,7 @@ impl SpacesView {
         let Some(session) = registry.session(id) else {
             return;
         };
-        if session.conversation.status() == Status::Done && window.is_window_active() {
+        if session.status() == Status::Done && window.is_window_active() {
             self.send(Request::Seen {
                 session: session.id,
             });
@@ -813,7 +813,7 @@ impl SpacesView {
                 let status = if collapsed {
                     space.most_urgent_status(session)
                 } else {
-                    session.conversation.status()
+                    session.status()
                 };
                 let row = div()
                     .flex_1()
