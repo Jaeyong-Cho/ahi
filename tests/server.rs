@@ -427,6 +427,32 @@ fn ahi_wait_tells_of_a_child_closed_in_its_turn_as_cancelled() {
 }
 
 #[test]
+fn ahi_wait_tells_of_a_turn_cut_off_by_a_server_stop_as_cancelled() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START},
+            {{"when": ["long", [{{"wait": 60000}}]]}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    // Told of the turn that ended, so that only the one cut off is yet to be told.
+    turn_of(&mut window, parent, "all");
+    window.prompt(child, "long");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    home.stop();
+
+    let mut window = home.window();
+    let child = window.sessions().find(|s| s.parent.is_some()).unwrap().id;
+    window.client.send(Request::Close { session: child });
+    window.until_closed(child);
+    let parent = window.registry.latest().unwrap();
+    turn_of(&mut window, parent, "all");
+
+    assert_eq!(told(&window, parent), [(to, "cancelled".into())]);
+}
+
+#[test]
 fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
     let home = Home::new(
         r#"[
@@ -2215,6 +2241,22 @@ fn ahi_wait_says_failed_for_a_child_whose_agent_died_during_background_work() {
         child["error"], "Process exited with exit status: 3",
         "{printed}"
     );
+}
+
+#[test]
+fn a_restored_child_that_had_background_work_is_not_cancelled() {
+    // The shell never ends.
+    let home = Home::new(&claude_with_a_shell_in_the_background(r#"{"wait": 0}"#));
+    let mut window = home.window();
+    let [(_, _), (_, to)] = parent_and_child(&mut window, &home);
+    home.stop();
+    home.play(&format!(r#"[{{"ahi": ["wait", "{to}"]}}]"#));
+    let mut window = home.window();
+    let other = window.open_session(&home);
+
+    turn_of(&mut window, other, "one");
+
+    assert_eq!(told(&window, other), [(to, "completed".into())]);
 }
 
 #[test]

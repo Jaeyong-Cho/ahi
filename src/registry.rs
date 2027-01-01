@@ -11,7 +11,7 @@ use smol::channel::Receiver;
 
 use crate::config::Agent;
 use crate::connection::{self, Connection, Event, Listed};
-use crate::conversation::{Conversation, Item, Status};
+use crate::conversation::{Conversation, Item, Status, TurnEnd};
 use crate::language::tr;
 use crate::protocol::{
     Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
@@ -464,16 +464,21 @@ impl Registry {
             let space = registry.restore_space(record.space, record.directory);
             registry.opened += 1;
             let id = SessionId(registry.opened);
+            // Stored in a turn that no one saw end: the Server stopped or was killed in it. One with
+            // an end has work in the background, and an unread one was reading its history.
+            let cut_off = record.status.turn_open()
+                && record.turn_end.is_none()
+                && !record.acp.as_ref().is_some_and(|acp| acp.unread);
             registry.spaces[space].sessions.push(Session {
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
                     c.set_unseen(record.status == Status::Done);
-                    c.turn_end = record.turn_end;
+                    c.turn_end = record.turn_end.or(cut_off.then_some(TurnEnd::Cancelled));
                     c
                 },
                 open: record.open,
-                untold: record.untold,
+                untold: record.untold || cut_off,
                 prompted: record.prompted,
                 parent_key: record.parent,
                 name: record.name,
