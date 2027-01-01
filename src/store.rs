@@ -1,6 +1,6 @@
 //! What outlives the app, in the directory of ahi. Independent of GPUI.
 //!
-//! - `spaces.json`: the directories of the Spaces.
+//! - `spaces.json`: the Spaces, each as a [`SpaceEntry`].
 //! - `layout.json`: the tabs of each Space, as a [`SpaceLayout`].
 //! - `agent-model-defaults.json`: the confirmed settings for new Sessions, by Agent name.
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{Item, Status};
+use crate::registry::SpaceId;
 
 const SPACES: &str = "spaces.json";
 const LAYOUT: &str = "layout.json";
@@ -44,6 +45,9 @@ pub struct AcpSession {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub tokens: Option<crate::connection::Tokens>,
+    /// That of the Space. `None` in a record of before there were ids.
+    #[serde(default)]
+    pub space: Option<SpaceId>,
     /// The directory of the Space.
     pub directory: PathBuf,
     /// Where the Agent works. `None`, as in a record of before there was one, is `directory`.
@@ -72,9 +76,43 @@ pub struct Record {
     pub changed: u64,
 }
 
-/// The tabs of the Space of `directory`, in their order.
+/// A Space, in the order they were made.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(from = "Listed")]
+pub struct SpaceEntry {
+    /// `None` in what was stored before there were ids, when a directory was one Space.
+    pub id: Option<SpaceId>,
+    pub directory: PathBuf,
+}
+
+/// A [`SpaceEntry`] as it is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Listed {
+    /// As stored before there were ids.
+    Directory(PathBuf),
+    Space {
+        id: SpaceId,
+        directory: PathBuf,
+    },
+}
+
+impl From<Listed> for SpaceEntry {
+    fn from(listed: Listed) -> Self {
+        let (id, directory) = match listed {
+            Listed::Directory(directory) => (None, directory),
+            Listed::Space { id, directory } => (Some(id), directory),
+        };
+        Self { id, directory }
+    }
+}
+
+/// The tabs of a Space, in their order.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceLayout {
+    /// `None` in what was stored before there were ids.
+    #[serde(default)]
+    pub space: Option<SpaceId>,
     pub directory: PathBuf,
     pub tabs: Vec<SavedTab>,
 }
@@ -102,7 +140,7 @@ pub struct StoredSession {
 
 #[derive(Default)]
 pub struct Stored {
-    pub spaces: Vec<PathBuf>,
+    pub spaces: Vec<SpaceEntry>,
     /// Empty in what was stored before there was one.
     pub layout: Vec<SpaceLayout>,
     pub(crate) agent_defaults: AgentDefaults,
@@ -166,7 +204,7 @@ impl Store {
         stored
     }
 
-    pub fn save_spaces(&self, spaces: &[&Path]) -> io::Result<()> {
+    pub fn save_spaces(&self, spaces: &[SpaceEntry]) -> io::Result<()> {
         write(&self.directory.join(SPACES), &serde_json::to_vec(spaces)?)
     }
 

@@ -14,7 +14,7 @@ use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
-use crate::registry::{SessionId, Tab, Terminal, TerminalId};
+use crate::registry::{SessionId, SpaceId, Tab, Terminal, TerminalId};
 use crate::screen::{Place, ScreenUpdate, Size};
 use crate::shim::{Program, Start};
 use crate::store::ModelDefaults;
@@ -40,19 +40,22 @@ pub enum Request {
     Hello {
         version: String,
     },
+    /// Takes the oldest open Space that is in `directory`, else makes one. Answered with
+    /// [`Message::SpaceAdded`].
     AddSpace {
         directory: PathBuf,
     },
-    /// Starts the Agent that `config.toml` names `agent` for a new Session in the Space of
-    /// `directory`, which is added unless it is there.
+    /// Makes a Space in the home directory of the Server and starts its first shell. Neither is
+    /// there if the shell does not start.
+    NewSpace,
+    /// Starts the Agent that `config.toml` names `agent` for a new Session in the Space.
     OpenSession {
-        directory: PathBuf,
+        space: SpaceId,
         agent: String,
     },
-    /// Starts a shell for a new Terminal in the Space of `directory`, which is added unless it is
-    /// there.
+    /// Starts a shell for a new Terminal in the Space.
     OpenTerminal {
-        directory: PathBuf,
+        space: SpaceId,
     },
     /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
     /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
@@ -106,10 +109,10 @@ pub enum Request {
     CloseTerminal {
         terminal: TerminalId,
     },
-    /// Closes every tab of the Space of `directory`, its Terminals and its Sessions, which leaves
-    /// the Space unlisted.
+    /// Closes every tab of the Space, its Terminals and its Sessions, which leaves the Space
+    /// unlisted.
     CloseSpace {
-        directory: PathBuf,
+        space: SpaceId,
     },
     /// Closes it as the request for that does, unless an Agent at work or a program in a shell
     /// would end with it. Then it comes back as [`Message::Busy`] and nothing closes, for the
@@ -203,18 +206,16 @@ pub enum Closing {
     /// As [`Request::CloseTerminal`].
     Terminal(TerminalId),
     /// As [`Request::CloseSpace`].
-    Space(PathBuf),
+    Space(SpaceId),
 }
 
 impl Closing {
     /// The request that closes it, whatever ends with it.
     pub fn request(&self) -> Request {
-        match self {
-            &Self::Session(session) => Request::Close { session },
-            &Self::Terminal(terminal) => Request::CloseTerminal { terminal },
-            Self::Space(directory) => Request::CloseSpace {
-                directory: directory.clone(),
-            },
+        match *self {
+            Self::Session(session) => Request::Close { session },
+            Self::Terminal(terminal) => Request::CloseTerminal { terminal },
+            Self::Space(space) => Request::CloseSpace { space },
         }
     }
 }
@@ -238,13 +239,15 @@ pub enum Message {
     },
     /// All that the Server holds. Every change after it follows.
     Snapshot(Snapshot),
+    /// Told ahead of anything in the Space. One that the window has already may be told again.
     SpaceAdded {
+        space: SpaceId,
         directory: PathBuf,
-        /// Whether this window asked for it.
+        /// Whether this window asked for it by [`Request::AddSpace`].
         yours: bool,
     },
     SessionOpened {
-        directory: PathBuf,
+        space: SpaceId,
         session: SessionSnapshot,
         /// Whether this window asked for it.
         yours: bool,
@@ -258,7 +261,7 @@ pub enum Message {
         session: SessionId,
     },
     TerminalOpened {
-        directory: PathBuf,
+        space: SpaceId,
         terminal: Terminal,
         /// Whether this window asked for it.
         yours: bool,
@@ -465,6 +468,7 @@ pub struct ListedAgent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpaceSnapshot {
+    pub id: SpaceId,
     pub directory: PathBuf,
     pub sessions: Vec<SessionSnapshot>,
     pub terminals: Vec<Terminal>,

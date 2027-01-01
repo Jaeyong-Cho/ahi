@@ -96,17 +96,6 @@ fn a_session_is_named_after_its_first_prompt() {
 }
 
 #[test]
-fn a_directory_is_one_space() {
-    let mut registry = Registry::default();
-
-    assert_eq!(registry.add_space("/work/a".into()), 0);
-    assert_eq!(registry.add_space("/work/b".into()), 1);
-    assert_eq!(registry.add_space("/work/a".into()), 0);
-
-    assert_eq!(registry.spaces().len(), 2);
-}
-
-#[test]
 fn only_coming_to_need_the_user_is_notified() {
     use Status::{Done, Idle, NeedsYou, Working};
     for before in [Working, NeedsYou, Done, Idle] {
