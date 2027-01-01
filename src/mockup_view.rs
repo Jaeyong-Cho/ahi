@@ -30,7 +30,7 @@ use crate::diagram_view::{frame, placeholder, unreadable};
 /// the path of the node down to it.
 type Key = (usize, usize, Vec<usize>);
 
-/// The least that wrapped words narrow to, unless one of them is wider.
+/// The least that wrapped words narrow to.
 const FLOOR: Pixels = px(120.);
 
 /// What draws the Mockups of a Session.
@@ -307,7 +307,7 @@ impl Drawn<'_> {
                     false => this.h(px(1.)).w_full(),
                 })
                 .into_any_element(),
-            Node::Button(look) => leaf(self.button(look, self.id(path)).small()),
+            Node::Button(look) => leaf(inert(self.button(look, self.id(path)).small())),
             Node::Text { text, tone } => div()
                 .when_some(self.color(*tone), |this, color| this.text_color(color))
                 .child(Words(text.clone().into()))
@@ -443,14 +443,11 @@ impl Drawn<'_> {
             .gap_4()
             .justify_between()
             .child(name)
-            .child(
-                h_flex().gap_1().children(
-                    item.actions
-                        .iter()
-                        .enumerate()
-                        .map(|(index, look)| self.button(look, format!("{id}-{index}")).xsmall()),
-                ),
-            )
+            .child(h_flex().gap_1().children(
+                item.actions.iter().enumerate().map(|(index, look)| {
+                    inert(self.button(look, format!("{id}-{index}")).xsmall())
+                }),
+            ))
             .into_any_element()
     }
 
@@ -478,9 +475,9 @@ impl Drawn<'_> {
             .into_any_element()
     }
 
-    /// The look of a button: nothing happens on a click.
+    /// The look of a button, to be made `inert`.
     fn button(&self, look: &Look, id: String) -> Button {
-        let button = Button::new(SharedString::from(id));
+        let button = Button::new(SharedString::from(id)).tab_stop(false);
         let button = match look.tone {
             Some(Tone::Success) => button.success().outline(),
             Some(Tone::Warning) => button.warning().outline(),
@@ -548,8 +545,8 @@ fn worded(look: impl IntoElement, words: &str) -> AnyElement {
 }
 
 /// Words that wrap to the room they have. To flexbox, the least width of GPUI text is its whole
-/// line, which would keep what holds it from ever narrowing: that of these is `FLOOR`, or their
-/// longest word when that is wider.
+/// line, which would keep what holds it from ever narrowing: that of these is `FLOOR`. GPUI breaks
+/// a word that is longer than that.
 struct Words(SharedString);
 
 impl Element for Words {
@@ -601,11 +598,7 @@ impl Element for Words {
                     }
                     (None, AvailableSpace::MaxContent) => shape(text.clone(), None),
                     (None, AvailableSpace::MinContent) => {
-                        let longest = text
-                            .split_whitespace()
-                            .map(|word| shape(word.to_string().into(), None).width)
-                            .fold(FLOOR, Pixels::max);
-                        let width = shape(text.clone(), None).width.min(longest);
+                        let width = shape(text.clone(), None).width.min(FLOOR);
                         size(width, shape(text.clone(), Some(width)).height)
                     }
                 }
