@@ -44,10 +44,10 @@ fn load(directory: &Path) -> Registry {
 }
 
 /// A Space with one Session that was sent `hi`, saved and closed as quitting does.
-fn one_session(store: &Path, space: &Path, agent: &Agent) {
+fn one_session(store: &Path, directory: &Path, agent: &Agent) {
     let mut registry = load(store);
-    let index = registry.add_space(space.into());
-    let (id, events) = registry.open_session(index, agent);
+    let space = registry.find_or_add_space(directory.into());
+    let (id, events) = registry.open_session(space, agent);
     prompt(&mut registry, id, "hi");
     finish(&mut registry, id, &events);
     assert_eq!(registry.save(), Vec::<String>::new());
@@ -76,9 +76,10 @@ fn spaces_sessions_and_conversations_are_there_after_a_restart() {
     one_session(&store, space.path(), &agent);
     let before = {
         let mut registry = load(&store);
-        registry.add_space(empty.path().into());
+        registry.find_or_add_space(empty.path().into());
         // A Session that nothing was sent to is not worth keeping.
-        let _unused = registry.open_session(0, &agent);
+        let space = registry.spaces()[0].id;
+        let _unused = registry.open_session(space, &agent);
         registry.save();
         items(&registry)
     };

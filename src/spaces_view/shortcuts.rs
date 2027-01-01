@@ -1,12 +1,10 @@
 //! What the chords and the `Ctrl+A` prefix of `ahi::shortcuts` do to the window, and the list or
 //! the input that some of them put over it.
 
-use std::path::PathBuf;
-
 use ahi::keys::Key;
 use ahi::language::tr;
 use ahi::protocol::{Closing, Request};
-use ahi::registry::{Space, Tab, space_name};
+use ahi::registry::{Space, SpaceId, Tab};
 use ahi::shortcuts::{Command, ListPress, Prefix, Press, list_press};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -16,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use super::{FIRST_AGENT, SpacesView, TERMINALS, heading, shown_tab};
+use super::{FIRST_AGENT, SpacesView, TERMINALS, heading};
 
 pub(super) struct Shortcuts {
     prefix: Prefix,
@@ -131,21 +129,15 @@ impl SpacesView {
             return;
         }
         match command {
-            Command::NewSpace => match self.host() {
-                Some(_) => self.path.update(cx, |path, cx| path.focus(window, cx)),
-                None => self.choose_space(window, cx),
-            },
+            Command::NewSpace => self.new_space(window, cx),
             Command::NewTab => {
-                let Some(directory) = self.current_space(cx) else {
+                let Some(space) = self.current_space(cx) else {
                     return;
                 };
                 if TERMINALS {
-                    return self.open_terminal(&directory);
+                    return self.open_terminal(space);
                 }
-                let spaces = self.registry.read(cx).spaces();
-                if let Some(space) = spaces.iter().position(|s| s.directory == directory) {
-                    self.open_session(space, FIRST_AGENT, cx);
-                }
+                self.open_session(space, FIRST_AGENT);
             }
             Command::CloseTab => match self.selected {
                 // A tab ends with its shell, also where a Session takes the place of that.
@@ -158,8 +150,8 @@ impl SpacesView {
                 None => {}
             },
             Command::CloseSpace => {
-                if let Some(directory) = self.current_space(cx) {
-                    self.ask_close(Closing::Space(directory));
+                if let Some(space) = self.current_space(cx) {
+                    self.ask_close(Closing::Space(space));
                 }
             }
             Command::SelectTab(at) => {
@@ -179,8 +171,8 @@ impl SpacesView {
             Command::ChooseSpace => {
                 let spaces = self.registry.read(cx).spaces();
                 let listed = spaces.iter().filter_map(|space| {
-                    let name = SharedString::from(space_name(&space.directory));
-                    shown_tab(space).map(|tab| (name, tab, space))
+                    let name = SharedString::from(space.name());
+                    space.shown_tab().map(|tab| (name, tab, space))
                 });
                 let listed: Vec<(SharedString, Tab, &Space)> = listed.collect();
                 let selected = self
@@ -195,10 +187,10 @@ impl SpacesView {
         }
     }
 
-    /// The directory of the Space of what is selected.
-    fn current_space(&self, cx: &App) -> Option<PathBuf> {
+    /// The Space of what is selected.
+    fn current_space(&self, cx: &App) -> Option<SpaceId> {
         let space = self.registry.read(cx).space_holding(self.selected?)?;
-        Some(space.directory.clone())
+        Some(space.id)
     }
 
     /// The tabs of the Space of what is selected, by their labels.
