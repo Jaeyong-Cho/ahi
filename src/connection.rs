@@ -165,11 +165,11 @@ pub struct Setting {
 impl Setting {
     /// The name the user reads, in their language for the settings that ahi knows.
     pub fn title(&self) -> String {
+        if self.effort {
+            return tr("Reasoning effort", "추론 강도").to_owned();
+        }
         match self.name.as_str() {
             "Model" => tr("Model", "모델").to_owned(),
-            "Reasoning Effort" | "Reasoning effort" | "Effort" => {
-                tr("Reasoning effort", "추론 강도").to_owned()
-            }
             "Context window size" | "Context Window Size" => {
                 tr("Context window size", "컨텍스트 창 크기").to_owned()
             }

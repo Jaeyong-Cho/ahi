@@ -72,7 +72,7 @@ fn a_value_that_no_choice_has_in_full_opens_the_picker_and_says_so() {
     assert_eq!(asked("/model birch"), unmatched(None, "model", "birch"));
     assert_eq!(
         asked("/effort max"),
-        unmatched(Some("reasoning_effort"), "reasoning_effort", "max")
+        unmatched(Some("reasoning_effort"), "Reasoning effort", "max")
     );
 }
 

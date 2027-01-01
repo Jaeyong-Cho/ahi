@@ -148,9 +148,7 @@ impl SessionView {
 
     /// Has the Server tell what the Agent of this Session offers and uses, resuming it if need be.
     fn inspect(&self) {
-        let _ = self
-            .requests
-            .try_send(Request::Inspect { session: self.id });
+        self.send_request(|session| Request::Inspect { session });
     }
 
     /// Opens the model picker with the setting of the id `row` highlighted, or the effort.

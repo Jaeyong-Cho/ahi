@@ -22,14 +22,32 @@ pub enum ModelCommand {
     Apply { id: String, value: String },
 }
 
-const NAMES: [&str; 2] = ["model", "effort"];
+/// A command of ahi, for one of the settings.
+struct Ours {
+    name: &'static str,
+    /// Whether it is for `setting`.
+    sets: fn(setting: &Setting) -> bool,
+    /// In English and in Korean.
+    description: (&'static str, &'static str),
+}
 
-fn setting<'a>(settings: &'a [Setting], name: &str) -> Option<&'a Setting> {
-    settings.iter().find(|s| match name {
-        "model" => s.model,
-        "effort" => s.effort,
-        _ => false,
-    })
+const OURS: [Ours; 2] = [
+    Ours {
+        name: "model",
+        sets: |setting| setting.model,
+        description: ("Choose the model", "모델 선택"),
+    },
+    Ours {
+        name: "effort",
+        sets: |setting| setting.effort,
+        description: ("Choose the reasoning effort", "추론 강도 선택"),
+    },
+];
+
+impl Ours {
+    fn setting<'a>(&self, settings: &'a [Setting]) -> Option<&'a Setting> {
+        settings.iter().find(|s| (self.sets)(s))
+    }
 }
 
 /// What `text` asks for, with `None` for `settings` that the Agent has yet to tell, and `applying`
@@ -38,14 +56,16 @@ pub fn interpret(text: &str, settings: Option<&[Setting]>, applying: bool) -> Mo
     // A command is one line, which starts with it.
     let line = text.trim_end();
     let (word, value) = line.split_once(' ').unwrap_or((line, ""));
-    let name = word.strip_prefix('/').filter(|name| NAMES.contains(name));
-    let Some(name) = name.filter(|_| !line.contains('\n')) else {
+    let ours = word
+        .strip_prefix('/')
+        .and_then(|name| OURS.iter().find(|our| our.name == name));
+    let Some(ours) = ours.filter(|_| !line.contains('\n')) else {
         return ModelCommand::Pass;
     };
     let Some(settings) = settings else {
         return ModelCommand::Wait;
     };
-    let Some(setting) = setting(settings, name) else {
+    let Some(setting) = ours.setting(settings) else {
         return if applying {
             ModelCommand::Wait
         } else {
@@ -82,16 +102,12 @@ pub fn interpret(text: &str, settings: Option<&[Setting]>, applying: bool) -> Mo
 /// What `/` completes to: the commands of ahi for the settings that are offered, then those of the
 /// Agent that they do not replace.
 pub fn completions(agent: &[Command], settings: &[Setting]) -> Vec<Command> {
-    let ours: Vec<Command> = NAMES
-        .into_iter()
-        .filter(|name| setting(settings, name).is_some())
-        .map(|name| Command {
-            name: name.to_owned(),
-            description: match name {
-                "model" => tr("Choose the model", "모델 선택"),
-                _ => tr("Choose the reasoning effort", "추론 강도 선택"),
-            }
-            .to_owned(),
+    let ours: Vec<Command> = OURS
+        .iter()
+        .filter(|our| our.setting(settings).is_some())
+        .map(|our| Command {
+            name: our.name.to_owned(),
+            description: tr(our.description.0, our.description.1).to_owned(),
         })
         .collect();
     let others = agent
