@@ -7,15 +7,18 @@ pub mod connection;
 pub mod conversation;
 pub mod diff;
 pub mod guidance;
+pub mod keys;
 pub mod language;
 pub mod machines;
 pub mod mcp;
 pub mod protocol;
 pub mod question;
 pub mod registry;
+pub mod screen;
 pub mod search_path;
 pub mod server;
 pub mod store;
+mod terminal;
 pub mod update;
 
 /// For a program that is run on Windows: no console flashes up.

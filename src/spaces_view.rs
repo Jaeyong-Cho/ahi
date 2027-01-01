@@ -1,10 +1,11 @@
-//! Below the title bar: the sidebar of Spaces and Sessions, and the Session that it selected.
+//! Below the title bar: the sidebar of Spaces and Sessions, and the tabs of one Space over the
+//! Terminal or the Session that is selected.
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
@@ -14,7 +15,7 @@ use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
 use ahi::protocol::{Request, Snapshot, VERSION};
-use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
+use ahi::registry::{Change, Registry, Session, SessionId, Space, Tab, TerminalId, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
@@ -29,7 +30,12 @@ use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
 use crate::session_view::SessionView;
+use crate::terminal_view::TerminalView;
 use crate::update_button::{restart, warning};
+
+/// Whether the Server has Terminals: its shells need to outlive the window, which it does not yet
+/// where there is no socket to listen on.
+const TERMINALS: bool = cfg!(unix);
 
 /// Which of `agents` a Session starts with when the user is not asked.
 const FIRST_AGENT: usize = 0;
@@ -50,7 +56,7 @@ pub struct SpacesView {
     registry: Entity<Registry>,
     /// To the Server.
     requests: Sender<Request>,
-    /// The names of those that the Server has. A new Space starts a Session of the first one.
+    /// The names of those that the Server has.
     agents: Vec<String>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
@@ -59,7 +65,8 @@ pub struct SpacesView {
     /// Until the Server has answered, or has not.
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
-    selected: Option<SessionId>,
+    terminals: HashMap<TerminalId, Entity<TerminalView>>,
+    selected: Option<Tab>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
     _subscriptions: [Subscription; 3],
@@ -112,7 +119,7 @@ impl SpacesView {
                     let mut sessions = spaces.iter().flat_map(|space| &space.sessions);
                     let tagged = sessions.find(|s| s.id.to_string() == *response.tag);
                     if let Some(id) = tagged.map(|session| session.id) {
-                        this.select(id, window, cx);
+                        this.select(Tab::Session(id), window, cx);
                     }
                 });
             });
@@ -141,6 +148,7 @@ impl SpacesView {
             mismatch: None,
             connecting: true,
             views: HashMap::new(),
+            terminals: HashMap::new(),
             selected: None,
             collapsed: HashSet::new(),
             _subscriptions: [observed, activated, typed],
@@ -181,6 +189,7 @@ impl SpacesView {
         self.mismatch = None;
         self.connecting = true;
         self.views.clear();
+        self.terminals.clear();
         self.selected = None;
         self.collapsed.clear();
         self.path
@@ -249,8 +258,8 @@ impl SpacesView {
             }
             Some(Err(error)) => self.problems.push(error.to_string()),
             _ => {
-                if let Some(id) = self.registry.read(cx).latest() {
-                    self.select(id, window, cx);
+                if let Some(tab) = self.any_tab(cx) {
+                    self.select(tab, window, cx);
                 }
             }
         }
@@ -314,7 +323,10 @@ impl SpacesView {
     /// over.
     fn see(&self, window: &Window, cx: &App) {
         let registry = self.registry.read(cx);
-        let Some(session) = self.selected.and_then(|id| registry.session(id)) else {
+        let Some(Tab::Session(id)) = self.selected else {
+            return;
+        };
+        let Some(session) = registry.session(id) else {
             return;
         };
         if session.conversation.status() == Status::Done && window.is_window_active() {
@@ -357,17 +369,34 @@ impl SpacesView {
         });
     }
 
-    /// Shows the last Session of the Space of `directory`, which is added, and given a Session,
-    /// unless it has one.
+    /// Shows the last tab of the Space of `directory`, which is added, and given a Terminal, unless
+    /// it has one. Where there are no Terminals, that is a Session.
     fn add_space(&mut self, directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let spaces = self.registry.read(cx).spaces();
         let found = spaces.iter().position(|s| s.directory == directory);
-        match found.map(|space| (space, spaces[space].sessions.last().map(|s| s.id))) {
-            Some((_, Some(id))) => self.select(id, window, cx),
+        match found.map(|space| (space, spaces[space].tabs().last().copied())) {
+            Some((_, Some(tab))) => self.select(tab, window, cx),
+            Some((space, None)) if TERMINALS => self.open_terminal(&spaces[space].directory),
             Some((space, None)) => self.open_session(space, FIRST_AGENT, cx),
             // Comes back here once the Server has it.
             None => self.send(Request::AddSpace { directory }),
         }
+    }
+
+    fn open_terminal(&self, directory: &Path) {
+        self.send(Request::OpenTerminal {
+            directory: directory.to_owned(),
+        });
+    }
+
+    /// The Session that changed last, else a Terminal.
+    fn any_tab(&self, cx: &App) -> Option<Tab> {
+        let registry = self.registry.read(cx);
+        let session = registry.latest().map(Tab::Session);
+        session.or_else(|| {
+            let mut terminals = registry.spaces().iter().flat_map(|s| &s.terminals);
+            terminals.next_back().map(|t| Tab::Terminal(t.id))
+        })
     }
 
     fn send(&self, request: Request) {
@@ -390,13 +419,27 @@ impl SpacesView {
             Change::SessionOpened {
                 session,
                 yours: true,
-            } => self.select(session, window, cx),
-            Change::SessionClosed(id) => {
-                self.views.remove(&id);
-                self.collapsed.remove(&id);
-                if self.selected == Some(id) {
+            } => self.select(Tab::Session(session), window, cx),
+            Change::TerminalOpened {
+                terminal,
+                yours: true,
+            } => self.select(Tab::Terminal(terminal), window, cx),
+            Change::TabClosed { tab, space } => {
+                match tab {
+                    Tab::Session(id) => {
+                        self.views.remove(&id);
+                        self.collapsed.remove(&id);
+                    }
+                    Tab::Terminal(id) => {
+                        self.terminals.remove(&id);
+                    }
+                }
+                if self.selected == Some(tab) {
                     self.selected = None;
-                    if let Some(next) = self.registry.read(cx).latest() {
+                    let spaces = self.registry.read(cx).spaces();
+                    let beside = spaces.iter().find(|s| s.directory == space);
+                    let beside = beside.and_then(|s| s.tab_beside(tab));
+                    if let Some(next) = beside.or_else(|| self.any_tab(cx)) {
                         self.select(next, window, cx);
                     }
                 }
@@ -457,8 +500,20 @@ impl SpacesView {
         });
     }
 
-    fn select(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(id);
+    fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(tab);
+        let id = match tab {
+            Tab::Session(id) => id,
+            Tab::Terminal(id) => {
+                let view = self.terminals.entry(id).or_insert_with(|| {
+                    let (registry, requests) = (self.registry.clone(), self.requests.clone());
+                    cx.new(|cx| TerminalView::new(registry, id, requests, cx))
+                });
+                view.update(cx, |view, cx| view.focus(window, cx));
+                cx.notify();
+                return;
+            }
+        };
         // Else it could be under a collapsed Parent, with no row to show it.
         for ancestor in self.registry.read(cx).ancestors(id) {
             self.collapsed.remove(&ancestor);
@@ -476,13 +531,63 @@ impl SpacesView {
         cx.notify();
     }
 
+    /// The tabs of the Space of what is selected. A Child has none of its own: that of its oldest
+    /// Parent stands for it.
+    fn tab_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let selected = self.selected?;
+        let registry = self.registry.read(cx);
+        let space = registry.space_holding(selected)?;
+        let current = match selected {
+            Tab::Session(id) => Tab::Session(registry.ancestors(id).last().unwrap_or(id)),
+            terminal => terminal,
+        };
+        let mut terminals = 0;
+        let tabs: Vec<_> = space
+            .tabs()
+            .into_iter()
+            .map(|tab| {
+                let label = match tab {
+                    Tab::Terminal(_) => {
+                        terminals += 1;
+                        format!("{} {terminals}", tr("Terminal", "터미널"))
+                    }
+                    Tab::Session(id) => registry.session(id).map(shown_title).unwrap_or_default(),
+                };
+                let label = SharedString::from(label);
+                let id = match tab {
+                    Tab::Terminal(id) => format!("tab-terminal-{id:?}"),
+                    Tab::Session(id) => format!("tab-session-{id}"),
+                };
+                Button::new(SharedString::from(id))
+                    .ghost()
+                    .small()
+                    .selected(tab == current)
+                    .accessibility_label(tr(format!("Tab {label}"), format!("탭 {label}")))
+                    .child(div().max_w(px(160.)).truncate().child(label))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+            })
+            .collect();
+        Some(
+            h_flex()
+                .id("tabs")
+                .flex_none()
+                .overflow_x_scroll()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .children(tabs),
+        )
+    }
+
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         // With no Server, what is picked or typed would go nowhere.
         let unattached = self.requests.is_closed();
         let spaces = self.registry.read(cx).spaces();
         // A Space is listed while something in it is open.
         let open = spaces.iter().enumerate();
-        let open = open.filter(|(_, space)| !space.sessions.is_empty());
+        let open = open.filter(|(_, space)| !space.tabs().is_empty());
         let space_rows: Vec<AnyElement> = open
             .clone()
             .map(|(index, space)| self.space_row(index, space, cx))
@@ -575,11 +680,13 @@ impl SpacesView {
         )
     }
 
-    /// The Space at `index`, which shows the latest of its Sessions when clicked.
+    /// The Space at `index`, which shows the latest of its Sessions, else its last Terminal, when
+    /// clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space_name(&space.directory).into();
-        let latest = space.latest().map(|s| s.id);
-        let selected = space.sessions.iter().any(|s| self.selected == Some(s.id));
+        let latest = space.latest().map(|s| Tab::Session(s.id));
+        let latest = latest.or_else(|| space.tabs().last().copied());
+        let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
             .gap_1()
             .child(
@@ -592,13 +699,14 @@ impl SpacesView {
                         .accessibility_label(name.clone())
                         .child(div().w_full().truncate().child(name.clone()))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(id) = latest {
-                                this.select(id, window, cx);
+                            if let Some(tab) = latest {
+                                this.select(tab, window, cx);
                             }
                         })),
                 ),
             )
-            .child(self.new_session_button(index, &name, cx))
+            .children(TERMINALS.then(|| self.new_terminal_button(index, &space.directory, cx)))
+            .children(self.agent_button(index, &name, cx))
             .into_any_element()
     }
 
@@ -657,36 +765,63 @@ impl SpacesView {
             .on_click(cx.listener(move |this, _, window, cx| this.close(id, window, cx)))
     }
 
-    /// The `+` of the Space at `index`. It asks which Agent, when there is more than one.
-    fn new_session_button(&self, index: usize, name: &str, cx: &Context<Self>) -> AnyElement {
-        let button = Button::new(("new-session", index))
+    /// The `+` of the Space at `index`.
+    fn new_terminal_button(
+        &self,
+        index: usize,
+        directory: &Path,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = space_name(directory);
+        let directory = directory.to_owned();
+        Button::new(("new-terminal", index))
             .ghost()
             .xsmall()
             .icon(IconName::Plus)
+            .accessibility_label(tr(
+                format!("New Terminal in {name}"),
+                format!("{name}에 새 터미널"),
+            ))
+            .tooltip(tr("New Terminal", "새 터미널"))
+            .on_click(cx.listener(move |this, _, _, _| this.open_terminal(&directory)))
+    }
+
+    /// The menu of the Agents that start a Session in the Space at `index`, beside its `+`. Where
+    /// there are no Terminals it is the `+`, and asks which Agent only when there are several.
+    fn agent_button(&self, index: usize, name: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        if TERMINALS && self.agents.is_empty() {
+            return None;
+        }
+        let button = Button::new(("new-session", index))
+            .ghost()
+            .xsmall()
+            .icon(if TERMINALS {
+                IconName::ChevronDown
+            } else {
+                IconName::Plus
+            })
             .disabled(self.agents.is_empty())
             .accessibility_label(tr(
                 format!("New Session in {name}"),
                 format!("{name}에 새 Session"),
             ))
             .tooltip(tr("New Session", "새 Session"));
-        if self.agents.len() < 2 {
-            return button
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.open_session(index, FIRST_AGENT, cx)),
-                )
-                .into_any_element();
+        if !TERMINALS && self.agents.len() < 2 {
+            let button = button.on_click(
+                cx.listener(move |this, _, _, cx| this.open_session(index, FIRST_AGENT, cx)),
+            );
+            return Some(button.into_any_element());
         }
         let (view, agents) = (cx.entity(), self.agents.clone());
-        button
-            .dropdown_menu(move |menu, window, _| {
-                agents.iter().enumerate().fold(menu, |menu, (agent, name)| {
-                    let open = window.listener_for(&view, move |this, _, _, cx| {
-                        this.open_session(index, agent, cx)
-                    });
-                    menu.item(PopupMenuItem::new(name.clone()).on_click(open))
-                })
+        let menu = button.dropdown_menu(move |menu, window, _| {
+            agents.iter().enumerate().fold(menu, |menu, (agent, name)| {
+                let open = window.listener_for(&view, move |this, _, _, cx| {
+                    this.open_session(index, agent, cx)
+                });
+                menu.item(PopupMenuItem::new(name.clone()).on_click(open))
             })
-            .into_any_element()
+        });
+        Some(menu.into_any_element())
     }
 
     /// Hides or shows the Children of `session`.
@@ -744,7 +879,7 @@ impl SpacesView {
             // Two lines: what it is, then where.
             .h_auto()
             .py_1()
-            .selected(self.selected == Some(id))
+            .selected(self.selected == Some(Tab::Session(id)))
             .accessibility_label(format!("{title}, {status}, {space}"))
             .child(
                 v_flex()
@@ -766,7 +901,9 @@ impl SpacesView {
                             .child(space.to_owned()),
                     ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select(Tab::Session(id), window, cx)),
+            )
     }
 }
 
@@ -865,8 +1002,16 @@ fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
 
 impl Render for SpacesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.selected.map(|id| self.views[&id].clone());
-        let empty: SharedString = match (self.connecting, self.agents.first()) {
+        let view = self.selected.map(|tab| match tab {
+            Tab::Session(id) => self.views[&id].clone().into_any_element(),
+            Tab::Terminal(id) => div()
+                .flex_1()
+                .min_h_0()
+                .child(self.terminals[&id].clone())
+                .into_any_element(),
+        });
+        let startable = TERMINALS || !self.agents.is_empty();
+        let empty: SharedString = match (self.connecting, startable) {
             (true, _) => match self.host() {
                 Some(host) => tr(
                     format!("Connecting to {host}…"),
@@ -875,12 +1020,12 @@ impl Render for SpacesView {
                 .into(),
                 None => tr("Connecting…", "연결하는 중…").into(),
             },
-            (false, Some(_)) => tr(
+            (false, true) => tr(
                 "Add a directory as a Space to start.",
                 "디렉터리를 Space로 추가해 시작하세요.",
             )
             .into(),
-            (false, None) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
+            (false, false) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
         div()
             .flex()
@@ -919,6 +1064,7 @@ impl Render for SpacesView {
                                 .child(empty),
                         )
                     })
+                    .children(self.tab_bar(cx))
                     .children(view),
             )
     }

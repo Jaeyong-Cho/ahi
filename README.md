@@ -3,13 +3,22 @@
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
 visually. It is in early development. You open as many conversations as you like in your project
 directories, each with an Agent of its own, running at once. The sidebar lists the directories that
-have an open one, and below them the open conversations of all of them. A conversation stays open
-until you close it, which ends its Agent and those it started, and keeps its record.
+have an open conversation or terminal, and below them the open conversations of all of them. A
+conversation stays open until you close it, which ends its Agent and those it started, and keeps its
+record.
+
+## Terminals
+
+On macOS and Linux, a newly added project opens a terminal with your shell, and the `+` of a project
+opens another. The terminals and conversations of a project are tabs. A shell goes on while the
+window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
+terminals yet.
 
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured, the `+` of a project offers two, and a newly added project starts with Claude Code:
+configured, the menu beside the `+` of a project offers two (on Windows the menu is the `+` itself,
+and a newly added project starts with Claude Code):
 
 - Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
   It needs Node.js 22 or later and a signed-in Claude Code.
@@ -19,8 +28,8 @@ configured, the `+` of a project offers two, and a newly added project starts wi
 The first start of each downloads it and takes a while.
 
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
-`%APPDATA%\ahi` on Windows. The list replaces the two above. With one Agent, `+` opens a
-conversation with it at once. With more, it asks which, and a newly added project starts with the
+`%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. On Windows,
+with one Agent, `+` opens a conversation with it at once, and a newly added project starts with the
 first:
 
 ```toml

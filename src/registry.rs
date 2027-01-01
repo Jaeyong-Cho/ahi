@@ -13,6 +13,7 @@ use crate::connection::{self, Connection, Event};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
 use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
+use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
@@ -22,6 +23,34 @@ pub struct SessionId(u64);
 impl fmt::Display for SessionId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// Tells a Terminal apart. Its numbers are those of [`SessionId`], and none is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalId(u64);
+
+/// A Terminal of a Space and what it shows: to the Server, what it last told the windows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Terminal {
+    pub id: TerminalId,
+    pub screen: Screen,
+}
+
+/// What a Space shows as a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Terminal(TerminalId),
+    Session(SessionId),
+}
+
+impl Tab {
+    /// The later one was opened after.
+    fn order(self) -> u64 {
+        match self {
+            Tab::Terminal(id) => id.0,
+            Tab::Session(id) => id.0,
+        }
     }
 }
 
@@ -109,8 +138,16 @@ pub enum Change {
         /// Whether this window asked for it.
         yours: bool,
     },
-    /// The mirror no longer holds the Session.
-    SessionClosed(SessionId),
+    TerminalOpened {
+        terminal: TerminalId,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    /// The mirror no longer holds the Session or the Terminal, which was in the Space of `space`.
+    TabClosed {
+        tab: Tab,
+        space: PathBuf,
+    },
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
@@ -124,9 +161,36 @@ pub enum Change {
 pub struct Space {
     pub directory: PathBuf,
     pub sessions: Vec<Session>,
+    pub terminals: Vec<Terminal>,
 }
 
 impl Space {
+    /// Its Terminals and its Sessions of no Parent that is there, the oldest first.
+    pub fn tabs(&self) -> Vec<Tab> {
+        let roots = self.tree().into_iter().filter(|(depth, _)| *depth == 0);
+        let sessions = roots.filter(|(_, session)| session.open);
+        let sessions = sessions.map(|(_, session)| Tab::Session(session.id));
+        let terminals = self.terminals.iter().map(|t| Tab::Terminal(t.id));
+        let mut tabs: Vec<Tab> = sessions.chain(terminals).collect();
+        tabs.sort_by_key(|tab| tab.order());
+        tabs
+    }
+
+    /// The tab to show once `closed` is gone: the one before it, else the first.
+    pub fn tab_beside(&self, closed: Tab) -> Option<Tab> {
+        let tabs = self.tabs();
+        let before = tabs.iter().rev().find(|tab| tab.order() < closed.order());
+        before.or(tabs.first()).copied()
+    }
+
+    /// Whether `tab` is one of its Terminals or Sessions.
+    pub fn holds(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Terminal(id) => self.terminals.iter().any(|t| t.id == id),
+            Tab::Session(id) => self.sessions.iter().any(|s| s.id == id),
+        }
+    }
+
     /// The Sessions, each followed by its Children, and by how many Parents each is under.
     pub fn tree(&self) -> Vec<(usize, &Session)> {
         let mut tree = Vec::with_capacity(self.sessions.len());
@@ -256,7 +320,8 @@ impl Registry {
     pub fn mirror(spaces: Vec<SpaceSnapshot>) -> Registry {
         let mut registry = Registry::default();
         for space in spaces {
-            registry.add_space(space.directory.clone());
+            let at = registry.add_space(space.directory.clone());
+            registry.spaces[at].terminals = space.terminals;
             for session in space.sessions {
                 registry.insert(space.directory.clone(), session);
             }
@@ -288,6 +353,7 @@ impl Registry {
                     .filter(|session| session.open)
                     .map(|session| session.snapshot(read_only(session)))
                     .collect(),
+                terminals: space.terminals.clone(),
             })
             .collect()
     }
@@ -313,12 +379,27 @@ impl Registry {
                 self.insert(directory, session);
                 Change::SessionOpened { session: id, yours }
             }
-            Message::SessionClosed { session } => {
-                for space in &mut self.spaces {
-                    space.sessions.retain(|s| s.id != session);
+            Message::SessionClosed { session } => self.remove(Tab::Session(session)),
+            Message::TerminalOpened {
+                directory,
+                terminal,
+                yours,
+            } => {
+                let id = terminal.id;
+                let space = self.add_space(directory);
+                self.spaces[space].terminals.push(terminal);
+                Change::TerminalOpened {
+                    terminal: id,
+                    yours,
                 }
-                Change::SessionClosed(session)
             }
+            Message::TerminalScreen { terminal, update } => {
+                if let Some(terminal) = self.terminal_mut(terminal) {
+                    terminal.screen.apply(update);
+                }
+                Change::Nothing
+            }
+            Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {
                     Change::NeedsYou(session)
@@ -337,6 +418,21 @@ impl Registry {
                 self.refused = Some(why);
                 Change::Nothing
             }
+        }
+    }
+
+    /// Takes `tab` out of a mirror.
+    fn remove(&mut self, tab: Tab) -> Change {
+        let Some(space) = self.spaces.iter_mut().find(|space| space.holds(tab)) else {
+            return Change::Nothing;
+        };
+        match tab {
+            Tab::Terminal(id) => space.terminals.retain(|t| t.id != id),
+            Tab::Session(id) => space.sessions.retain(|s| s.id != id),
+        }
+        Change::TabClosed {
+            tab,
+            space: space.directory.clone(),
         }
     }
 
@@ -483,6 +579,7 @@ impl Registry {
             self.spaces.push(Space {
                 directory,
                 sessions: Vec::new(),
+                terminals: Vec::new(),
             });
             self.spaces_unsaved = true;
             self.spaces.len() - 1
@@ -550,6 +647,42 @@ impl Registry {
             read_only: None,
         });
         (id, events)
+    }
+
+    /// A new Terminal in the Space at `space`, with an empty screen.
+    pub fn open_terminal(&mut self, space: usize) -> TerminalId {
+        self.opened += 1;
+        let id = TerminalId(self.opened);
+        let screen = Screen::default();
+        self.spaces[space].terminals.push(Terminal { id, screen });
+        id
+    }
+
+    pub fn close_terminal(&mut self, id: TerminalId) {
+        self.remove(Tab::Terminal(id));
+    }
+
+    pub fn terminal(&self, id: TerminalId) -> Option<&Terminal> {
+        let mut terminals = self.spaces.iter().flat_map(|space| &space.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    fn terminal_mut(&mut self, id: TerminalId) -> Option<&mut Terminal> {
+        let mut terminals = self.spaces.iter_mut().flat_map(|s| &mut s.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    /// Has the Terminal show `screen`, and returns what that changed.
+    pub fn show(&mut self, id: TerminalId, screen: Screen) -> Option<ScreenUpdate> {
+        let terminal = self.terminal_mut(id)?;
+        let update = terminal.screen.update_to(&screen);
+        terminal.screen = screen;
+        update
+    }
+
+    /// The Space that holds `tab`.
+    pub fn space_holding(&self, tab: Tab) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.holds(tab))
     }
 
     /// The Space that the Session is in.

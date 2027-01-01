@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
-use crate::registry::SessionId;
+use crate::registry::{SessionId, Terminal, TerminalId};
+use crate::screen::{ScreenUpdate, Size};
 
 /// That of this program, which each side tells the other.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -45,6 +46,24 @@ pub enum Request {
     OpenSession {
         directory: PathBuf,
         agent: String,
+    },
+    /// Starts a shell for a new Terminal in the Space of `directory`, which is added unless it is
+    /// there.
+    OpenTerminal {
+        directory: PathBuf,
+    },
+    /// What the user typed into the Terminal, as the bytes a terminal sends, from a window that
+    /// shows it at `size`. The Terminal takes that size.
+    Input {
+        terminal: TerminalId,
+        text: String,
+        size: Size,
+    },
+    /// The window now shows the Terminal at `size`, which it takes unless another window typed
+    /// into it last.
+    Resize {
+        terminal: TerminalId,
+        size: Size,
     },
     /// Comes back as [`Message::Unsent`] unless a turn starts with it.
     Prompt {
@@ -146,6 +165,20 @@ pub enum Message {
     /// A window is to hold the Session no longer.
     SessionClosed {
         session: SessionId,
+    },
+    TerminalOpened {
+        directory: PathBuf,
+        terminal: Terminal,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    TerminalScreen {
+        terminal: TerminalId,
+        update: ScreenUpdate,
+    },
+    /// Its shell is over.
+    TerminalClosed {
+        terminal: TerminalId,
     },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
@@ -278,6 +311,7 @@ pub struct Snapshot {
 pub struct SpaceSnapshot {
     pub directory: PathBuf,
     pub sessions: Vec<SessionSnapshot>,
+    pub terminals: Vec<Terminal>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

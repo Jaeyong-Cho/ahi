@@ -16,7 +16,8 @@ use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::protocol::{ReadOnly, Request, VERSION};
 use ahi::question::Answer;
-use ahi::registry::{Change, Registry, Session, SessionId};
+use ahi::registry::{Change, Registry, Session, SessionId, TerminalId};
+use ahi::screen::{Color, Size, Span};
 use common::fake;
 
 /// A HOME whose `config.toml` lists the fake Agent, with a notifier that only writes down what it
@@ -40,6 +41,8 @@ impl Home {
             std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         home.play(scenario);
+        // A prompt that the tests can tell from what the commands print.
+        std::fs::write(home.0.path().join(".profile"), "PS1='$ '\n").unwrap();
         home
     }
 
@@ -64,6 +67,7 @@ impl Home {
         command
             .args(args)
             .env("HOME", self.0.path())
+            .env("SHELL", "/bin/sh")
             .env("PATH", format!("{}/bin:{path}", self.0.path().display()));
         command
     }
@@ -128,7 +132,14 @@ impl Window {
         ));
         let message = message.unwrap_or_else(|| {
             let items: Vec<_> = self.sessions().map(|s| s.conversation.items()).collect();
-            panic!("no more messages, at {items:?}")
+            let screens: Vec<String> = self
+                .registry
+                .spaces()
+                .iter()
+                .flat_map(|s| &s.terminals)
+                .map(|t| t.screen.text())
+                .collect();
+            panic!("no more messages, at {items:?} {screens:?}")
         });
         self.registry.follow(message)
     }
@@ -147,6 +158,46 @@ impl Window {
                 assert!(yours);
                 return session;
             }
+        }
+    }
+
+    /// A new Terminal in the Space of the HOME of `home`.
+    fn open_terminal(&mut self, home: &Home) -> TerminalId {
+        self.client.send(Request::OpenTerminal {
+            directory: home.0.path().into(),
+        });
+        loop {
+            if let Change::TerminalOpened { terminal, yours } = self.next() {
+                assert!(yours);
+                return terminal;
+            }
+        }
+    }
+
+    fn type_in(&self, terminal: TerminalId, text: &str) {
+        self.type_at(terminal, text, Size::default());
+    }
+
+    fn type_at(&self, terminal: TerminalId, text: &str, size: Size) {
+        self.client.send(Request::Input {
+            terminal,
+            text: text.into(),
+            size,
+        });
+    }
+
+    fn screen(&self, terminal: TerminalId) -> String {
+        self.registry.terminal(terminal).unwrap().screen.text()
+    }
+
+    fn spans(&self, terminal: TerminalId) -> impl Iterator<Item = &Span> {
+        let screen = &self.registry.terminal(terminal).unwrap().screen;
+        screen.rows.iter().flat_map(|row| &row.0)
+    }
+
+    fn until_screen(&mut self, terminal: TerminalId, reached: impl Fn(&str) -> bool) {
+        while !reached(&self.screen(terminal)) {
+            self.next();
         }
     }
 
@@ -2079,4 +2130,139 @@ fn a_closed_child_answers_its_waiting_parent_and_takes_nothing_more() {
     window.until(parent, |s| s.conversation.items().len() == 6 && done(s));
     let said = window.reply_of(parent);
     assert!(said.contains("no Child Session"), "{said}");
+}
+
+#[test]
+fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+
+    window.type_in(id, "printf '\\033[31mred\\033[0m\\n'; pwd -P\r");
+
+    let directory = home.0.path().canonicalize().unwrap();
+    let directory = directory.to_str().unwrap();
+    window.until_screen(id, |screen| {
+        screen.lines().any(|line| line == "red") && screen.replace('\n', "").contains(directory)
+    });
+    let red = window.spans(id).find(|span| span.text == "red").unwrap();
+    assert_eq!(red.fg, Color::Indexed(1));
+}
+
+#[test]
+fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    let second = home.window();
+    let wide = Size {
+        cols: 100,
+        rows: 30,
+    };
+    let narrow = Size { cols: 60, rows: 10 };
+    window.type_at(id, "stty size\r", wide);
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "30 100"));
+
+    // One that only shows it does not change it.
+    second.client.send(Request::Resize {
+        terminal: id,
+        size: narrow,
+    });
+    thread::sleep(Duration::from_millis(200));
+    window.type_at(id, "clear; stty size\r", wide);
+    window.until_screen(id, |screen| screen.starts_with("30 100"));
+
+    second.type_at(id, "clear; stty size\r", narrow);
+    window.until_screen(id, |screen| screen.starts_with("10 60"));
+    // Once the one that typed is gone, the other may resize it.
+    second.client.close();
+    window.client.send(Request::Resize {
+        terminal: id,
+        size: wide,
+    });
+    window.type_at(id, "clear; stty size\r", wide);
+    window.until_screen(id, |screen| screen.starts_with("30 100"));
+    assert_eq!(
+        window.registry.terminal(id).unwrap().screen.rows.len(),
+        usize::from(wide.rows)
+    );
+}
+
+/// The number that `echo pid=$$` printed on the screen.
+fn shell_pid(window: &mut Window, id: TerminalId) -> String {
+    let printed = |screen: &str| {
+        let line = screen
+            .lines()
+            .find_map(|line| line.strip_prefix("pid="))
+            .map(str::to_owned);
+        line.filter(|pid| pid.parse::<u32>().is_ok())
+    };
+    window.type_in(id, "echo pid=$$\r");
+    window.until_screen(id, |screen| printed(screen).is_some());
+    printed(&window.screen(id)).unwrap()
+}
+
+#[test]
+fn a_shell_and_its_screen_go_on_while_the_window_is_closed() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    let pid = shell_pid(&mut window, id);
+    window.type_in(id, "sleep 1; echo slept\r");
+    window.client.close();
+
+    let mut window = home.window();
+
+    assert!(window.screen(id).contains(&format!("pid={pid}")));
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "slept"));
+    window.type_in(id, "clear\r");
+    window.until_screen(id, |screen| !screen.contains("pid="));
+    assert_eq!(shell_pid(&mut window, id), pid);
+
+    home.stop();
+    for _ in 0..500 {
+        if is_running(&pid) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(!is_running(&pid), "{pid} is running");
+}
+
+#[test]
+fn a_terminal_closes_in_every_window_once_its_shell_is_over() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    let other = window.open_terminal(&home);
+    let mut second = home.window();
+
+    window.type_in(id, "exit\r");
+
+    for window in [&mut window, &mut second] {
+        while window.registry.terminal(id).is_some() {
+            window.next();
+        }
+        assert!(window.registry.terminal(other).is_some());
+    }
+    assert!(home.window().registry.terminal(id).is_none());
+}
+
+#[test]
+fn a_flood_of_output_reaches_a_window_as_few_screens() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+
+    window.type_in(id, "yes | head -n 300000; echo flooded\r");
+
+    let mut changes = 0;
+    while !window.screen(id).lines().any(|line| line == "flooded") {
+        window.next();
+        changes += 1;
+    }
+    assert!(changes < 1000, "{changes} changes");
+    // One that attaches then has the same screen.
+    window.type_in(id, "clear; echo still\r");
+    window.until_screen(id, |screen| screen.starts_with("still\n"));
+    assert_eq!(home.window().screen(id), window.screen(id));
 }
