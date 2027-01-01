@@ -59,6 +59,12 @@ enum Input {
     Continued(ClientId, Asked, Result<Vec<Listed>, String>),
 }
 
+/// What a command asked of a Session whose conversation the user is yet to pick.
+struct Held {
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
 /// A [`Request::Run`] that the Server took.
 struct Asked {
     terminal: TerminalId,
@@ -180,6 +186,8 @@ struct Server {
     commands: HashMap<TerminalId, ClientId>,
     /// The prompts of commands that wait for the history of their Session to be read.
     queued: HashMap<SessionId, String>,
+    /// Until the user picks its conversation, or prompts it as it is.
+    held: HashMap<SessionId, Held>,
     /// The id of the latest Question.
     asked: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
@@ -215,6 +223,7 @@ async fn serve(
         askers: HashMap::new(),
         commands: HashMap::new(),
         queued: HashMap::new(),
+        held: HashMap::new(),
         asked: 0,
         terminals: HashMap::new(),
         behind: HashSet::new(),
@@ -450,6 +459,7 @@ impl Server {
             }
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
+                self.held.remove(&session);
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
                 }
@@ -639,12 +649,17 @@ impl Server {
         }
         let space = self.registry.space_of(current).expect("found above");
         let space = space.directory.clone();
+        let held = self.held.remove(&current);
+        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
         // Closed first, as the one to open may be below it. Told last, so that no window has
         // nothing selected in between.
         let closed = self.registry.close(current);
         let id = self
             .registry
-            .reopen(&name, conversation, space, directory, place);
+            .reopen(&name, conversation, space, directory.clone(), place);
+        if model.is_some() {
+            self.registry.direct(id, directory, model);
+        }
         // The command that waits in its Terminal now waits for this one.
         if let Some(terminal) = terminal {
             self.registry.take_over(id, terminal);
@@ -654,6 +669,7 @@ impl Server {
         }
         self.opened(client, id);
         self.closed(closed);
+        self.prompt_for_command(client, id, prompt);
     }
 
     fn ask_close(&mut self, client: ClientId, closing: Closing) {
@@ -727,6 +743,7 @@ impl Server {
             self.end_waits(id);
             self.end_asks(id);
             self.queued.remove(&id);
+            self.held.remove(&id);
             self.broadcast(|_| Message::SessionClosed { session: id });
             let terminal = self.registry.session(id).and_then(|s| s.terminal);
             if let Some(terminal) = terminal
@@ -807,7 +824,8 @@ impl Server {
         let conversations =
             self.registry
                 .conversations(&command.agent.name, &command.directory, listed);
-        match conversations.into_iter().find(|past| !past.open) {
+        // The last one, which is refused while it is open.
+        match conversations.into_iter().next() {
             Some(past) => self.open_past(client, command, &past.id),
             None => self.refuse_command(
                 client,
@@ -835,16 +853,22 @@ impl Server {
 
     fn open_new(&mut self, client: ClientId, command: Asked, picks: bool) {
         let space = self.space_of_terminal(command.terminal);
-        let (id, events) =
-            self.registry
-                .open_in(space, &command.agent, command.directory, command.model);
+        let model = command.model.clone();
+        let (id, events) = self
+            .registry
+            .open_in(space, &command.agent, command.directory, model);
         self.registry.take_over(id, command.terminal);
         if picks {
             self.registry.pick(id);
         }
         self.forward(id, events);
         self.opened(client, id);
-        self.prompt_for_command(client, id, command.prompt);
+        if picks {
+            let (model, prompt) = (command.model, command.prompt);
+            self.held.insert(id, Held { model, prompt });
+        } else {
+            self.prompt_for_command(client, id, command.prompt);
+        }
     }
 
     /// As [`Server::open_new`], for `conversation` of the Agent.

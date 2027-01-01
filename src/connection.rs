@@ -610,16 +610,17 @@ pub fn resume(
 }
 
 /// As [`resume`], for a session whose history ahi does not have: it is passed on, and then
-/// [`Event::Loaded`]. The session keeps its own settings.
+/// [`Event::Loaded`]. The session keeps its own settings, but for those in `settings`.
 pub fn load(
     agent: &Agent,
     directory: &Path,
     id: &str,
     session: &str,
+    settings: ModelDefaults,
 ) -> (Connection, Receiver<Event>) {
     let startup = Startup::Resume {
         session: session.to_owned(),
-        settings: ModelDefaults::new(),
+        settings,
         recall: true,
     };
     spawn(agent, directory, id, startup)
