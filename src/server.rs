@@ -378,6 +378,8 @@ impl Server {
             Input::Agent(session, Event::Failed(why)) if self.starting.contains_key(&session) => {
                 let starting = self.starting.remove(&session).expect("just found");
                 self.refuse_starting(session, starting, why);
+                // A wait for a Child that was to reopen has no new turn to wait for.
+                self.settle();
             }
             Input::Agent(session, Event::Ready)
                 if matches!(self.starting.get(&session), Some(Starting::Reopened(_))) =>
@@ -1468,7 +1470,8 @@ impl Server {
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
             let children = space.sessions.iter().filter(|s| {
-                (s.open || s.untold) && s.parent == Some(from) && !self.starting.contains_key(&s.id)
+                let new = matches!(self.starting.get(&s.id), Some(Starting::New { .. }));
+                (s.open || s.untold) && s.parent == Some(from) && !new
             });
             Ok(children.map(|child| child.id).collect())
         } else {
@@ -1513,8 +1516,7 @@ impl Server {
                 Some(message) => Reason::Message { message },
                 None => {
                     let statuses = waiter.awaited.iter().filter_map(|&id| {
-                        let session = self.registry.session(id)?;
-                        Some(session.status())
+                        Some(self.awaited_status(self.registry.session(id)?))
                     });
                     let statuses: Vec<Status> = statuses.collect();
                     let working = |status: &Status| *status == Status::Working;
@@ -1538,11 +1540,30 @@ impl Server {
         }
     }
 
+    /// Whether the closed Child of `id` is being opened again.
+    fn reopening(&self, id: SessionId) -> bool {
+        matches!(self.starting.get(&id), Some(Starting::Reopened(_)))
+    }
+
+    /// The Status that `ahi wait` goes by. A Child that is being opened again is working until
+    /// its new turn.
+    fn awaited_status(&self, session: &Session) -> Status {
+        if self.reopening(session.id) {
+            Status::Working
+        } else {
+            session.status()
+        }
+    }
+
     fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
-            let reply = session.conversation.latest_reply().map(str::to_owned);
-            let (outcome, error) = match &session.conversation.turn_end {
+            // What an earlier turn came to is not what is waited for.
+            let earlier = self.reopening(id);
+            let reply = session.conversation.latest_reply().filter(|_| !earlier);
+            let reply = reply.map(str::to_owned);
+            let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
+            let (outcome, error) = match end {
                 Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
                 Some(TurnEnd::Cancelled) => (Some(TurnOutcome::Cancelled), None),
                 Some(TurnEnd::Failed(why)) => (Some(TurnOutcome::Failed), Some(why.clone())),
@@ -1552,7 +1573,7 @@ impl Server {
                 id: self.registry.key(id)?.to_owned(),
                 outcome,
                 error,
-                status: session.status(),
+                status: self.awaited_status(session),
                 reply,
             })
         });
@@ -1561,7 +1582,7 @@ impl Server {
         for &id in &waiter.awaited {
             // Only its Parent, and only of a turn that is over.
             if self.registry.session(id).is_some_and(|session| {
-                session.parent == Some(waiter.from) && !session.status().turn_open()
+                session.parent == Some(waiter.from) && !self.awaited_status(session).turn_open()
             }) {
                 self.registry.told(id);
             }

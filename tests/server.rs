@@ -3419,6 +3419,61 @@ fn what_is_sent_while_a_child_reopens_starts_its_turns_in_order() {
     assert_eq!(said, ["one", "two", "three"]);
 }
 
+/// A Parent in a long turn, as `ahi wait` needs, whose Child the user closed and whose `ahi send`
+/// another Session is about to run.
+fn waiting_parent_of_a_closed_child() -> (Home, Window, [(SessionId, String); 2]) {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["long", [{{"wait": 60000}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, from), (child, to)] = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: child });
+    window.until_closed(child);
+    window.prompt(parent, "long");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    (home, window, [(parent, from), (child, to)])
+}
+
+#[test]
+fn ahi_wait_waits_for_the_new_turn_of_a_child_that_is_reopening() {
+    let (home, _window, [(_, from), (_, to)]) = waiting_parent_of_a_closed_child();
+    home.play(SLOW_LOAD);
+    let sent = home.sending(&to, &to, "more");
+
+    let without = home.waiting(&from);
+    let by_id = home
+        .command(&["wait", &to])
+        .env("AHI_SESSION", &from)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for waiting in [without, by_id] {
+        let printed = String::from_utf8(over(waiting).stdout).unwrap();
+        let printed = last_printed(&printed);
+        let child = &printed["sessions"][0];
+        assert_eq!(child["status"], "done", "{printed}");
+        let reply = child["reply"].as_str().unwrap();
+        assert!(reply.ends_with(">more</ahi>"), "{printed}");
+    }
+    assert!(over(sent).status.success());
+}
+
+#[test]
+fn ahi_wait_is_settled_when_a_child_cannot_reopen() {
+    let (home, _window, [(_, from), (_, to)]) = waiting_parent_of_a_closed_child();
+    home.play(r#"[{"load_session": [{"wait": 2000}, {"fail": "boom"}]}]"#);
+    let sent = home.sending(&to, &to, "more");
+
+    let waiting = home.waiting(&from);
+
+    let printed = String::from_utf8(over(waiting).stdout).unwrap();
+    let printed = last_printed(&printed);
+    assert_eq!(printed["reason"], "done", "{printed}");
+    assert_eq!(printed["sessions"][0]["outcome"], "completed", "{printed}");
+    assert!(refused(sent).contains("boom"));
+}
+
 #[test]
 fn ahi_send_to_a_closed_session_without_an_open_parent_is_refused() {
     let (home, mut window, [(parent, from), (_, to)]) = closed_child();
