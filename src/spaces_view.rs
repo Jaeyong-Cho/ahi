@@ -75,8 +75,8 @@ pub struct SpacesView {
     front: HashMap<SpaceId, Tab>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
-    /// The Spaces whose Sessions are folded away.
-    folded: HashSet<SpaceId>,
+    /// The Spaces whose Sessions are collapsed away.
+    collapsed_spaces: HashSet<SpaceId>,
     shortcuts: Shortcuts,
     _subscriptions: [Subscription; 2],
 }
@@ -152,7 +152,7 @@ impl SpacesView {
             selected: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),
-            folded: HashSet::new(),
+            collapsed_spaces: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
             _subscriptions: [observed, activated],
         };
@@ -207,7 +207,7 @@ impl SpacesView {
         self.selected = None;
         self.front.clear();
         self.collapsed.clear();
-        self.folded.clear();
+        self.collapsed_spaces.clear();
         self.shortcuts.reset();
         self.attach(window, cx);
         cx.notify();
@@ -458,7 +458,7 @@ impl SpacesView {
                 }
                 let there = self.registry.read(cx).space(space);
                 if there.is_none_or(|space| space.tabs().is_empty()) {
-                    self.folded.remove(&space);
+                    self.collapsed_spaces.remove(&space);
                 }
                 if self.selected == Some(tab) {
                     self.selected = None;
@@ -792,8 +792,8 @@ impl SpacesView {
         let name: SharedString = space.name().into();
         let shown = space.shown_tab();
         let id = space.id;
-        let folded = self.folded.contains(&id);
-        let status = space.status().filter(|_| folded);
+        let collapsed = self.collapsed_spaces.contains(&id);
+        let status = space.status().filter(|_| collapsed);
         let status = status.map(|status| status_word(status, cx));
         let label = match status {
             Some((word, _)) => format!("{name}, {word}").into(),
@@ -801,22 +801,18 @@ impl SpacesView {
         };
         // It stands for what is selected in it, unless a row of that Session shows it.
         let selected = self.selected.is_some_and(|tab| {
-            let has_row = match tab {
-                Tab::Session(id) => {
-                    let mut ancestors = self.registry.read(cx).ancestors(id);
-                    !folded && !ancestors.any(|ancestor| self.collapsed.contains(&ancestor))
-                }
-                Tab::Terminal(_) => false,
-            };
+            let has_row = matches!(tab, Tab::Session(session) if self.has_row(id, session, cx));
             space.holds(tab) && !has_row
         });
         // Room for the arrow in every Space row, so that they line up.
         let arrow = (!space.sessions.is_empty()).then(|| {
-            let button_id = ("fold-space", index);
-            fold_button(button_id, &name, folded).on_click(cx.listener(move |this, _, _, cx| {
-                toggle(&mut this.folded, id);
-                cx.notify();
-            }))
+            let button_id = ("collapse-space", index);
+            collapse_button(button_id, &name, collapsed).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    toggle(&mut this.collapsed_spaces, id);
+                    cx.notify();
+                },
+            ))
         });
         h_flex()
             .gap_1()
@@ -848,24 +844,23 @@ impl SpacesView {
             .into_any_element()
     }
 
-    /// The Sessions of `space`, each followed by its Children, unless it is folded.
+    /// Whether the Session has a row: neither its Space nor a Parent above it is collapsed.
+    fn has_row(&self, space: SpaceId, session: SessionId, cx: &Context<Self>) -> bool {
+        let mut ancestors = self.registry.read(cx).ancestors(session);
+        !self.collapsed_spaces.contains(&space)
+            && !ancestors.any(|ancestor| self.collapsed.contains(&ancestor))
+    }
+
+    /// The rows of the Sessions of `space`, each followed by its Children.
     fn session_rows(&self, space: &Space, cx: &Context<Self>) -> Vec<AnyElement> {
-        if self.folded.contains(&space.id) {
-            return Vec::new();
-        }
         let name = space.name();
         let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
-        // Rows deeper than this are below a collapsed Parent.
-        let mut hidden_below = None;
         space
             .tree()
             .into_iter()
-            .filter_map(|(depth, session)| {
-                if hidden_below.is_some_and(|parent| depth > parent) {
-                    return None;
-                }
+            .filter(|(_, session)| self.has_row(space.id, session.id, cx))
+            .map(|(depth, session)| {
                 let collapsed = self.collapsed.contains(&session.id);
-                hidden_below = collapsed.then_some(depth);
                 let status = if collapsed {
                     space.most_urgent_status(session)
                 } else {
@@ -879,15 +874,13 @@ impl SpacesView {
                 let toggle = parents
                     .contains(&session.id)
                     .then(|| self.collapse_toggle(session, collapsed, cx));
-                Some(
-                    h_flex()
-                        // One step under its Space, and one more under each Parent.
-                        .pl(px(12. * (depth + 1) as f32))
-                        .child(div().w_5().flex_none().children(toggle))
-                        .child(row)
-                        .child(self.close_button(session, cx))
-                        .into_any_element(),
-                )
+                h_flex()
+                    // One step under its Space, and one more under each Parent.
+                    .pl(px(12. * (depth + 1) as f32))
+                    .child(div().w_5().flex_none().children(toggle))
+                    .child(row)
+                    .child(self.close_button(session, cx))
+                    .into_any_element()
             })
             .collect()
     }
@@ -979,7 +972,7 @@ impl SpacesView {
     ) -> impl IntoElement + use<> {
         let id = session.id;
         let button_id = SharedString::from(format!("collapse-{id}"));
-        fold_button(button_id, &shown_title(session), collapsed).on_click(cx.listener(
+        collapse_button(button_id, &shown_title(session), collapsed).on_click(cx.listener(
             move |this, _, _, cx| {
                 toggle(&mut this.collapsed, id);
                 cx.notify();
@@ -1029,8 +1022,8 @@ fn toggle<T: std::hash::Hash + Eq>(set: &mut HashSet<T>, id: T) {
 }
 
 /// The arrow that hides or shows what is under `name`.
-fn fold_button(id: impl Into<ElementId>, name: &str, folded: bool) -> Button {
-    let (icon, label) = if folded {
+fn collapse_button(id: impl Into<ElementId>, name: &str, collapsed: bool) -> Button {
+    let (icon, label) = if collapsed {
         (
             IconName::ChevronRight,
             tr(format!("Expand {name}"), format!("{name} 펼치기")),
