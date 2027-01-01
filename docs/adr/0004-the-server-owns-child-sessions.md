@@ -6,7 +6,7 @@ An Agent should be able to hand part of its work to another Agent, with the user
 
 - **hc itself**: it runs Agents in terminals and draws their TUIs, so there is no conversation for ahi to draw (ADR 0003).
 - **The subagents of the Agent**: only some Agents have them, and the user can neither follow one as it goes nor answer it.
-- **MCP tools**: a command in the shell works the same for every Agent, so the MCP server only gives instructions that name it.
+- **MCP tools**: a command in the shell works the same for every Agent, so the MCP server only gives instructions that name it. `ahi ask` is a command for the same reason (ADR 0002).
 
 ## Consequences
 
