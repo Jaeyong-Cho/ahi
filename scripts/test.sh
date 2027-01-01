@@ -1,0 +1,16 @@
+#!/bin/bash
+# The check before a merge into `develop`: `cargo test`, unless the branch changed only files that
+# neither the build nor a test reads. Arguments go to `cargo test`.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+# Without renames, so that a source file moved into `docs` still counts.
+changed=$(
+  git diff --name-only --no-renames "$(git merge-base develop HEAD)"
+  git ls-files --others --exclude-standard
+)
+if [[ -n $changed ]] && ! grep -qvE '^(docs|\.github|\.githooks)/|^[^/]+\.md$|^\.gitignore$' <<<"$changed"; then
+  echo 'Nothing that the build or a test reads has changed: no tests to run.'
+  exit 0
+fi
+exec cargo test --release --locked "$@"
