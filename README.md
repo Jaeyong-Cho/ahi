@@ -14,6 +14,11 @@ opens another. The terminals and conversations of a project are tabs. A shell go
 window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
 terminals yet.
 
+When the Server starts again, the tabs are as you left them, also after it was killed: in their
+order and with their names, each terminal with a new shell in the directory that the last one was
+in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
+again.
+
 Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
 terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
 A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
@@ -33,18 +38,21 @@ give it to the shell or the prompt.
 | --- | --- | --- |
 | `N` | | Adds a project |
 | `T` | `c` | Opens a terminal in the project (on Windows, a conversation) |
-| `W` | `x` | Closes the tab, or the Child Session shown |
+| `W` | `x` | Closes the tab, with its shell and conversation, or the Child Session shown |
 | | `&` | Closes the project: all its terminals and conversations |
 | `1` to `9` | `1` to `9` | Goes to that tab |
 | `[` and `]` with Shift | `p` and `n` | Goes to the previous or next tab |
 | | `w` | Lists the tabs to pick from |
 | | `s` | Lists the projects to pick from |
-| | `,` | Renames the tab (a terminal's name lasts until the Server stops) |
+| | `,` | Renames the tab |
 | | `d` | Closes the window; shells and Agents go on |
 
-In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it. Closing asks
-first only when an Agent is at work. Closing a conversation that `claude` or `codex` opened returns to
-its shell.
+In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
+
+Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
+that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
+project takes the project off the list. Closing only a conversation that `claude` or `codex` opened,
+by `/exit` or its close button, returns to its shell; closing its tab ends both.
 
 ## Agent
 
@@ -146,7 +154,8 @@ registered developer, so a downloaded one is warned about:
 ## Update
 
 When there is a newer release, an update button appears at the top right. It installs the release,
-and then restarts the app into it.
+and then restarts the app into it. Beside the button that restarts, it says how many conversations
+and shells that ends. Their tabs come back, as after any restart of the Server.
 
 ## Language
 

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ahi::language::tr;
+use ahi::protocol::Ending;
 use ahi::update::{Repository, Version};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -39,14 +40,29 @@ pub struct UpdateButton {
 }
 
 /// What restarting the Server would end, to be said before it is done.
-pub fn warning(working: usize) -> Option<SharedString> {
-    (working > 0).then(|| {
-        tr(
-            format!("Working Sessions: {working}. Restarting stops their turns."),
-            format!("작업 중인 Session이 {working}개 있습니다. 다시 시작하면 작업이 끊깁니다."),
-        )
-        .into()
-    })
+pub fn warning(ending: Ending) -> Option<SharedString> {
+    let Ending {
+        working,
+        sessions,
+        shells,
+    } = ending;
+    // An older Server counts only those at work.
+    let sessions = sessions.max(working);
+    if sessions == 0 && shells == 0 {
+        return None;
+    }
+    let mut said = tr(
+        format!("Restarting ends Sessions: {sessions}, shells: {shells}."),
+        format!("다시 시작하면 Session {sessions}개와 셸 {shells}개가 끝납니다."),
+    );
+    if working > 0 {
+        said.push(' ');
+        said.push_str(&tr(
+            format!("Working Sessions: {working}, whose turns stop."),
+            format!("작업 중인 Session {working}개는 작업이 끊깁니다."),
+        ));
+    }
+    Some(said.into())
 }
 
 /// Ends the Server, and with it every Agent, and restarts the app, from `path` when a release was
@@ -175,7 +191,7 @@ impl Render for UpdateButton {
                 )
                 .into(),
             ),
-            Update::Installed(_) => warning(self.spaces.read(cx).working(cx)),
+            Update::Installed(_) => warning(self.spaces.read(cx).ending(cx)),
             _ => None,
         };
         row.child(div().occlude().child(button))

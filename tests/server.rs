@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
-use ahi::protocol::{PastConversation, ReadOnly, Request, VERSION};
+use ahi::protocol::{Closing, Ending, PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
@@ -638,7 +638,15 @@ fn a_server_of_another_version_is_refused() {
         .unwrap();
 
     let mismatch = error.get_ref().unwrap().downcast_ref::<Mismatch>().unwrap();
-    assert_eq!((mismatch.version.as_str(), mismatch.working), ("0.0.0", 2));
+    // One of before it told of Sessions and shells tells of none.
+    let ending = Ending {
+        working: 2,
+        ..Ending::default()
+    };
+    assert_eq!(
+        (mismatch.version.as_str(), mismatch.ending),
+        ("0.0.0", ending)
+    );
     let said = error.to_string();
     assert!(said.contains("0.0.0") && said.contains(VERSION), "{said}");
     server.join().unwrap();
@@ -655,11 +663,12 @@ fn a_server_of_another_version_is_stopped() {
 }
 
 #[test]
-fn the_hello_of_the_server_says_how_many_sessions_are_working() {
+fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 60000}]"#);
     let mut window = home.window();
     let working = window.open_session(&home);
     window.open_session(&home);
+    window.open_terminal(&home);
     window.prompt(working, "hi");
     window.until(working, |s| s.conversation.items().len() == 2);
 
@@ -672,7 +681,9 @@ fn the_hello_of_the_server_says_how_many_sessions_are_working() {
 
     assert_eq!(
         said,
-        format!("{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1}}}}\n")
+        format!(
+            "{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1,\"sessions\":2,\"shells\":1}}}}\n"
+        )
     );
 }
 
@@ -3092,4 +3103,200 @@ fn resume_in_the_session_of_a_command_keeps_the_place_of_its_terminal() {
     assert_eq!(window.tabs(), [Tab::Session(resumed)]);
     window.close(resumed);
     window.until_line(terminal, "back");
+}
+
+/// The name and what `pwd -P` prints in each tab of the first Space, which are all Terminals.
+fn named_directories(window: &mut Window) -> Vec<(Option<String>, String)> {
+    let tabs = window.tabs();
+    tabs.into_iter()
+        .map(|tab| {
+            let Tab::Terminal(id) = tab else {
+                panic!("{tab:?} is no Terminal")
+            };
+            window.type_in(id, "clear; echo \"at=$(pwd -P)\"\r");
+            let at = |screen: &str| {
+                let line = screen.lines().find_map(|line| line.strip_prefix("at="));
+                line.map(str::to_owned)
+            };
+            window.until_screen(id, |screen| at(screen).is_some());
+            let name = window.registry.terminal(id).unwrap().name.clone();
+            (name, at(&window.screen(id)).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_directories() {
+    for killed in [false, true] {
+        let home = Home::new("[]");
+        let mut server = home.command(&["server"]).spawn().unwrap();
+        while !home.directory().join(client::SOCKET).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut window = home.window();
+        let first = window.open_terminal(&home);
+        let second = window.open_terminal(&home);
+        window.type_in(first, "mkdir sub && cd sub && echo moved\r");
+        window.until_line(first, "moved");
+        window.client.send(Request::Rename {
+            tab: Tab::Terminal(second),
+            name: "build".into(),
+        });
+        while window.registry.terminal(second).unwrap().name.is_none() {
+            window.next();
+        }
+        if killed {
+            // Longer than a change waits to be saved.
+            thread::sleep(Duration::from_secs(1));
+            server.kill().unwrap();
+        } else {
+            home.stop();
+        }
+        server.wait().unwrap();
+
+        let mut window = home.window();
+
+        let root = home.0.path().canonicalize().unwrap();
+        let root = root.to_str().unwrap();
+        assert_eq!(
+            named_directories(&mut window),
+            [
+                (None, format!("{root}/sub")),
+                (Some("build".to_owned()), root.to_owned()),
+            ],
+            "killed: {killed}"
+        );
+    }
+}
+
+#[test]
+fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_that_shell() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let first = window.open_terminal(&home);
+    window.type_in(first, "mkdir sub && cd sub && claude cwd\r");
+    let session = window.opened_by_command();
+    answered(&mut window, session, "cwd");
+    window.client.send(Request::Seen { session });
+    window.until(session, |s| s.conversation.status() == Status::Idle);
+    window.open_terminal(&home);
+    home.stop();
+
+    let mut window = home.window_running("/bin/sh");
+
+    let tabs = window.tabs();
+    let [Tab::Session(session), Tab::Terminal(_)] = tabs[..] else {
+        panic!("{tabs:?}")
+    };
+    assert_eq!(window.status(session), Status::Idle);
+    let terminal = window.session(session).terminal.unwrap();
+
+    window.close(session);
+
+    assert_eq!(window.tabs(), [Tab::Terminal(terminal), tabs[1]]);
+    window.type_in(terminal, "clear; basename \"$PWD\"\r");
+    window.until_screen(terminal, |screen| screen.lines().any(|line| line == "sub"));
+}
+
+#[test]
+fn what_was_stored_without_a_layout_still_loads() {
+    let home = Home::new(r#"[{"reply": "yes"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    turn(&mut window, id, "hi");
+    window.open_terminal(&home);
+    home.stop();
+    std::fs::remove_file(home.directory().join("layout.json")).unwrap();
+
+    let window = home.window();
+
+    let tabs = window.tabs();
+    assert!(matches!(tabs[..], [Tab::Session(_)]), "{tabs:?}");
+}
+
+impl Window {
+    /// Asks the Server to close, and returns whether an Agent or a program keeps it from doing so
+    /// at once. `None` once it is closed.
+    fn ask_close(&mut self, closing: Closing) -> Option<(bool, bool)> {
+        self.client.send(Request::AskClose(closing.clone()));
+        loop {
+            let gone = match &closing {
+                Closing::Session(id) => self.registry.session(*id).is_none(),
+                Closing::Terminal(id) => self.registry.terminal(*id).is_none(),
+                Closing::Space(directory) => self
+                    .registry
+                    .spaces()
+                    .iter()
+                    .filter(|space| &space.directory == directory)
+                    .all(|space| space.tabs().is_empty()),
+            };
+            if gone {
+                return None;
+            }
+            if let Change::Busy { agent, program, .. } = self.next() {
+                return Some((agent, program));
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
+    for shell in shells() {
+        let home = home_with_commands(COMMANDS);
+        let mut window = home.window_running(shell);
+        let idle = window.open_terminal(&home);
+        shell_pid(&mut window, idle);
+        assert_eq!(window.ask_close(Closing::Terminal(idle)), None, "{shell}");
+
+        // In front, behind the prompt and stopped.
+        for typed in [
+            &["sleep 60\r"][..],
+            &["sleep 60 &\r"],
+            &["sleep 60\r", "\u{1a}"],
+        ] {
+            let terminal = window.open_terminal(&home);
+            for text in typed {
+                window.type_in(terminal, text);
+                // Until the shell has done it.
+                thread::sleep(Duration::from_millis(500));
+            }
+            let busy = Some((false, true));
+            for closing in [
+                Closing::Terminal(terminal),
+                Closing::Space(home.0.path().into()),
+            ] {
+                assert_eq!(window.ask_close(closing), busy, "{shell}: {typed:?}");
+            }
+            window.client.send(Request::CloseTerminal { terminal });
+            while window.registry.terminal(terminal).is_some() {
+                window.next();
+            }
+        }
+        home.stop();
+    }
+}
+
+#[test]
+fn closing_asks_first_while_an_agent_of_what_would_close_is_at_work() {
+    let home = home_with_commands(
+        r#"[{"when": ["wait", [{"reply": "Hel"}, {"wait": 60000}]]},
+            {"when": ["hi", [{"reply": "Yes."}]]}]"#,
+    );
+    let mut window = home.window_running("/bin/sh");
+    let (terminal, session) = typed(&mut window, &home, "claude hi");
+    answered(&mut window, session, "hi");
+    // Neither the command that waits in its shell nor a Session at rest is work.
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None);
+
+    let (terminal, session) = typed(&mut window, &home, "claude wait");
+    window.until(session, |s| s.conversation.items().len() == 2);
+    for closing in [
+        Closing::Session(session),
+        Closing::Terminal(terminal),
+        Closing::Space(home.0.path().into()),
+    ] {
+        assert_eq!(window.ask_close(closing), Some((true, false)));
+    }
+    assert!(window.registry.session(session).is_some());
 }

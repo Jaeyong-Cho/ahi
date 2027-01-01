@@ -7,7 +7,7 @@ use std::rc::Rc;
 use ahi::completion::{EXIT, RESUME};
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
-use ahi::protocol::{PastConversation, ReadOnly, Request};
+use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
@@ -26,7 +26,7 @@ use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
-use crate::spaces_view::confirm_end;
+use crate::spaces_view::{at_work, confirm_end};
 use crate::tool_call_view::ToolCallView;
 
 /// A card that a key is meant for.
@@ -157,7 +157,7 @@ impl SessionView {
         if text.trim().strip_prefix('/') == Some(EXIT) {
             self.composer
                 .update(cx, |composer, cx| composer.clear(window, cx));
-            return self.exit(window, cx);
+            return self.exit();
         }
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
@@ -191,22 +191,11 @@ impl SessionView {
         self.pinned = false;
     }
 
-    /// Closes this Session and its Children, asking first when that ends a turn.
-    fn exit(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let registry = self.registry.read(cx);
-        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
-        else {
-            return;
-        };
-        let current = self.id;
-        let request = move || Request::Close { session: current };
-        if !space.busy(session) {
-            let _ = self.requests.try_send(request());
-            return;
-        }
-        let title = tr("Close this Session?", "이 Session을 닫을까요?");
-        let ok = tr("Close Session", "Session 닫기");
-        confirm_end(title.into(), ok, request, self.requests.clone(), window, cx);
+    /// Closes this Session and its Children. The Server asks first when that ends a turn.
+    fn exit(&self) {
+        let closing = Closing::Session(self.id);
+        // Fails only once the Server is gone, which the window then says.
+        let _ = self.requests.try_send(Request::AskClose(closing));
     }
 
     /// Has `past` open in place of this Session, asking first when that ends a turn below it.
@@ -231,7 +220,9 @@ impl SessionView {
             "이 Session을 닫고 다른 대화를 열까요?",
         );
         let ok = tr("Close and open", "닫고 열기");
-        confirm_end(title.into(), ok, request, self.requests.clone(), window, cx);
+        let at_work = at_work().to_owned();
+        let requests = self.requests.clone();
+        confirm_end(title.into(), at_work, ok, request, requests, window, cx);
     }
 
     /// What `/resume` of this Session has to pick from.

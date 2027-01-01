@@ -1,6 +1,7 @@
 //! What outlives the app, in the directory of ahi. Independent of GPUI.
 //!
 //! - `spaces.json`: the directories of the Spaces.
+//! - `layout.json`: the tabs of each Space, as a [`SpaceLayout`].
 //! - `agent-model-defaults.json`: the confirmed settings for new Sessions, by Agent name.
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
 //!   they are the index and a damaged one costs only its Session.
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::conversation::{Item, Status};
 
 const SPACES: &str = "spaces.json";
+const LAYOUT: &str = "layout.json";
 const AGENT_DEFAULTS: &str = "agent-model-defaults.json";
 const RECORD: &str = "session.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
@@ -67,6 +69,27 @@ pub struct Record {
     pub changed: u64,
 }
 
+/// The tabs of the Space of `directory`, in their order.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLayout {
+    pub directory: PathBuf,
+    pub tabs: Vec<SavedTab>,
+}
+
+/// A tab as it outlives the Server. A Session is named by the directory of its record.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedTab {
+    /// With the last directory of its shell, and the open Session that takes its place.
+    Terminal {
+        directory: PathBuf,
+        name: Option<String>,
+        session: Option<String>,
+    },
+    /// A Session with a tab of its own.
+    Session(String),
+}
+
 pub struct StoredSession {
     /// The name of its directory.
     pub key: String,
@@ -77,6 +100,8 @@ pub struct StoredSession {
 #[derive(Default)]
 pub struct Stored {
     pub spaces: Vec<PathBuf>,
+    /// Empty in what was stored before there was one.
+    pub layout: Vec<SpaceLayout>,
     pub(crate) agent_defaults: AgentDefaults,
     /// The oldest first.
     pub sessions: Vec<StoredSession>,
@@ -100,6 +125,9 @@ impl Store {
         let spaces = self.directory.join(SPACES);
         if let Some(spaces) = read_json(&spaces, &mut stored.problems) {
             stored.spaces = spaces;
+        }
+        if let Some(layout) = read_json(&self.directory.join(LAYOUT), &mut stored.problems) {
+            stored.layout = layout;
         }
         if let Some(defaults) =
             read_json(&self.directory.join(AGENT_DEFAULTS), &mut stored.problems)
@@ -137,6 +165,10 @@ impl Store {
 
     pub fn save_spaces(&self, spaces: &[&Path]) -> io::Result<()> {
         write(&self.directory.join(SPACES), &serde_json::to_vec(spaces)?)
+    }
+
+    pub fn save_layout(&self, layout: &[SpaceLayout]) -> io::Result<()> {
+        write(&self.directory.join(LAYOUT), &serde_json::to_vec(layout)?)
     }
 
     pub(crate) fn save_agent_defaults(&self, defaults: &AgentDefaults) -> io::Result<()> {

@@ -10,7 +10,7 @@ use smol::channel::{Receiver, Sender};
 
 use crate::language::tr;
 use crate::machines::Machine;
-use crate::protocol::{Message, Request, Snapshot, VERSION};
+use crate::protocol::{Ending, Message, Request, Snapshot, VERSION};
 use crate::server;
 
 /// The socket of the Server, in the directory of ahi.
@@ -22,8 +22,8 @@ pub const SOCKET: &str = "server.sock";
 pub struct Mismatch {
     /// That of the Server.
     pub version: String,
-    /// How many Sessions have a turn open there.
-    pub working: usize,
+    /// What stopping it would end.
+    pub ending: Ending,
 }
 
 impl fmt::Display for Mismatch {
@@ -86,8 +86,8 @@ impl Client {
             match self.messages.recv_blocking() {
                 Ok(Message::Snapshot(snapshot)) => return Ok((self, snapshot)),
                 // Before the snapshot, which may be of a shape that this version does not know.
-                Ok(Message::Hello { version, working }) if version != VERSION => {
-                    return Err(io::Error::other(Mismatch { version, working }));
+                Ok(Message::Hello { version, ending }) if version != VERSION => {
+                    return Err(io::Error::other(Mismatch { version, ending }));
                 }
                 Ok(_) => {}
                 Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),

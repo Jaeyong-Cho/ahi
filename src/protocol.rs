@@ -3,7 +3,8 @@
 //! [`Message::Snapshot`]. Independent of GPUI.
 //!
 //! The two may be of different versions, which the hello tells. The two hellos and
-//! [`Request::Stop`] keep their shape across versions; all else may change with each.
+//! [`Request::Stop`] keep their shape across versions, but for new fields that have a default; all
+//! else may change with each.
 
 use std::path::PathBuf;
 
@@ -110,6 +111,10 @@ pub enum Request {
     CloseSpace {
         directory: PathBuf,
     },
+    /// Closes it as the request for that does, unless an Agent at work or a program in a shell
+    /// would end with it. Then it comes back as [`Message::Busy`] and nothing closes, for the
+    /// user to confirm by [`Closing::request`].
+    AskClose(Closing),
     /// Names the tab in every window. An empty `name` takes the name from it.
     Rename {
         tab: Tab,
@@ -186,14 +191,38 @@ pub enum Request {
     Stop,
 }
 
+/// What the user asks to close.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Closing {
+    /// As [`Request::Close`].
+    Session(SessionId),
+    /// As [`Request::CloseTerminal`].
+    Terminal(TerminalId),
+    /// As [`Request::CloseSpace`].
+    Space(PathBuf),
+}
+
+impl Closing {
+    /// The request that closes it, whatever ends with it.
+    pub fn request(&self) -> Request {
+        match self {
+            &Self::Session(session) => Request::Close { session },
+            &Self::Terminal(terminal) => Request::CloseTerminal { terminal },
+            Self::Space(directory) => Request::CloseSpace {
+                directory: directory.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Message {
     Hello {
         version: String,
-        /// How many Sessions have a turn open, which stopping the Server would end.
-        #[serde(default)]
-        working: usize,
+        #[serde(flatten)]
+        ending: Ending,
     },
     /// All that the Server holds. Every change after it follows.
     Snapshot(Snapshot),
@@ -235,6 +264,14 @@ pub enum Message {
     Copied {
         terminal: TerminalId,
         text: String,
+    },
+    /// What a [`Request::AskClose`] of this window would end, which the user is to confirm.
+    Busy {
+        closing: Closing,
+        /// Whether an Agent is at work, of a Session or of a Child of it.
+        agent: bool,
+        /// Whether a program runs in a shell.
+        program: bool,
     },
     /// Its shell is over.
     TerminalClosed {
@@ -280,6 +317,18 @@ pub enum Message {
     /// [`Request::Start`] made no Session, why a [`Request::Send`] was not taken, or why a
     /// [`Request::Wait`] or a [`Request::Ask`] does not go on.
     Refused(String),
+}
+
+/// What stopping the Server would end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ending {
+    /// The Sessions that have a turn open.
+    pub working: usize,
+    /// The open Sessions.
+    pub sessions: usize,
+    /// The shells of the Terminals.
+    pub shells: usize,
 }
 
 /// A conversation that can be resumed.

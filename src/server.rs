@@ -18,7 +18,9 @@ use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
-use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
+use crate::protocol::{
+    Awaited, Closing, Letter, Message, Reason, Request, Snapshot, VERSION, Waited,
+};
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, Tab, TerminalId};
 use crate::screen::Size;
@@ -219,6 +221,7 @@ async fn serve(
         clients: HashMap::new(),
         inputs,
     };
+    server.restore_terminals();
     let mut save_at = None;
     loop {
         let input = async { received.recv().await.ok() };
@@ -249,6 +252,11 @@ async fn serve(
         if save_at.is_none() && server.registry.unsaved() {
             save_at = Some(Instant::now() + SAVE_DELAY);
         }
+    }
+    // A shell may have moved without printing.
+    let terminals: Vec<TerminalId> = server.terminals.keys().copied().collect();
+    for id in terminals {
+        server.locate(id);
     }
     server.save();
     server.registry.disconnect();
@@ -290,6 +298,7 @@ impl Server {
                 if let Some(open) = self.terminals.get_mut(&terminal) {
                     open.flush_pending = false;
                 }
+                self.locate(terminal);
                 self.flush(terminal);
             }
             Input::Exited(terminal) => self.close_terminal(terminal),
@@ -328,10 +337,8 @@ impl Server {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let working = self.registry.working();
-                    let _ = window
-                        .messages
-                        .try_send(Message::Hello { version, working });
+                    let ending = self.registry.ending();
+                    let _ = window.messages.try_send(Message::Hello { version, ending });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
             }
@@ -450,6 +457,7 @@ impl Server {
             Request::Close { session } => self.close(session),
             Request::CloseTerminal { terminal } => self.close_terminal(terminal),
             Request::CloseSpace { directory } => self.close_space(&directory),
+            Request::AskClose(closing) => self.ask_close(client, closing),
             Request::Rename { tab, name } => {
                 let name = name.trim();
                 let name = (!name.is_empty()).then(|| name.to_owned());
@@ -622,6 +630,49 @@ impl Server {
         self.closed(closed);
     }
 
+    fn ask_close(&mut self, client: ClientId, closing: Closing) {
+        let (agent, program) = self.at_stake(&closing);
+        if agent || program {
+            let message = Message::Busy {
+                closing,
+                agent,
+                program,
+            };
+            return self.tell(client, message);
+        }
+        self.request(client, closing.request());
+    }
+
+    /// Whether an Agent at work, and whether a program in a shell, would end with `closing`.
+    fn at_stake(&self, closing: &Closing) -> (bool, bool) {
+        let (sessions, terminals): (Vec<SessionId>, Vec<TerminalId>) = match closing {
+            &Closing::Session(session) => (vec![session], Vec::new()),
+            &Closing::Terminal(terminal) => (
+                self.covering(terminal).into_iter().collect(),
+                vec![terminal],
+            ),
+            Closing::Space(directory) => {
+                let mut spaces = self.registry.spaces().iter();
+                let space = spaces.find(|space| &space.directory == directory);
+                space.map_or_else(Default::default, |space| {
+                    let sessions = space.sessions.iter().map(|s| s.id);
+                    let terminals = space.terminals.iter().map(|t| t.id);
+                    (sessions.collect(), terminals.collect())
+                })
+            }
+        };
+        let agent = sessions.into_iter().any(|id| {
+            let space = self.registry.space_of(id);
+            let session = space.zip(self.registry.session(id));
+            session.is_some_and(|(space, session)| space.busy(session))
+        });
+        let program = terminals.into_iter().any(|id| {
+            let open = self.terminals.get(&id);
+            open.is_some_and(|open| open.shell.running(self.commands.contains_key(&id)))
+        });
+        (agent, program)
+    }
+
     fn close(&mut self, session: SessionId) {
         let closed = self.registry.close(session);
         self.closed(closed);
@@ -689,6 +740,8 @@ impl Server {
             return self.tell(client, Message::Declined);
         };
         self.commands.insert(terminal, client);
+        // While the shell is still where the command was typed.
+        self.locate(terminal);
         let Start {
             past,
             model,
@@ -810,9 +863,44 @@ impl Server {
         }
         let space = self.registry.add_space(directory.clone());
         let id = self.registry.open_terminal(space);
+        if let Err(why) = self.start_shell(id, &directory) {
+            self.registry.close_terminal(id);
+            return self.tell(client, Message::Problem(why));
+        }
+        let terminal = self.registry.terminal(id).expect("just opened").clone();
+        self.broadcast(|window| Message::TerminalOpened {
+            directory: directory.clone(),
+            terminal: terminal.clone(),
+            yours: window == client,
+        });
+    }
+
+    /// Starts a new shell for each restored Terminal, in the directory that the last one was in.
+    fn restore_terminals(&mut self) {
+        let restored: Vec<(TerminalId, PathBuf, PathBuf)> = self
+            .registry
+            .spaces()
+            .iter()
+            .flat_map(|space| {
+                let terminals = space.terminals.iter();
+                terminals.map(|t| (t.id, t.directory.clone(), space.directory.clone()))
+            })
+            .collect();
+        for (id, last, space) in restored {
+            // Else that of the Space, should it be gone.
+            let directory = if last.is_dir() { last } else { space };
+            if let Err(why) = self.start_shell(id, &directory) {
+                self.registry.close_terminal(id);
+                self.problems.push(why);
+            }
+        }
+    }
+
+    /// Starts the shell of the Terminal of `id`, or says why it cannot.
+    fn start_shell(&mut self, id: TerminalId, directory: &Path) -> Result<(), String> {
         let (printed, exited) = (self.inputs.clone(), self.inputs.clone());
         let shell = Shell::spawn(
-            &directory,
+            directory,
             &self.directory,
             &terminal_name(id),
             move || {
@@ -822,17 +910,12 @@ impl Server {
                 let _ = exited.try_send(Input::Exited(id));
             },
         );
-        let shell = match shell {
-            Ok(shell) => shell,
-            Err(error) => {
-                self.registry.close_terminal(id);
-                let why = tr(
-                    format!("Could not start a shell: {error}"),
-                    format!("셸을 시작할 수 없습니다: {error}"),
-                );
-                return self.tell(client, Message::Problem(why));
-            }
-        };
+        let shell = shell.map_err(|error| {
+            tr(
+                format!("Could not start a shell: {error}"),
+                format!("셸을 시작할 수 없습니다: {error}"),
+            )
+        })?;
         self.registry.show(id, shell.screen().0);
         let typist = None;
         let open = OpenTerminal {
@@ -841,12 +924,15 @@ impl Server {
             flush_pending: false,
         };
         self.terminals.insert(id, open);
-        let terminal = self.registry.terminal(id).expect("just opened").clone();
-        self.broadcast(|window| Message::TerminalOpened {
-            directory: directory.clone(),
-            terminal: terminal.clone(),
-            yours: window == client,
-        });
+        Ok(())
+    }
+
+    /// Notes where the shell of the Terminal now is, for a restart to start there.
+    fn locate(&mut self, id: TerminalId) {
+        let open = self.terminals.get(&id);
+        if let Some(directory) = open.and_then(|open| open.shell.directory()) {
+            self.registry.locate(id, directory);
+        }
     }
 
     fn resize(&mut self, id: TerminalId, size: Size) {
