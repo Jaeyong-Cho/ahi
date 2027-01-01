@@ -13,7 +13,7 @@ The program that owns the **Sessions** and runs their **Agents**, and that goes 
 _Avoid_: daemon, backend
 
 **Space**:
-A project directory on the computer of its **Server**, taken together with its **Sessions**.
+A group of **Terminals** and **Sessions** on the computer of its **Server**, named after the directory that its first tab is in. Several Spaces can be in the same directory.
 _Avoid_: Workspace, project, folder
 
 **Terminal**:
