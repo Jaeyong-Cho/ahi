@@ -19,8 +19,9 @@ terminal, working in the directory of the shell. `/exit` or closing it returns t
 A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
 `resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
 typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
-bash and POSIX `sh` keep finding the two whatever your shell files do to `PATH`; in another shell a
-directory that those files put first wins. An alias to the path of a program always runs it.
+bash and POSIX `sh` keep finding the two after your shell files change `PATH`; in another shell, in
+a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
+your own program can win. An alias to the path of a program always runs it.
 
 ## Agent
 
