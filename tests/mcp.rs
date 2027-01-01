@@ -75,6 +75,9 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "`outcome`",
             "`error`",
             "closed child is told once",
+            // What is to be finished within the turn.
+            "closes by itself once its turn is over",
+            "must finish within the turn",
         ] {
             assert!(instructions.contains(part), "no {part}: {instructions}");
         }

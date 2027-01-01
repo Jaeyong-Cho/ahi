@@ -45,7 +45,8 @@ task, so make it complete. Options: `--title <text>` to name it, `--directory <d
 works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both default to yours. \
 `--model <value>`, `--effort <value>` and `--role <name>` choose those of that Child alone; a Role \
 is a custom agent of Claude Code, such as one of a plugin. A value its agent does not offer is \
-refused, with those it does.
+refused, with those it does. A Child Session closes by itself once its turn is over, so a task \
+whose result you need must finish within the turn.
 
 In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
 asks for a subagent or a workflow, run `ahi start` for each part of it instead, then `ahi wait`.

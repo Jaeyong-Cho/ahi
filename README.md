@@ -110,6 +110,13 @@ so an Agent there cannot ask you Questions with `ahi ask`.
 - `ahi wait`: waits for the Sessions it started, and says whether each one's turn failed or was
   cancelled.
 
+A Session that an Agent started closes by itself once its turn is over, also when it failed or was
+cancelled, and `/resume` opens its conversation again. It stays open while a message waits for it,
+while its Claude Code or Codex has work in the background such as a shell, while a Session that it
+started is open, or while a window shows it. Once none of these holds, it closes. One that you sent a
+prompt to stays open until you close it; answering its question or permission request does not
+count. `ahi send` opens a closed one again.
+
 When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
 
