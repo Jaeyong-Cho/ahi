@@ -16,6 +16,7 @@ use serde::Deserialize;
 #[serde(rename_all = "snake_case")]
 enum Step {
     Status,
+    Model,
     /// A chunk of the Reply.
     Reply(String),
     /// A call of a tool, as ACP writes its `tool_call`.
@@ -70,7 +71,7 @@ enum Step {
 }
 
 fn models(current: &str) -> Vec<SessionConfigOption> {
-    vec![
+    let mut options = vec![
         SessionConfigOption::new(
             "model",
             "Model",
@@ -83,7 +84,26 @@ fn models(current: &str) -> Vec<SessionConfigOption> {
             )),
         )
         .category(SessionConfigOptionCategory::Model),
-    ]
+    ];
+    if current == "b" {
+        for (id, name, value, other) in [
+            ("effort", "Effort", "Medium", "High"),
+            ("context_window_size", "Context window size", "32K", "64K"),
+        ] {
+            options.push(SessionConfigOption::new(
+                id,
+                name,
+                SessionConfigKind::Select(SessionConfigSelect::new(
+                    value,
+                    vec![
+                        SessionConfigSelectOption::new(value, value),
+                        SessionConfigSelectOption::new(other, other),
+                    ],
+                )),
+            ));
+        }
+    }
+    options
 }
 
 fn main() -> Result<()> {
@@ -120,6 +140,8 @@ fn main() -> Result<()> {
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
+    let model = Arc::new(Mutex::new(String::from("a")));
+    let selected = model.clone();
     smol::block_on(
         Agent
             .v1()
@@ -128,6 +150,11 @@ fn main() -> Result<()> {
                     let SessionConfigOptionValue::ValueId { value } = r.value else {
                         unreachable!()
                     };
+                    if r.config_id.to_string() != "model" {
+                        return responder
+                            .respond_with_error(Error::new(-32603, "Setting unavailable"));
+                    }
+                    *selected.lock().unwrap() = value.to_string();
                     responder.respond(SetSessionConfigOptionResponse::new(models(&value.0)))
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -204,6 +231,7 @@ fn main() -> Result<()> {
             .on_receive_request(
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let steps = steps.clone();
+                    let model = model.lock().unwrap().clone();
                     let connection = cx.clone();
                     // A cancel from before this turn is not for it.
                     while cancelled.try_recv().is_ok() {}
@@ -303,6 +331,7 @@ fn main() -> Result<()> {
                                 | Step::LoadSession(_)
                                 | Step::Named(_)
                                 | Step::When(..) => {}
+                                Step::Model => reply(model.clone())?,
                                 Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")

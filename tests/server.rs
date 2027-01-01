@@ -1601,3 +1601,22 @@ fn an_agent_that_exited_is_told_of_in_the_language_of_config_toml() {
     let why = "Agent 프로세스가 종료됐습니다.".into();
     assert_eq!(items, [user("hi"), Item::Error(why)]);
 }
+
+#[test]
+fn a_stale_model_choice_reports_an_error_and_model_commands_still_reach_the_agent() {
+    let home = Home::new(r#"["status","prompt"]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+    window.client.send(Request::Select {
+        session,
+        id: "model".into(),
+        value: "removed".into(),
+    });
+    window.prompt(session, "/model");
+    window.until(session, |s| done(s) && !s.conversation.items().is_empty());
+    assert!(window.items(session).contains(&reply("/model", true)));
+    let c = &window.session(session).conversation;
+    assert_eq!(c.settings[0].current, "a");
+    assert!(c.setting_error.is_some());
+}

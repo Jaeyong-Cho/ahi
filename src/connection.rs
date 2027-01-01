@@ -160,7 +160,12 @@ fn settings(options: Vec<SessionConfigOption>) -> Event {
                     Some(Category::Model | Category::ThoughtLevel | Category::ModelConfig)
                 ) && !matches!(
                     &*o.id.0,
-                    "model" | "reasoning_effort" | "effort" | "thought_level"
+                    "model"
+                        | "reasoning_effort"
+                        | "effort"
+                        | "thought_level"
+                        | "context_window"
+                        | "context_window_size"
                 ) {
                     return None;
                 }

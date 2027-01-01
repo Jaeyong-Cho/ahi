@@ -298,14 +298,22 @@ impl Server {
             } => self.wait(client, &from, &sessions, all, Duration::from_secs(timeout)),
             Request::Inspect { session } => self.resume(client, session),
             Request::Select { session, id, value } => {
-                if let Some(s) = self.registry.session(session)
-                    && let Some(connection) = &s.connection
+                let Some(s) = self.registry.session(session) else {
+                    return;
+                };
+                if let Some(connection) = &s.connection
                     && s.conversation
                         .settings
                         .iter()
                         .any(|o| o.id == id && o.choices.iter().any(|(v, _)| v == &value))
                 {
                     connection.select(id, value);
+                } else {
+                    let why = tr(
+                        "This setting is no longer available.",
+                        "이 설정은 더 이상 사용할 수 없습니다.",
+                    );
+                    self.record(session, Event::SettingFailed(why.into()));
                 }
             }
             Request::Prompt { session, text } => {
