@@ -29,6 +29,19 @@ with few sentences around it:
 
 Other mermaid types are not drawn. Keep labels short and diagrams small. Short factual answers \
 need none.
+
+To show a screen you propose, such as a sidebar or a dialog, never draw it in ASCII: write a \
+```mockup fenced block of one JSON object. ahi draws it with its own UI; only its trees fold. \
+Each node has a `type`:
+- `row`, `col`, `box` (bordered) hold `children`, with an optional `width` in pixels. `separator`.
+- `window` {title, width, children}. `tabs`: its `children` are tabs {\"label\", \"active\": true, \
+\"children\"}; only the active one, else the first, shows.
+- `input` {label, value, placeholder}, `select` {label, value}, `checkbox`, `radio`, `switch` \
+{label, checked}.
+- `tree`: its `children` are items {\"label\", \"icon\", \"status\", \"tone\", \"open\": false, \
+\"actions\": [{\"icon\", \"label\"}], \"children\": [items]}.
+- `button` {label, icon, tone}, `text` {text, tone}, `badge` {label, tone}, `icon` {name, tone}.
+`tone` is success|warning|danger|info|muted. Icons are Lucide names, such as `folder`.
 ";
 
 /// What an Agent can run in its shell, which is nothing on Windows.

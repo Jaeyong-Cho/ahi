@@ -1,5 +1,5 @@
 //! The diagrams of a Reply on screen: a placeholder while one is written, then the Scene of
-//! `ahi::block` painted, or the source with a warning.
+//! `ahi::block` painted, or the source with a warning. Mockups share the frame of these.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -101,7 +101,10 @@ impl MarkdownPlugin for Plugin {
         };
         let fence = cx.node_source(node)?;
         let Block::Diagram { source, closed } =
-            Block::from_fence(code.lang.as_deref(), &code.value, fence)?;
+            Block::from_fence(code.lang.as_deref(), &code.value, fence)?
+        else {
+            return None;
+        };
         let data = if closed || self.ended {
             Data::Diagram {
                 drawn: self.diagrams.draw(&source),
@@ -118,42 +121,64 @@ impl MarkdownPlugin for Plugin {
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
-        let frame = v_flex()
-            .w_full()
-            .my_2()
-            .p_3()
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border);
+        let frame = frame(cx);
         match node.data::<Data>() {
             Some(Data::Diagram { source, drawn }) => match drawn {
                 Ok(scene) => frame.child(picture(source, scene.clone())),
-                Err(why) => frame
-                    .border_color(theme.warning)
-                    .child(div().text_color(theme.warning).child(tr(
+                Err(why) => {
+                    let title = tr(
                         "This diagram cannot be drawn",
                         "이 다이어그램은 그릴 수 없습니다",
-                    )))
-                    .child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .text_sm()
-                            .child(why.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_sm()
-                            .child(source.clone()),
-                    ),
+                    );
+                    unreadable(frame, title, why, source, cx)
+                }
             },
-            _ => frame
-                .text_color(theme.muted_foreground)
-                .child(tr("Writing a diagram…", "다이어그램 작성 중…")),
+            _ => placeholder(frame, tr("Writing a diagram…", "다이어그램 작성 중…"), cx),
         }
     }
+}
+
+/// The box around a Block.
+pub fn frame(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .my_2()
+        .p_3()
+        .gap_2()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+/// `frame` while its Block is written.
+pub fn placeholder(frame: Div, text: &'static str, cx: &App) -> Div {
+    frame.text_color(cx.theme().muted_foreground).child(text)
+}
+
+/// `frame` with the source of a Block that cannot be drawn, and why.
+pub fn unreadable(
+    frame: Div,
+    title: &'static str,
+    why: &str,
+    source: &SharedString,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    frame
+        .border_color(theme.warning)
+        .child(div().text_color(theme.warning).child(title))
+        .child(
+            div()
+                .text_color(theme.muted_foreground)
+                .text_sm()
+                .child(why.to_string()),
+        )
+        .child(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_sm()
+                .child(source.clone()),
+        )
 }
 
 /// The Scene at its own size. Where there is less room it shrinks to fit, down to a size that can
