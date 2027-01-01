@@ -75,6 +75,8 @@ pub struct SpacesView {
     front: HashMap<SpaceId, Tab>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
+    /// The Spaces whose Sessions are folded away.
+    folded: HashSet<SpaceId>,
     shortcuts: Shortcuts,
     _subscriptions: [Subscription; 2],
 }
@@ -150,6 +152,7 @@ impl SpacesView {
             selected: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),
+            folded: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
             _subscriptions: [observed, activated],
         };
@@ -204,6 +207,7 @@ impl SpacesView {
         self.selected = None;
         self.front.clear();
         self.collapsed.clear();
+        self.folded.clear();
         self.shortcuts.reset();
         self.attach(window, cx);
         cx.notify();
@@ -451,6 +455,10 @@ impl SpacesView {
                     Tab::Terminal(id) => {
                         self.terminals.remove(&id);
                     }
+                }
+                let there = self.registry.read(cx).space(space);
+                if there.is_none_or(|space| space.tabs().is_empty()) {
+                    self.folded.remove(&space);
                 }
                 if self.selected == Some(tab) {
                     self.selected = None;
@@ -783,19 +791,36 @@ impl SpacesView {
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space.name().into();
         let shown = space.shown_tab();
+        let id = space.id;
+        let folded = self.folded.contains(&id);
+        let status = space.status().filter(|_| folded);
+        let status = status.map(|status| status_word(status, cx));
+        let label = match status {
+            Some((word, _)) => format!("{name}, {word}").into(),
+            None => name.clone(),
+        };
         // It stands for what is selected in it, unless a row of that Session shows it.
         let selected = self.selected.is_some_and(|tab| {
             let has_row = match tab {
                 Tab::Session(id) => {
                     let mut ancestors = self.registry.read(cx).ancestors(id);
-                    !ancestors.any(|ancestor| self.collapsed.contains(&ancestor))
+                    !folded && !ancestors.any(|ancestor| self.collapsed.contains(&ancestor))
                 }
                 Tab::Terminal(_) => false,
             };
             space.holds(tab) && !has_row
         });
+        // Room for the arrow in every Space row, so that they line up.
+        let arrow = (!space.sessions.is_empty()).then(|| {
+            let button_id = ("fold-space", index);
+            fold_button(button_id, &name, folded).on_click(cx.listener(move |this, _, _, cx| {
+                toggle(&mut this.folded, id);
+                cx.notify();
+            }))
+        });
         h_flex()
             .gap_1()
+            .child(div().w_5().flex_none().children(arrow))
             .child(
                 div().flex_1().min_w_0().child(
                     Button::new(("space", index))
@@ -803,8 +828,14 @@ impl SpacesView {
                         .small()
                         .w_full()
                         .selected(selected)
-                        .accessibility_label(name.clone())
-                        .child(div().w_full().truncate().child(name.clone()))
+                        .accessibility_label(label)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                .children(status.map(status_text)),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(tab) = shown {
                                 this.select(tab, window, cx);
@@ -817,8 +848,11 @@ impl SpacesView {
             .into_any_element()
     }
 
-    /// The Sessions of `space`, each followed by its Children.
+    /// The Sessions of `space`, each followed by its Children, unless it is folded.
     fn session_rows(&self, space: &Space, cx: &Context<Self>) -> Vec<AnyElement> {
+        if self.folded.contains(&space.id) {
+            return Vec::new();
+        }
         let name = space.name();
         let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
         // Rows deeper than this are below a collapsed Parent.
@@ -842,17 +876,14 @@ impl SpacesView {
                     .min_w_0()
                     .child(self.session_row(session, status, &name, cx));
                 // Room for the toggle in every row, so that they line up.
-                let toggle = (!parents.is_empty()).then(|| {
-                    let toggle = parents
-                        .contains(&session.id)
-                        .then(|| self.collapse_toggle(session, collapsed, cx));
-                    div().w_5().flex_none().children(toggle)
-                });
+                let toggle = parents
+                    .contains(&session.id)
+                    .then(|| self.collapse_toggle(session, collapsed, cx));
                 Some(
                     h_flex()
                         // One step under its Space, and one more under each Parent.
                         .pl(px(12. * (depth + 1) as f32))
-                        .children(toggle)
+                        .child(div().w_5().flex_none().children(toggle))
                         .child(row)
                         .child(self.close_button(session, cx))
                         .into_any_element(),
@@ -947,29 +978,13 @@ impl SpacesView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = session.id;
-        let title = shown_title(session);
-        let (icon, label) = if collapsed {
-            (
-                IconName::ChevronRight,
-                tr(format!("Expand {title}"), format!("{title} 펼치기")),
-            )
-        } else {
-            (
-                IconName::ChevronDown,
-                tr(format!("Collapse {title}"), format!("{title} 접기")),
-            )
-        };
-        Button::new(SharedString::from(format!("collapse-{id}")))
-            .ghost()
-            .xsmall()
-            .icon(icon)
-            .accessibility_label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&id) {
-                    this.collapsed.insert(id);
-                }
+        let button_id = SharedString::from(format!("collapse-{id}"));
+        fold_button(button_id, &shown_title(session), collapsed).on_click(cx.listener(
+            move |this, _, _, cx| {
+                toggle(&mut this.collapsed, id);
                 cx.notify();
-            }))
+            },
+        ))
     }
 
     fn session_row(
@@ -984,30 +999,68 @@ impl SpacesView {
         let agent = &session.agent;
         let listed = self.agents.iter().find(|listed| listed.name == *agent);
         let icon = listed.map(|listed| listed.icon).unwrap_or_default();
-        let (status, color) = match status {
-            Status::Working => (tr("working", "작업 중"), cx.theme().info),
-            Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
-            Status::Done => (tr("done", "완료"), cx.theme().success),
-            Status::Idle => (tr("idle", "대기"), cx.theme().muted_foreground),
-        };
+        let status = status_word(status, cx);
+        let word = status.0;
         Button::new(SharedString::from(format!("session-{id}")))
             .ghost()
             .small()
             .w_full()
             .selected(self.selected == Some(Tab::Session(id)))
-            .accessibility_label(format!("{title}, {agent}, {status}, {space}"))
+            .accessibility_label(format!("{title}, {agent}, {word}, {space}"))
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .child(agent_icon(icon, cx))
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(div().flex_none().text_xs().text_color(color).child(status)),
+                    .child(status_text(status)),
             )
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(Tab::Session(id), window, cx)),
             )
     }
+}
+
+/// Adds `id` to `set`, or takes it out if it is there.
+fn toggle<T: std::hash::Hash + Eq>(set: &mut HashSet<T>, id: T) {
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+}
+
+/// The arrow that hides or shows what is under `name`.
+fn fold_button(id: impl Into<ElementId>, name: &str, folded: bool) -> Button {
+    let (icon, label) = if folded {
+        (
+            IconName::ChevronRight,
+            tr(format!("Expand {name}"), format!("{name} 펼치기")),
+        )
+    } else {
+        (
+            IconName::ChevronDown,
+            tr(format!("Collapse {name}"), format!("{name} 접기")),
+        )
+    };
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(icon)
+        .accessibility_label(label)
+}
+
+/// How a row words a Status, and in which color.
+fn status_word(status: Status, cx: &App) -> (&'static str, Hsla) {
+    match status {
+        Status::Working => (tr("working", "작업 중"), cx.theme().info),
+        Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
+        Status::Done => (tr("done", "완료"), cx.theme().success),
+        Status::Idle => (tr("idle", "대기"), cx.theme().muted_foreground),
+    }
+}
+
+/// The Status at the end of a row.
+fn status_text((word, color): (&'static str, Hsla)) -> Div {
+    div().flex_none().text_xs().text_color(color).child(word)
 }
 
 /// What is said of an Agent that closing would stop.
