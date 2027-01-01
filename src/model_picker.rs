@@ -302,5 +302,4 @@ pub fn view(
             "↑↓ model · ←→ value · Tab setting · Enter apply · Esc close",
             "↑↓ 모델 · ←→ 값 · Tab 설정 · Enter 적용 · Esc 닫기",
         )))
-        .children(c.defaults_feedback.iter().cloned())
 }

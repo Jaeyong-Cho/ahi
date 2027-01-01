@@ -6,10 +6,11 @@ model and effort again in every Session. Other open Sessions keep theirs. The Se
 owns those defaults because it starts every Session and can serve several windows.
 The configured Agent name scopes the defaults across Spaces on the same Machine.
 
-The Server takes the confirmed settings from the Conversation, after the selections
-still waiting for the Agent, and writes their ordered ACP setting IDs and values to `agent-model-defaults.json` through the
-Store. Save and clear replace the file atomically. The picker reports the result
-after the write, and future Sessions keep the previous defaults if the write fails.
+The Server takes the confirmed settings from the Conversation once the Agent has gone
+through an apply, and writes their ordered ACP setting IDs and values to
+`agent-model-defaults.json` through the Store. Save and clear replace the file
+atomically. The status line reports the result after the write, for a few seconds, as
+applying closes the picker. Future Sessions keep the previous defaults if the write fails.
 When the file is absent, the Server starts with an empty map.
 
 The Server captures the defaults when it opens a new Session, including a Child

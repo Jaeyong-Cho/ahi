@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
@@ -45,6 +45,9 @@ enum Reveal {
     Form(usize),
 }
 
+/// How long the status line tells what became of the Agent Model Defaults.
+const NOTICE: Duration = Duration::from_secs(6);
+
 /// What floats above the status line.
 enum Panel {
     Model(Picker),
@@ -65,6 +68,8 @@ pub struct SessionView {
     /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
     /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
+    /// What became of the Agent Model Defaults, with the task that takes it away.
+    notice: Option<(String, Task<()>)>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -112,6 +117,7 @@ impl SessionView {
             ),
             cx.observe_in(&registry, window, |this, _, window, cx| {
                 this.send_waiting(window, cx);
+                this.take_feedback(cx);
                 cx.notify();
             }),
         ];
@@ -123,6 +129,7 @@ impl SessionView {
             picker_focus: cx.focus_handle(),
             refocus: false,
             waiting: None,
+            notice: None,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -287,6 +294,26 @@ impl SessionView {
         {
             self.send(&text, window, cx);
         }
+    }
+
+    /// Shows what became of the Agent Model Defaults, for [`NOTICE`].
+    fn take_feedback(&mut self, cx: &mut Context<Self>) {
+        let id = self.id;
+        let feedback = self
+            .registry
+            .update(cx, |registry, _| registry.take_defaults_feedback(id));
+        let Some(feedback) = feedback else {
+            return;
+        };
+        let expiry = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        });
+        // Dropping the task of an earlier one stops it from taking this one away.
+        self.notice = Some((feedback, expiry));
     }
 
     /// Puts a prompt that the Server did not take back into the input.
@@ -551,6 +578,7 @@ fn reply_style() -> TextViewStyle {
 
 fn status_line(
     c: &ahi::conversation::Conversation,
+    notice: Option<&str>,
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
     bars: bool,
@@ -633,6 +661,12 @@ fn status_line(
     }
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
+    }
+    // A failed save is among the setting errors already.
+    if let Some(notice) = notice
+        && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
+    {
+        line = line.child(notice.to_owned());
     }
     if !c.default_failures.is_empty() {
         line = line
@@ -866,6 +900,7 @@ impl Render for SessionView {
         let bars = window.viewport_size().width >= BARS_FROM;
         let line = status_line(
             &session.conversation,
+            self.notice.as_ref().map(|(notice, _)| notice.as_str()),
             self.panel.as_ref(),
             &self.picker_focus,
             bars,

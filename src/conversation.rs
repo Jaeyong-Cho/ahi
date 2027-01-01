@@ -185,6 +185,7 @@ pub struct Conversation {
     /// How many applies of model settings wait for the Agent.
     #[serde(default)]
     applying: usize,
+    /// What saving or clearing the defaults came to. A window takes it, to show it for a while.
     #[serde(default)]
     pub defaults_feedback: Option<String>,
     #[serde(default)]
