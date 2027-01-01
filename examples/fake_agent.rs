@@ -77,6 +77,8 @@ enum Step {
     /// The Agent can load a session, and replays these steps as its history: replies, tool calls,
     /// or a failure to load.
     LoadSession(Vec<Step>),
+    /// Starts no session until the user signs in. Not in a turn.
+    SignedOut,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -203,6 +205,7 @@ fn main() -> Result<()> {
         Step::SlowSelect(milliseconds) => Some(Duration::from_millis(*milliseconds)),
         _ => None,
     });
+    let signed_out = steps.iter().any(|step| matches!(step, Step::SignedOut));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
     let by_update = steps
         .iter()
@@ -294,6 +297,9 @@ fn main() -> Result<()> {
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                        if signed_out {
+                            return responder.respond_with_error(Error::auth_required());
+                        }
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         *system_prompt.lock().unwrap() =
@@ -479,6 +485,7 @@ fn main() -> Result<()> {
                                 | Step::SlowSelect(_)
                                 | Step::Toggle
                                 | Step::LoadOptionsByUpdate
+                                | Step::SignedOut
                                 | Step::When(..) => {}
                                 Step::Model => reply(model.model.clone())?,
                                 Step::ModelSettings => {

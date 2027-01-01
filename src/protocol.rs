@@ -83,6 +83,8 @@ pub enum Request {
         title: Option<String>,
         /// Absolute. `None` is that of the Parent.
         directory: Option<PathBuf>,
+        /// With any, the answer waits for the Agent to take them.
+        choices: Choices,
     },
     /// `ahi send`, which the Agent of the Session `from` runs: `to` is prompted with `text`, after
     /// the turn it has open and what else was sent to it. Answered with [`Message::Sent`], or why
@@ -107,6 +109,14 @@ pub enum Request {
     },
     /// Saves, ends every Agent and exits.
     Stop,
+}
+
+/// What `ahi start` chooses for its Child alone, in place of the Agent Model Defaults: the ids of
+/// values that the Agent offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choices {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

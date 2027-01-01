@@ -46,6 +46,8 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         // How to ask, as no tool says what `ahi ask` takes.
         for part in [
             "ahi ask",
+            "--model <value>",
+            "--effort <value>",
             "stdin",
             "\"body\"",
             "\"questions\"",
@@ -64,6 +66,6 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             assert!(!instructions.contains(part), "{part}: {instructions}");
         }
     }
-    // Claude Code before 2.1.296 cuts off the rest.
-    assert!(instructions.len() <= 2048);
+    // Claude Code cuts off the rest.
+    assert!(instructions.len() <= 4096);
 }

@@ -31,7 +31,8 @@ impl Session {
     }
 
     fn of(agent: Agent, dir: tempfile::TempDir) -> Self {
-        let (connection, events) = connection::connect(&agent, dir.path(), "7", Vec::new());
+        let (connection, events) =
+            connection::connect(&agent, dir.path(), "7", Vec::new(), Default::default());
         Self {
             connection,
             events,

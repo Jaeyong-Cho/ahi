@@ -37,7 +37,7 @@ use crate::conversation::{
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
 use crate::mcp;
-use crate::protocol::{Letter, Split};
+use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::store::{AcpSession, ModelDefaults};
 
@@ -68,6 +68,9 @@ pub enum Event {
     SettingFailed(String),
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
+    /// Whether the new session holds the [`Choices`] it was started with, or why it cannot. For the
+    /// Server alone, which prompts it only if it does.
+    ChoicesChecked(Result<(), String>),
     /// The Agent confirmed every selection asked for before `client` asked to save its settings as
     /// Agent Model Defaults, or to clear those. For the Server alone.
     DefaultsRequested {
@@ -147,6 +150,8 @@ pub struct Setting {
     pub choices: Vec<(String, String)>,
     /// Whether it picks the model.
     pub model: bool,
+    /// Whether it picks how hard the model thinks.
+    pub effort: bool,
     /// Whether it is on or off, as the values `true` and `false`.
     pub toggle: bool,
 }
@@ -182,6 +187,8 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 return None;
             }
             let model = matches!(o.category, Some(Category::Model)) || &*o.id.0 == "model";
+            let effort = matches!(o.category, Some(Category::ThoughtLevel))
+                || matches!(&*o.id.0, "effort" | "reasoning_effort" | "thought_level");
             let (current, choices, toggle) = match o.kind {
                 SessionConfigKind::Select(select) => {
                     let values = match select.options {
@@ -212,6 +219,7 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 current,
                 choices,
                 model,
+                effort,
                 toggle,
             })
         })
@@ -376,6 +384,85 @@ async fn apply_settings(
         .collect())
 }
 
+/// Puts `value` of the setting that `picks` in `wanted`, in place of any it had, if the Agent
+/// offers it at this moment. `name` is what the user calls that setting.
+fn choose(
+    offered: &[Setting],
+    name: &str,
+    picks: fn(&Setting) -> bool,
+    value: &str,
+    wanted: &mut ModelDefaults,
+) -> Result<(String, String), String> {
+    let Some(setting) = offered.iter().find(|s| picks(s)) else {
+        return Err(tr(
+            format!("This Agent offers no {name} to choose."),
+            format!("이 Agent는 선택할 {name}을(를) 제공하지 않습니다."),
+        ));
+    };
+    if !setting.choices.iter().any(|(v, _)| v == value) {
+        let values: Vec<&str> = setting.choices.iter().map(|(v, _)| v.as_str()).collect();
+        let values = values.join(", ");
+        return Err(tr(
+            format!("The {name} `{value}` is not available. Available: {values}"),
+            format!("{name} `{value}`은(는) 사용할 수 없습니다. 가능한 값: {values}"),
+        ));
+    }
+    let chosen = (setting.id.clone(), value.to_owned());
+    wanted.retain(|(id, _)| id != &chosen.0);
+    wanted.push(chosen.clone());
+    Ok(chosen)
+}
+
+/// [`apply_settings`] with `choices` in place of what `wanted` has of the same settings. Returns
+/// the failures of that, and why the session does not hold the choices, if it does not.
+async fn apply_choices(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    mut wanted: ModelDefaults,
+    choices: &Choices,
+) -> Result<(Vec<String>, Result<(), String>), Error> {
+    let mut chosen = Vec::new();
+    if let Some(value) = &choices.model {
+        match choose(&offered.get(), "model", |s| s.model, value, &mut wanted) {
+            Ok(choice) => chosen.push(choice),
+            Err(why) => return Ok((Vec::new(), Err(why))),
+        }
+    }
+    if let Some(value) = &choices.effort {
+        // What the Agent offers of effort depends on the model, so that one is selected first.
+        let settings = offered.get();
+        let model = settings.iter().find(|s| s.model);
+        let change = model.and_then(|model| {
+            wanted
+                .iter()
+                .find(|(id, to)| id == &model.id && to != &model.current)
+        });
+        if let Some((id, to)) = change {
+            match select(connection, session, offered, id, to).await {
+                Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                Err(error) if choices.model.is_some() => {
+                    return Ok((Vec::new(), Err(describe(&error))));
+                }
+                // A default, which `apply_settings` reports.
+                _ => {}
+            }
+        }
+        match choose(&offered.get(), "effort", |s| s.effort, value, &mut wanted) {
+            Ok(choice) => chosen.push(choice),
+            Err(why) => return Ok((Vec::new(), Err(why))),
+        }
+    }
+    let failures = apply_settings(connection, session, offered, wanted).await?;
+    let held = values(&offered.get());
+    let checked = if chosen.iter().all(|choice| held.contains(choice)) {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    };
+    Ok((failures, checked))
+}
+
 fn quota(pools: Vec<QuotaPool>) -> Event {
     Event::Quota(
         pools
@@ -403,7 +490,7 @@ enum Operation {
 
 /// How the ACP session comes to be, and the model settings to bring it to.
 enum Startup {
-    New(ModelDefaults),
+    New(ModelDefaults, Choices),
     Resume(String, ModelDefaults),
 }
 
@@ -495,14 +582,15 @@ impl Drop for Connection {
 }
 
 /// Starts `agent` with a new ACP session in `directory`, for the Session that `id` names. A
-/// failure to start is an event too.
+/// failure to start is an event too. With any `choices`, [`Event::ChoicesChecked`] follows.
 pub fn connect(
     agent: &Agent,
     directory: &Path,
     id: &str,
     defaults: ModelDefaults,
+    choices: Choices,
 ) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, id, Startup::New(defaults))
+    spawn(agent, directory, id, Startup::New(defaults, choices))
 }
 
 /// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
@@ -794,8 +882,8 @@ async fn run(
                     .agent_info
                     .is_some_and(|info| info.name == CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let (session, wanted) = match startup {
-                Startup::New(wanted) => {
+            let (session, wanted, choices) = match startup {
+                Startup::New(wanted, choices) => {
                     let request = NewSessionRequest::new(directory)
                         .mcp_servers(servers)
                         .system_prompt(system_prompt);
@@ -806,7 +894,7 @@ async fn run(
                         }
                     })
                     .await?;
-                    (result.session_id, wanted)
+                    (result.session_id, wanted, choices)
                 }
                 Startup::Resume(id, wanted) => {
                     // It was set up well enough to have had the session.
@@ -824,7 +912,7 @@ async fn run(
                     })
                     .await?;
                     replaying.store(false, Ordering::Relaxed);
-                    (id, wanted)
+                    (id, wanted, Choices::default())
                 }
             };
             let _ = active.set(session.clone());
@@ -833,7 +921,13 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
-            if wanted.is_empty() {
+            if choices != Choices::default() {
+                let (failures, checked) =
+                    apply_choices(&connection, &session, &offered, wanted, &choices).await?;
+                offered.release();
+                let _ = events.try_send(Event::DefaultsFailed(failures));
+                let _ = events.try_send(Event::ChoicesChecked(checked));
+            } else if wanted.is_empty() {
                 offered.release();
             } else {
                 let failures = apply_settings(&connection, &session, &offered, wanted).await?;
