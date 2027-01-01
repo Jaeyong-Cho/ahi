@@ -996,7 +996,8 @@ fn a_task_of_claude_code_that_is_stopped_in_its_turn_leaves_no_background_work()
     ));
 
     session.prompt("hi");
-    session.until(|c| c.items().len() == 2 && c.latest_reply() == Some("killedover"));
+    // The end of the turn may or may not split what follows it from what came before.
+    session.until(|c| c.latest_reply().is_some_and(|text| text.ends_with("over")));
 
     assert!(!session.conversation.background_work());
 }

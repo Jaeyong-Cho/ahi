@@ -1834,6 +1834,11 @@ fn a_command_of_codex_that_goes_on_after_the_turn_keeps_the_child_working() {
     });
     assert_eq!(window.session(child).status(), Status::Working);
     window.until(child, |s| s.status() == Status::Done);
+    // The command is told first, so that nothing that follows the work finds it running.
+    let Item::ToolCall(call) = &window.items(child)[1] else {
+        panic!("{:?}", window.items(child))
+    };
+    assert_eq!(call.status, ToolStatus::Completed);
 }
 
 #[test]

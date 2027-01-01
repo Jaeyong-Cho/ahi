@@ -182,6 +182,18 @@ impl Background {
     fn update(&self, change: impl FnOnce(&mut Work)) {
         let mut work = self.lock();
         change(&mut work);
+        self.tell(&mut work);
+    }
+
+    /// Sends `event` of the Agent ahead of the change that it makes, as of a command that is over.
+    fn pass(&self, event: Event) {
+        let mut work = self.lock();
+        work.tool_call(&event);
+        let _ = self.events.try_send(event);
+        self.tell(&mut work);
+    }
+
+    fn tell(&self, work: &mut Work) {
         if let Some(event) = work.change() {
             let _ = self.events.try_send(event);
         }
@@ -1246,8 +1258,7 @@ async fn run(
                         _ => None,
                     };
                     if let Some(event) = event {
-                        background.update(|work| work.tool_call(&event));
-                        let _ = events.try_send(event);
+                        background.pass(event);
                     }
                     Ok(())
                 }
