@@ -24,4 +24,4 @@ The auto mode of Claude Code blocks that command without more: its classifier re
 - A skill that Claude Code itself runs in a subagent, without those tools, can still go unseen.
 - The exception is prose for a classifier, so a later Claude Code may judge it differently.
 - `$defaults` brings the built-in rules back for a user who replaced them in `autoMode.allow`, in the Sessions of ahi alone.
-- Codex keeps its own subagents until a way to turn them off is settled.
+- Codex keeps its own subagents. `agents.enabled=false` in `CODEX_CONFIG` turns them off (`features.multi_agent=false` alone does not), but its default sandbox blocks the socket that `ahi start` speaks to, so it would be left unable to hand out work. A permission profile that opens that socket alone, passed per session, is refused by `codex-acp` 2.18.0, which does not list such a profile as a mode. Opening more than that was rejected. `ahi ask`, `send` and `wait` use the same socket and are likely blocked for Codex too, which is untested.
