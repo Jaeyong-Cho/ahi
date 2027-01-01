@@ -51,6 +51,15 @@ END
 - Never publish a build with this feature: any program of the user could control it. CI builds
   without it.
 
+## Design approval
+
+| Rule | Enforced by |
+| --- | --- |
+| After `grill-with-docs`, finish the design and its documents, then summarize the agreed scope. Ask “May I start implementation now?” in a separate round with no design questions. | The agent waits for explicit approval via `ahi ask` in ahi or a separate user reply elsewhere. Leave implementation, tests and delegation of implementation on hold until then. |
+
+The original feature request, answers to design questions and agreement on the design do not
+authorize implementation. If the user revises the design, summarize the revision and ask again.
+
 ## Branches and releases
 
 `develop` is the default branch, where work is integrated. Run `git config core.hooksPath .githooks`
