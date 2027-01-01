@@ -865,13 +865,14 @@ impl Registry {
     /// opens into one. Whoever calls this passes what the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: SpaceId, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let directory = self.space(space).expect("it is there").directory.clone();
+        let settings = self.defaults_of(agent, None);
         self.open(
             space,
             agent,
             directory,
             None,
             None,
-            None,
+            settings,
             Choices::default(),
         )
     }
@@ -887,7 +888,9 @@ impl Registry {
         choices: Choices,
     ) -> Option<(SessionId, Receiver<Event>)> {
         let space = self.space_of(parent)?.id;
-        Some(self.open(space, agent, directory, Some(parent), name, None, choices))
+        let settings = self.defaults_of(agent, None);
+        let parent = Some(parent);
+        Some(self.open(space, agent, directory, parent, name, settings, choices))
     }
 
     /// As [`Registry::open_session`], for one that a command asks for: it works in `directory`,
@@ -899,8 +902,51 @@ impl Registry {
         directory: PathBuf,
         model: Option<String>,
     ) -> (SessionId, Receiver<Event>) {
-        let choices = Choices::default();
-        self.open(space, agent, directory, None, None, model, choices)
+        let settings = self.defaults_of(agent, model);
+        self.open(
+            space,
+            agent,
+            directory,
+            None,
+            None,
+            settings,
+            Choices::default(),
+        )
+    }
+
+    /// As [`Registry::open_session`], for one to take the place of the Session of `id`, which is
+    /// there: in its Space and its tab, with its directory, model settings and Role, and `model`
+    /// in place of theirs if there is one.
+    pub fn open_like(
+        &mut self,
+        id: SessionId,
+        agent: &Agent,
+        model: Option<String>,
+    ) -> (SessionId, Receiver<Event>) {
+        let space = self.space_of(id).expect("it is there").id;
+        let session = self.session(id).expect("it is there");
+        let (directory, place) = (session.directory.clone(), session.place);
+        let (mut settings, role) = (session.settings.clone(), session.role.clone());
+        if let Some(model) = model {
+            choose_model(&mut settings, model);
+        }
+        let choices = Choices {
+            role,
+            ..Choices::default()
+        };
+        let (id, events) = self.open(space, agent, directory, None, None, settings, choices);
+        self.session_mut(id).expect("just opened").place = place;
+        (id, events)
+    }
+
+    /// The Agent Model Defaults of `agent`, with `model` in place of theirs if there is one.
+    fn defaults_of(&self, agent: &Agent, model: Option<String>) -> ModelDefaults {
+        let defaults = self.agent_defaults.get(&agent.name);
+        let mut defaults = defaults.cloned().unwrap_or_default();
+        if let Some(model) = model {
+            choose_model(&mut defaults, model);
+        }
+        defaults
     }
 
     fn open(
@@ -910,30 +956,22 @@ impl Registry {
         directory: PathBuf,
         parent: Option<SessionId>,
         name: Option<String>,
-        model: Option<String>,
+        settings: ModelDefaults,
         choices: Choices,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let (id, now, key) = self.next_session();
         let at = self.index(space).expect("it is there");
         let space = &mut self.spaces[at];
-        let mut defaults = self
-            .agent_defaults
-            .get(&agent.name)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(model) = model {
-            choose_model(&mut defaults, model);
-        }
         let role = choices.role.clone();
         let (connection, events) =
-            connection::connect(agent, &directory, &key, defaults.clone(), choices);
+            connection::connect(agent, &directory, &key, settings.clone(), choices);
         space.sessions.push(Session {
             parent,
             parent_key,
             name,
             connection: Some(connection),
-            settings: defaults,
+            settings,
             role,
             key,
             created: now,

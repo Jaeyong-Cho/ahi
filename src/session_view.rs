@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ahi::completion::{EXIT, RESUME};
+use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
@@ -73,7 +73,7 @@ pub struct SessionView {
     /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
     /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
-    /// What became of the Agent Model Defaults, with the task that takes it away.
+    /// What to tell the user for a while, with the task that takes it away.
     notice: Option<(String, Task<()>)>,
     interrupt: Interrupt,
     /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
@@ -259,9 +259,9 @@ impl SessionView {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// `/exit` is taken at any time. `/model` and `/effort` are for ahi where the Agent offers the
-    /// setting, and work while it does. `/resume` and a prompt take one turn at a time: what is
-    /// typed while the Agent works stays in the input.
+    /// `/exit`, `/clear` and `/new` are taken at any time. `/model` and `/effort` are for ahi where
+    /// the Agent offers the setting, and work while it does. `/resume` and a prompt take one turn at
+    /// a time: what is typed while the Agent works stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.trim().strip_prefix('/') == Some(EXIT) {
             self.composer
@@ -273,6 +273,9 @@ impl SessionView {
         };
         if text.trim().is_empty() || session.read_only.is_some() {
             return;
+        }
+        if matches!(text.trim().strip_prefix('/'), Some(CLEAR | NEW)) {
+            return self.clear(window, cx);
         }
         if text.trim().strip_prefix('/') == Some(RESUME) {
             // It fails once the Server is gone, and the text stays.
@@ -348,15 +351,19 @@ impl SessionView {
         }
     }
 
-    /// Shows what became of the Agent Model Defaults, for [`NOTICE`].
+    /// Shows what became of the Agent Model Defaults.
     fn take_feedback(&mut self, cx: &mut Context<Self>) {
         let id = self.id;
         let feedback = self
             .registry
             .update(cx, |registry, _| registry.take_defaults_feedback(id));
-        let Some(feedback) = feedback else {
-            return;
-        };
+        if let Some(feedback) = feedback {
+            self.show_notice(feedback, cx);
+        }
+    }
+
+    /// Tells the user `text`, for [`NOTICE`].
+    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         let expiry = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE).await;
             let _ = this.update(cx, |this, cx| {
@@ -365,7 +372,8 @@ impl SessionView {
             });
         });
         // Dropping the task of an earlier one stops it from taking this one away.
-        self.notice = Some((feedback, expiry));
+        self.notice = Some((text, expiry));
+        cx.notify();
     }
 
     /// Closes this Session and its Children. The Server asks first when that ends a turn.
@@ -397,6 +405,45 @@ impl SessionView {
             "이 Session을 닫고 다른 대화를 열까요?",
         );
         let ok = tr("Close and open", "닫고 열기");
+        let at_work = at_work().to_owned();
+        let requests = self.requests.clone();
+        confirm_end(title.into(), at_work, ok, request, requests, window, cx);
+    }
+
+    /// Has a new Session open in place of this one, asking first when that ends a turn in it or
+    /// below it. One with no conversation is new already, and a Child says why it cannot.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
+        else {
+            return;
+        };
+        let (child, busy) = (session.parent.is_some(), space.busy(session));
+        let empty = session.conversation.is_new();
+        self.composer
+            .update(cx, |composer, cx| composer.clear(window, cx));
+        if child {
+            let why = tr(
+                "A Child Session cannot be cleared: its Parent knows it by its id.",
+                "Child Session은 clear할 수 없습니다. Parent가 ID로 기억합니다.",
+            );
+            return self.show_notice(why.to_owned(), cx);
+        }
+        if empty {
+            return;
+        }
+        let current = self.id;
+        let request = move || Request::Clear { session: current };
+        if !busy {
+            // Fails only once the Server is gone, which the window then says.
+            let _ = self.requests.try_send(request());
+            return;
+        }
+        let title = tr(
+            "Close this Session and start a new one?",
+            "이 Session을 닫고 새로 시작할까요?",
+        );
+        let ok = tr("Close and start", "닫고 시작");
         let at_work = at_work().to_owned();
         let requests = self.requests.clone();
         confirm_end(title.into(), at_work, ok, request, requests, window, cx);

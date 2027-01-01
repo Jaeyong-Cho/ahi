@@ -139,6 +139,11 @@ pub enum Request {
         /// The id by which the Agent knows it.
         conversation: String,
     },
+    /// Closes the Session as [`Request::Close`] does, and opens a new one of the same Agent in its
+    /// place, in the same directory and with the same model settings. A Child is not cleared.
+    Clear {
+        session: SessionId,
+    },
     /// The user's choice for the permission request of `request`.
     Answer {
         session: SessionId,
