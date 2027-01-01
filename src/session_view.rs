@@ -29,8 +29,8 @@ use crate::tool_call_view::ToolCallView;
 enum Reveal {
     /// The permission request that waits.
     Permission,
-    /// The item at this index.
-    Item(usize),
+    /// The end of the form in the item at this index.
+    Form(usize),
 }
 
 pub struct SessionView {
@@ -212,7 +212,7 @@ impl SessionView {
                 && (top >= view.top() - px(1.) || card.size.height > view.size.height)
         });
         if !seen {
-            self.reveal = Some(Reveal::Item(index));
+            self.reveal = Some(Reveal::Form(index));
             cx.notify();
         }
         seen
@@ -457,13 +457,15 @@ impl Render for SessionView {
             .first()
             .map(|(index, ..)| *index)
             .filter(|_| self.pinned);
+        // The index of the card, and whether it is a form.
         let reveal = self.reveal.take().and_then(|reveal| match reveal {
-            Reveal::Item(index) => Some(index),
+            Reveal::Form(index) => Some((index, true)),
             Reveal::Permission => session
                 .conversation
                 .items()
                 .iter()
-                .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none())),
+                .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
+                .map(|index| (index, false)),
         });
         // The card that had the keys is closed: the prompt takes them back.
         let answered = session.conversation.pending_permission().is_none()
@@ -494,11 +496,20 @@ impl Render for SessionView {
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
         // A tool call that opens or closes stays where it is instead: the offset still is that of
         // the layout before it, which was at the end.
-        if let Some(index) = reveal {
+        if let Some((index, form)) = reveal {
             self.following = false;
             self.pinned = false;
-            // The least it takes to show all of the card, or its top when it does not fit.
-            self.scroll.scroll_to_item(index);
+            let view = self.scroll.bounds();
+            match self.scroll.bounds_for_item(index) {
+                // A form is sent from its end. A permission request is read from its top.
+                Some(card) if form && card.size.height > view.size.height => {
+                    let mut offset = self.scroll.offset();
+                    offset.y = view.bottom() - card.bottom();
+                    self.scroll.set_offset(offset);
+                }
+                // The least it takes to show all of the card, or its top when it does not fit.
+                _ => self.scroll.scroll_to_item(index),
+            }
         } else if std::mem::take(&mut self.toggled) {
             self.following = false;
             self.pinned = false;
