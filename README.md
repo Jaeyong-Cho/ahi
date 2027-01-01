@@ -40,7 +40,7 @@ Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en
 name = "Gemini CLI"
 command = "gemini"
 args = ["--experimental-acp"]
-setup = "Install it with `npm install -g @google/gemini-cli`, then restart ahi."
+setup = "Install it with `npm install -g @google/gemini-cli`, then send your message again."
 login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 

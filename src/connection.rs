@@ -131,6 +131,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Whether it takes no more prompts, as its Agent failed and another can load the session.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.prompts.is_closed()
+    }
+
     /// Its Reply, or why there is none, arrives as events.
     pub fn prompt(&self, text: String) {
         // Sent from here, so that it shows while the Agent is still starting.
@@ -218,22 +223,27 @@ fn spawn(
     let agent = agent.clone();
     let thread = thread::spawn(move || {
         let work = async {
-            let mut started = false;
+            // Whether the Agent can load its session. `None` until it has one.
+            let mut loads = None;
             let outcome = run(
                 &agent,
                 process,
                 (directory, servers, resumed),
                 &channels,
-                &mut started,
+                &mut loads,
             );
             let Err(error) = outcome.await else {
                 return;
             };
             // An Agent that never had a session is not set up.
-            let need = need(&error).or((!started).then_some(Need::Setup));
+            let need = need(&error).or(loads.is_none().then_some(Need::Setup));
+            // Closed before the report, so that whoever reads it sees that it is.
+            if loads != Some(false) {
+                channels.prompts.close();
+            }
             report(&channels.events, &agent, describe(&error), need);
-            // Whatever is sent to a dead Agent fails the same way.
-            while channels.prompts.recv().await.is_ok() {
+            // No other Agent can go on with its session, so each prompt fails the same way.
+            while loads == Some(false) && channels.prompts.recv().await.is_ok() {
                 report(&channels.events, &agent, describe(&error), need);
             }
         };
@@ -257,7 +267,7 @@ async fn run(
     process: AcpAgent,
     (directory, servers, resumed): (PathBuf, Vec<McpServer>, Option<String>),
     channels: &Channels,
-    started: &mut bool,
+    session_loads: &mut Option<bool>,
 ) -> Result<(), Error> {
     let Channels {
         prompts,
@@ -370,7 +380,7 @@ async fn run(
                 }
                 Some(id) => {
                     // It was set up well enough to have had the session.
-                    *started = true;
+                    *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
                     connection
@@ -383,7 +393,7 @@ async fn run(
                     id
                 }
             };
-            *started = true;
+            *session_loads = Some(loads);
             let _ = events.try_send(Event::Started(AcpSession {
                 id: session.to_string(),
                 loads,
