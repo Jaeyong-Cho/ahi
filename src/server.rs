@@ -316,6 +316,12 @@ impl Server {
                     self.record(session, Event::SettingFailed(why.into()));
                 }
             }
+            Request::SaveAgentDefaults { session } => {
+                self.set_agent_defaults(client, session, true)
+            }
+            Request::ClearAgentDefaults { session } => {
+                self.set_agent_defaults(client, session, false)
+            }
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
@@ -353,6 +359,53 @@ impl Server {
             Request::Ask { from, question } => self.ask(client, &from, question),
             Request::Stop => unreachable!("handled as it arrives"),
         }
+    }
+
+    fn set_agent_defaults(&mut self, client: ClientId, session: SessionId, save: bool) {
+        let Some(open) = self.registry.session(session) else {
+            return;
+        };
+        let agent = open.agent.clone();
+        let confirmed = &open.conversation.settings;
+        let message = if save && confirmed.is_empty() {
+            tr(
+                "No confirmed model settings to save.",
+                "저장할 확인된 모델 설정이 없습니다.",
+            )
+            .to_owned()
+        } else {
+            let settings = save.then(|| {
+                confirmed
+                    .iter()
+                    .map(|o| (o.id.clone(), o.current.clone()))
+                    .collect()
+            });
+            match self.registry.set_agent_defaults(&agent, settings) {
+                Ok(()) if save => tr(
+                    format!("Defaults saved for {agent}."),
+                    format!("{agent}의 기본값을 저장했습니다."),
+                ),
+                Ok(()) => tr(
+                    format!("Defaults cleared for {agent}."),
+                    format!("{agent}의 기본값을 해제했습니다."),
+                ),
+                Err(error) if save => tr(
+                    format!("Could not save defaults for {agent}. {error}"),
+                    format!("{agent}의 기본값을 저장하지 못했습니다. {error}"),
+                ),
+                Err(error) => tr(
+                    format!("Could not clear defaults for {agent}. {error}"),
+                    format!("{agent}의 기본값을 해제하지 못했습니다. {error}"),
+                ),
+            }
+        };
+        self.tell(
+            client,
+            Message::Event {
+                session,
+                event: Event::DefaultsFeedback(message),
+            },
+        );
     }
 
     /// Tells the windows of the new Session of `id`, which `client` asked for.

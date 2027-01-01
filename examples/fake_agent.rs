@@ -10,13 +10,16 @@ use std::time::Duration;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
     Status,
     Model,
+    /// Enables selecting dependent settings and replies with all current values.
+    ModelSettings,
+    ModelId(String),
     /// A chunk of the Reply.
     Reply(String),
     /// A call of a tool, as ACP writes its `tool_call`.
@@ -70,13 +73,30 @@ enum Step {
     LoadSession(Vec<Step>),
 }
 
-fn models(current: &str) -> Vec<SessionConfigOption> {
+#[derive(Clone, Serialize, Deserialize)]
+struct ModelSettings {
+    model: String,
+    effort: String,
+    context: String,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            model: "a".into(),
+            effort: "Medium".into(),
+            context: "32K".into(),
+        }
+    }
+}
+
+fn models(id: &str, current: &ModelSettings) -> Vec<SessionConfigOption> {
     let mut options = vec![
         SessionConfigOption::new(
-            "model",
+            id.to_owned(),
             "Model",
             SessionConfigKind::Select(SessionConfigSelect::new(
-                current.to_owned(),
+                current.model.clone(),
                 vec![
                     SessionConfigSelectOption::new("a", "Atlas"),
                     SessionConfigSelectOption::new("b", "Birch"),
@@ -85,20 +105,30 @@ fn models(current: &str) -> Vec<SessionConfigOption> {
         )
         .category(SessionConfigOptionCategory::Model),
     ];
-    if current == "b" {
-        for (id, name, value, other) in [
-            ("effort", "Effort", "Medium", "High"),
-            ("context_window_size", "Context window size", "32K", "64K"),
+    if current.model == "b" {
+        let large = if current.effort == "High" {
+            "128K"
+        } else {
+            "64K"
+        };
+        for (id, name, value, choices) in [
+            ("effort", "Effort", &current.effort, ["Medium", "High"]),
+            (
+                "context_window_size",
+                "Context window size",
+                &current.context,
+                ["32K", large],
+            ),
         ] {
             options.push(SessionConfigOption::new(
                 id,
                 name,
                 SessionConfigKind::Select(SessionConfigSelect::new(
-                    value,
-                    vec![
-                        SessionConfigSelectOption::new(value, value),
-                        SessionConfigSelectOption::new(other, other),
-                    ],
+                    value.clone(),
+                    choices
+                        .into_iter()
+                        .map(|v| SessionConfigSelectOption::new(v, v))
+                        .collect::<Vec<_>>(),
                 )),
             ));
         }
@@ -140,22 +170,55 @@ fn main() -> Result<()> {
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
-    let model = Arc::new(Mutex::new(String::from("a")));
-    let selected = model.clone();
+    let model = Arc::new(Mutex::new(ModelSettings::default()));
+    let tunable = steps.iter().any(|step| matches!(step, Step::ModelSettings));
+    let model_id = steps
+        .iter()
+        .find_map(|step| match step {
+            Step::ModelId(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .unwrap_or("model")
+        .to_owned();
+    let profile =
+        |dir: &std::path::Path, session: &SessionId| dir.join(format!("fake-model-{session}.json"));
     smol::block_on(
         Agent
             .v1()
             .on_receive_request(
-                async move |r: SetSessionConfigOptionRequest, responder, _| {
-                    let SessionConfigOptionValue::ValueId { value } = r.value else {
-                        unreachable!()
-                    };
-                    if r.config_id.to_string() != "model" {
-                        return responder
-                            .respond_with_error(Error::new(-32603, "Setting unavailable"));
+                {
+                    let model = model.clone();
+                    let model_id = model_id.clone();
+                    let directory = directory.clone();
+                    async move |r: SetSessionConfigOptionRequest, responder, _| {
+                        let SessionConfigOptionValue::ValueId { value } = r.value else {
+                            unreachable!()
+                        };
+                        let id = r.config_id.to_string();
+                        let mut current = model.lock().unwrap();
+                        if id == model_id {
+                            *current = ModelSettings {
+                                model: value.to_string(),
+                                ..ModelSettings::default()
+                            };
+                        } else if tunable && id == "effort" {
+                            current.effort = value.to_string();
+                            current.context = "32K".into();
+                        } else if tunable && id == "context_window_size" {
+                            current.context = value.to_string();
+                        } else {
+                            return responder
+                                .respond_with_error(Error::new(-32603, "Setting unavailable"));
+                        }
+                        if loads {
+                            let file = profile(&directory.lock().unwrap(), &r.session_id);
+                            std::fs::write(file, serde_json::to_vec(&*current)?)
+                                .map_err(Error::into_internal_error)?;
+                        }
+                        responder.respond(SetSessionConfigOptionResponse::new(models(
+                            &model_id, &current,
+                        )))
                     }
-                    *selected.lock().unwrap() = value.to_string();
-                    responder.respond(SetSessionConfigOptionResponse::new(models(&value.0)))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -181,6 +244,7 @@ fn main() -> Result<()> {
                     let servers = servers.clone();
                     let commands = commands.clone();
                     let system_prompt = system_prompt.clone();
+                    let model_id = model_id.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
@@ -189,7 +253,8 @@ fn main() -> Result<()> {
                         let session = format!("session-{}", std::process::id());
                         let mut response = NewSessionResponse::new(session.clone());
                         if status {
-                            response = response.config_options(models("a"));
+                            response = response
+                                .config_options(models(&model_id, &ModelSettings::default()));
                         }
                         responder.respond(response)?;
                         announce(&cx, session, &commands, commands_after)
@@ -202,6 +267,7 @@ fn main() -> Result<()> {
                     let directory = directory.clone();
                     let servers = servers.clone();
                     let system_prompt = system_prompt.clone();
+                    let model = model.clone();
                     async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
@@ -222,7 +288,16 @@ fn main() -> Result<()> {
                             };
                             cx.send_notification(SessionNotification::new(id.clone(), update))?;
                         }
-                        responder.respond(LoadSessionResponse::new())?;
+                        let mut response = LoadSessionResponse::new();
+                        if status {
+                            let file = profile(&directory.lock().unwrap(), &request.session_id);
+                            let mut current = model.lock().unwrap();
+                            if let Ok(contents) = std::fs::read(file) {
+                                *current = serde_json::from_slice(&contents)?;
+                            }
+                            response = response.config_options(models(&model_id, &current));
+                        }
+                        responder.respond(response)?;
                         announce(&cx, id, &commands, commands_after)
                     }
                 },
@@ -330,8 +405,13 @@ fn main() -> Result<()> {
                                 | Step::CommandsAfter(_)
                                 | Step::LoadSession(_)
                                 | Step::Named(_)
+                                | Step::ModelId(_)
                                 | Step::When(..) => {}
-                                Step::Model => reply(model.clone())?,
+                                Step::Model => reply(model.model.clone())?,
+                                Step::ModelSettings => reply(format!(
+                                    "{}/{}/{}",
+                                    model.model, model.effort, model.context
+                                ))?,
                                 Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")

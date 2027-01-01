@@ -38,7 +38,7 @@ use crate::language::tr;
 use crate::mcp;
 use crate::protocol::{Letter, Split};
 use crate::question::Question;
-use crate::store::AcpSession;
+use crate::store::{AcpSession, ModelDefaults};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -65,6 +65,8 @@ pub enum Event {
     Commands(Vec<Command>),
     Settings(Vec<Setting>),
     SettingFailed(String),
+    DefaultsFeedback(String),
+    DefaultsFailed(Vec<String>),
     Usage {
         context: Option<(u64, u64)>,
         cost: Option<String>,
@@ -150,47 +152,107 @@ pub struct Meter {
     pub reset: Option<String>,
 }
 
-fn settings(options: Vec<SessionConfigOption>) -> Event {
-    Event::Settings(
-        options
-            .into_iter()
-            .filter_map(|o| {
-                if !matches!(
-                    o.category,
-                    Some(Category::Model | Category::ThoughtLevel | Category::ModelConfig)
-                ) && !matches!(
-                    &*o.id.0,
-                    "model"
-                        | "reasoning_effort"
-                        | "effort"
-                        | "thought_level"
-                        | "context_window"
-                        | "context_window_size"
-                ) {
-                    return None;
+fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
+    options
+        .into_iter()
+        .filter_map(|o| {
+            if !matches!(
+                o.category,
+                Some(Category::Model | Category::ThoughtLevel | Category::ModelConfig)
+            ) && !matches!(
+                &*o.id.0,
+                "model"
+                    | "reasoning_effort"
+                    | "effort"
+                    | "thought_level"
+                    | "context_window"
+                    | "context_window_size"
+            ) {
+                return None;
+            }
+            let SessionConfigKind::Select(select) = o.kind else {
+                return None;
+            };
+            let values = match select.options {
+                SessionConfigSelectOptions::Ungrouped(v) => v,
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    groups.into_iter().flat_map(|g| g.options).collect()
                 }
-                let SessionConfigKind::Select(select) = o.kind else {
-                    return None;
-                };
-                let values = match select.options {
-                    SessionConfigSelectOptions::Ungrouped(v) => v,
-                    SessionConfigSelectOptions::Grouped(groups) => {
-                        groups.into_iter().flat_map(|g| g.options).collect()
-                    }
-                    _ => return None,
-                };
-                Some(Setting {
-                    id: o.id.to_string(),
-                    name: o.name,
-                    current: select.current_value.to_string(),
-                    choices: values
-                        .into_iter()
-                        .map(|v| (v.value.to_string(), v.name))
-                        .collect(),
-                })
+                _ => return None,
+            };
+            Some(Setting {
+                id: o.id.to_string(),
+                name: o.name,
+                current: select.current_value.to_string(),
+                choices: values
+                    .into_iter()
+                    .map(|v| (v.value.to_string(), v.name))
+                    .collect(),
             })
-            .collect(),
-    )
+        })
+        .collect()
+}
+
+async fn select(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    id: &str,
+    value: &str,
+) -> Result<Vec<Setting>, Error> {
+    let request = SetSessionConfigOptionRequest::new(
+        session.clone(),
+        id.to_owned(),
+        SessionConfigValueId::new(value.to_owned()),
+    );
+    let response = connection.send_request(request).block_task().await?;
+    Ok(model_settings(response.config_options))
+}
+
+async fn apply_defaults(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    options: Vec<SessionConfigOption>,
+    mut defaults: ModelDefaults,
+) -> (Vec<Setting>, Vec<String>) {
+    defaults.sort_by_key(|(id, _)| {
+        id != "model"
+            && !options.iter().any(|option| {
+                &*option.id.0 == id && matches!(option.category, Some(Category::Model))
+            })
+    });
+    let mut settings = model_settings(options);
+    let mut failures = Vec::new();
+    for (id, value) in defaults {
+        let choice = settings.iter().find(|option| option.id == id);
+        let reason = match choice {
+            Some(option) if option.choices.iter().any(|(v, _)| v == &value) => {
+                if option.current == value {
+                    continue;
+                }
+                match select(connection, session, &id, &value).await {
+                    Ok(updated) => {
+                        settings = updated;
+                        if settings.iter().any(|o| o.id == id && o.current == value) {
+                            continue;
+                        }
+                        tr(
+                            "The Agent did not confirm this value.",
+                            "Agent가 이 값을 확인하지 않았습니다.",
+                        )
+                        .to_owned()
+                    }
+                    Err(error) => describe(&error),
+                }
+            }
+            _ => tr(
+                "This setting or value is no longer available.",
+                "이 설정 또는 값은 더 이상 사용할 수 없습니다.",
+            )
+            .to_owned(),
+        };
+        failures.push(format!("{id} = {value}. {reason}"));
+    }
+    (settings, failures)
 }
 
 fn quota(pools: Vec<QuotaPool>) -> Event {
@@ -211,6 +273,11 @@ fn quota(pools: Vec<QuotaPool>) -> Event {
 enum Operation {
     Prompt(String),
     Select(String, String),
+}
+
+enum Startup {
+    New(ModelDefaults),
+    Resume(String),
 }
 
 /// The ends that the thread of a Connection holds.
@@ -283,8 +350,13 @@ impl Drop for Connection {
 
 /// Starts `agent` with a new ACP session in `directory`, for the Session that `id` names. A
 /// failure to start is an event too.
-pub fn connect(agent: &Agent, directory: &Path, id: &str) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, id, None)
+pub fn connect(
+    agent: &Agent,
+    directory: &Path,
+    id: &str,
+    defaults: ModelDefaults,
+) -> (Connection, Receiver<Event>) {
+    spawn(agent, directory, id, Startup::New(defaults))
 }
 
 /// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
@@ -295,14 +367,14 @@ pub fn resume(
     id: &str,
     session: &str,
 ) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, id, Some(session.to_owned()))
+    spawn(agent, directory, id, Startup::Resume(session.to_owned()))
 }
 
 fn spawn(
     agent: &Agent,
     directory: &Path,
     id: &str,
-    resumed: Option<String>,
+    startup: Startup,
 ) -> (Connection, Receiver<Event>) {
     let (prompts, queued) = channel::unbounded();
     let (events, received) = channel::unbounded();
@@ -334,7 +406,7 @@ fn spawn(
             let outcome = run(
                 &agent,
                 process,
-                (directory, servers, resumed),
+                (directory, servers, startup),
                 &channels,
                 &mut loads,
             );
@@ -371,7 +443,7 @@ fn spawn(
 async fn run(
     agent: &Agent,
     process: AcpAgent,
-    (directory, servers, resumed): (PathBuf, Vec<McpServer>, Option<String>),
+    (directory, servers, startup): (PathBuf, Vec<McpServer>, Startup),
     channels: &Channels,
     session_loads: &mut Option<bool>,
 ) -> Result<(), Error> {
@@ -386,7 +458,7 @@ async fn run(
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
-    if let Some(id) = &resumed {
+    if let Startup::Resume(id) = &startup {
         let _ = active.set(SessionId::new(id.clone()));
     }
     Client
@@ -432,7 +504,9 @@ async fn run(
                         return Ok(());
                     }
                     let event = match notification.update {
-                        SessionUpdate::ConfigOptionUpdate(u) => Some(settings(u.config_options)),
+                        SessionUpdate::ConfigOptionUpdate(u) => {
+                            Some(Event::Settings(model_settings(u.config_options)))
+                        }
                         SessionUpdate::TokenUsage(u) => {
                             let t = u.usage;
                             Some(Event::CallTokens(Tokens {
@@ -552,8 +626,8 @@ async fn run(
                     .agent_info
                     .is_some_and(|info| info.name == CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let session = match resumed {
-                None => {
+            let (session, options, defaults) = match startup {
+                Startup::New(defaults) => {
                     let result = connection
                         .send_request(
                             NewSessionRequest::new(directory)
@@ -562,12 +636,9 @@ async fn run(
                         )
                         .block_task()
                         .await?;
-                    if let Some(opts) = result.config_options {
-                        let _ = events.try_send(settings(opts));
-                    }
-                    result.session_id
+                    (result.session_id, result.config_options, defaults)
                 }
-                Some(id) => {
+                Startup::Resume(id) => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
@@ -580,11 +651,8 @@ async fn run(
                         )
                         .block_task()
                         .await?;
-                    if let Some(opts) = result.config_options {
-                        let _ = events.try_send(settings(opts));
-                    }
                     replaying.store(false, Ordering::Relaxed);
-                    id
+                    (id, result.config_options, Vec::new())
                 }
             };
             let _ = active.set(session.clone());
@@ -593,6 +661,22 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
+            if defaults.is_empty() {
+                if let Some(options) = options {
+                    let _ = events.try_send(Event::Settings(model_settings(options)));
+                }
+            } else {
+                let has_options = options.is_some();
+                let (settings, failures) =
+                    apply_defaults(&connection, &session, options.unwrap_or_default(), defaults)
+                        .await;
+                if has_options {
+                    let _ = events.try_send(Event::Settings(settings));
+                }
+                if !failures.is_empty() {
+                    let _ = events.try_send(Event::DefaultsFailed(failures));
+                }
+            }
             if initialized.agent_capabilities.quota.is_some() {
                 let agent = connection.clone();
                 let events = events.clone();
@@ -628,13 +712,8 @@ async fn run(
                 let text = match text {
                     Operation::Prompt(text) => skills.as_sent(text).await,
                     Operation::Select(id, value) => {
-                        let request = SetSessionConfigOptionRequest::new(
-                            session.clone(),
-                            id,
-                            SessionConfigValueId::new(value),
-                        );
-                        let event = match connection.send_request(request).block_task().await {
-                            Ok(r) => settings(r.config_options),
+                        let event = match select(&connection, &session, &id, &value).await {
+                            Ok(settings) => Event::Settings(settings),
                             Err(e) => Event::SettingFailed(describe(&e)),
                         };
                         let _ = events.try_send(event);

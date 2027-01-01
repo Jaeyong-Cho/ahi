@@ -179,6 +179,10 @@ pub struct Conversation {
     commands: Vec<Command>,
     pub settings: Vec<crate::connection::Setting>,
     pub setting_error: Option<String>,
+    #[serde(default)]
+    pub defaults_feedback: Option<String>,
+    #[serde(default)]
+    pub default_failures: Vec<String>,
     pub context: Option<(u64, u64)>,
     pub tokens: Option<crate::connection::Tokens>,
     cumulative: bool,
@@ -263,6 +267,8 @@ impl Conversation {
                 self.setting_error = None;
             }
             Event::SettingFailed(error) => self.setting_error = Some(error),
+            Event::DefaultsFeedback(message) => self.defaults_feedback = Some(message),
+            Event::DefaultsFailed(failures) => self.default_failures = failures,
             Event::Usage { context, cost } => {
                 self.context = context;
                 self.cost = cost;

@@ -134,9 +134,13 @@ impl Window {
     }
 
     fn open_session(&mut self, home: &Home) -> SessionId {
+        self.open_session_as(home, "Fake")
+    }
+
+    fn open_session_as(&mut self, home: &Home, agent: &str) -> SessionId {
         self.client.send(Request::OpenSession {
             directory: home.0.path().into(),
-            agent: "Fake".into(),
+            agent: agent.into(),
         });
         loop {
             if let Change::SessionOpened { session, yours } = self.next() {
@@ -1619,4 +1623,169 @@ fn a_stale_model_choice_reports_an_error_and_model_commands_still_reach_the_agen
     let c = &window.session(session).conversation;
     assert_eq!(c.settings[0].current, "a");
     assert!(c.setting_error.is_some());
+}
+
+#[test]
+fn stored_agent_defaults_are_applied_before_the_first_prompt() {
+    let home = Home::new(r#"["status","model_settings",{"model_id":"engine"}]"#);
+    std::fs::write(
+        home.directory().join("agent-model-defaults.json"),
+        r#"{"Fake":[["effort","High"],["engine","b"],["context_window_size","128K"]]}"#,
+    )
+    .unwrap();
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/128K");
+}
+
+fn select_setting(window: &mut Window, session: SessionId, id: &str, value: &str) {
+    window.client.send(Request::Select {
+        session,
+        id: id.into(),
+        value: value.into(),
+    });
+    window.until(session, |s| {
+        s.conversation
+            .settings
+            .iter()
+            .any(|o| o.id == id && o.current == value)
+    });
+}
+
+fn defaults_feedback(window: &mut Window, session: SessionId, expected: &str) {
+    window.until(session, |s| {
+        s.conversation
+            .defaults_feedback
+            .as_ref()
+            .is_some_and(|message| message.starts_with(expected))
+    });
+}
+
+#[test]
+fn defaults_survive_a_restart_for_new_sessions_but_resume_uses_its_own_settings() {
+    let home = Home::new(
+        r#"[
+            "status", {"load_session":[]},
+            {"when":["spawn",[{"ahi":["start","Child first"]}]]},
+            "model_settings"
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "language = \"en\"\n{agents}{}",
+            agents.replace("\"Fake\"", "\"Other\"")
+        ),
+    )
+    .unwrap();
+    let config_before = std::fs::read(&config).unwrap();
+    let mut window = home.window();
+    let source = window.open_session(&home);
+    window.until(source, |s| !s.conversation.settings.is_empty());
+    assert_eq!(window.session(source).conversation.settings[0].current, "a");
+    select_setting(&mut window, source, "model", "b");
+    select_setting(&mut window, source, "effort", "High");
+    select_setting(&mut window, source, "context_window_size", "128K");
+    window
+        .client
+        .send(Request::SaveAgentDefaults { session: source });
+    defaults_feedback(&mut window, source, "Defaults saved for Fake.");
+
+    select_setting(&mut window, source, "effort", "Medium");
+    select_setting(&mut window, source, "context_window_size", "64K");
+    assert_eq!(
+        replied(&turn(&mut window, source, "source")),
+        "b/Medium/64K"
+    );
+    window.prompt(source, "spawn");
+    let child = window.child();
+    window.until(child, |s| done(s) && s.conversation.items().len() == 2);
+    assert_eq!(window.reply_of(child), "b/High/128K");
+    window.until(source, done);
+    window.client.close();
+    home.stop();
+
+    let mut window = home.window();
+    let source = window
+        .sessions()
+        .find(|s| s.conversation.items().first() == Some(&user("source")))
+        .unwrap()
+        .id;
+    window.client.send(Request::Inspect { session: source });
+    window.until(source, |s| !s.conversation.settings.is_empty());
+    assert_eq!(window.session(source).conversation.settings[0].current, "b");
+    assert_eq!(
+        replied(&turn(&mut window, source, "after restart")),
+        "b/Medium/64K"
+    );
+    let regular = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, regular, "first")), "b/High/128K");
+    let other = window.open_session_as(&home, "Other");
+    assert_eq!(replied(&turn(&mut window, other, "first")), "a/Medium/32K");
+
+    window
+        .client
+        .send(Request::ClearAgentDefaults { session: regular });
+    defaults_feedback(&mut window, regular, "Defaults cleared for Fake.");
+    assert_eq!(
+        replied(&turn(&mut window, regular, "still running")),
+        "b/High/128K"
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), config_before);
+    window.client.close();
+    home.stop();
+
+    let mut window = home.window();
+    let fresh = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, fresh, "first")), "a/Medium/32K");
+}
+
+#[test]
+fn unavailable_or_rejected_defaults_leave_the_session_usable_and_identify_each_failure() {
+    let home = Home::new(r#"["status","model"]"#);
+    std::fs::write(
+        home.directory().join("agent-model-defaults.json"),
+        r#"{"Fake":[["retired","x"],["model","b"],["effort","High"],["context_window_size","256K"]]}"#,
+    )
+    .unwrap();
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b");
+    let failures = &window.session(session).conversation.default_failures;
+    assert_eq!(failures.len(), 3);
+    for pair in ["retired = x", "effort = High", "context_window_size = 256K"] {
+        assert!(
+            failures.iter().any(|failure| failure.starts_with(pair)),
+            "{failures:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_defaults_write_is_reported_and_keeps_the_previous_defaults() {
+    let home = Home::new(r#"["status","model"]"#);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, format!("language = \"en\"\n{agents}")).unwrap();
+    std::fs::write(
+        home.directory().join("agent-model-defaults.json"),
+        r#"{"Fake":[["model","b"]]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(home.directory().join("agent-model-defaults.json.tmp")).unwrap();
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, session, "first")), "b");
+    select_setting(&mut window, session, "model", "a");
+    window.client.send(Request::SaveAgentDefaults { session });
+    defaults_feedback(&mut window, session, "Could not save defaults for Fake.");
+    window.client.send(Request::ClearAgentDefaults { session });
+    defaults_feedback(&mut window, session, "Could not clear defaults for Fake.");
+
+    let next = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, next, "first")), "b");
 }

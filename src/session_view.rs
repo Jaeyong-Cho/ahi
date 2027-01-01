@@ -10,7 +10,7 @@ use ahi::protocol::{ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
@@ -508,6 +508,20 @@ fn status_line(
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
     }
+    if !c.default_failures.is_empty() {
+        line = line
+            .child(tr(
+                "Some Agent defaults could not be applied.",
+                "일부 Agent 기본값을 적용하지 못했습니다.",
+            ))
+            .child(
+                v_flex()
+                    .id("agent-default-failures")
+                    .max_h(px(72.))
+                    .overflow_y_scroll()
+                    .children(c.default_failures.iter().cloned()),
+            );
+    }
     match panel {
         None => return line,
         Some(Panel::Model) => return line.child(model_settings(c, cx)),
@@ -545,7 +559,7 @@ fn model_settings(
         .overflow_y_scroll()
         .gap_1();
     if c.settings.is_empty() {
-        return details.child(tr(
+        details = details.child(tr(
             "No model settings available.",
             "사용 가능한 모델 설정이 없습니다.",
         ));
@@ -587,7 +601,33 @@ fn model_settings(
         }
         details = details.child(choices);
     }
-    details
+    let actions = h_flex()
+        .gap_1()
+        .child(
+            Button::new("save-agent-defaults")
+                .ghost()
+                .xsmall()
+                .label(tr("Save as Agent defaults", "Agent 기본값으로 저장"))
+                .disabled(c.settings.is_empty())
+                .on_click(cx.listener(|this, _, _, _| {
+                    let _ = this
+                        .requests
+                        .try_send(Request::SaveAgentDefaults { session: this.id });
+                })),
+        )
+        .child(
+            Button::new("clear-agent-defaults")
+                .ghost()
+                .xsmall()
+                .label(tr("Clear Agent defaults", "Agent 기본값 해제"))
+                .on_click(cx.listener(|this, _, _, _| {
+                    let _ = this
+                        .requests
+                        .try_send(Request::ClearAgentDefaults { session: this.id });
+                })),
+        );
+    let picker = v_flex().gap_1().child(details).child(actions);
+    picker.children(c.defaults_feedback.iter().cloned())
 }
 
 impl Render for SessionView {
