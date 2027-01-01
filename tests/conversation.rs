@@ -1001,3 +1001,13 @@ fn cumulative_usage_replaces_call_totals_and_can_be_cleared() {
     conversation.apply(Event::Tokens(None));
     assert!(conversation.tokens.is_none());
 }
+
+#[test]
+fn an_apply_still_waits_once_the_history_is_read() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Loading);
+    conversation.apply(Event::Applying);
+    conversation.apply(Event::Loaded);
+    assert!(conversation.applying());
+    assert_eq!(conversation.status(), Status::Idle);
+}

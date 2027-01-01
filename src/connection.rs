@@ -13,10 +13,10 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
     ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
-    LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, QuotaPool, QuotaStatusRequest, QuotaStatusUpdateNotification,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
+    QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory as Category, SessionConfigOptionValue,
     SessionConfigOptionsCapabilities, SessionConfigSelectOption, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
@@ -143,6 +143,14 @@ pub enum Event {
     Failed(String),
     /// The user has to do something about that failure.
     Needs(Guidance),
+    /// The user saw how the turn went. From the Server, not the Agent.
+    Seen,
+    /// The history of a session that ahi has not read is about to be replayed. From the Server.
+    Loading,
+    /// What the user sent, as a replayed history has it.
+    Recalled(String),
+    /// The history is all there.
+    Loaded,
 }
 
 /// What the Agent wants to do, and the answers it takes.
@@ -677,8 +685,14 @@ enum Operation {
 /// How the ACP session comes to be, and the model settings to bring it to.
 enum Startup {
     New(ModelDefaults, Choices),
-    /// With the Role it had.
-    Resume(String, ModelDefaults, Option<String>),
+    Resume {
+        session: String,
+        settings: ModelDefaults,
+        /// Whether the history it replays is passed on, as ahi does not have it.
+        recall: bool,
+        /// The Role it had.
+        role: Option<String>,
+    },
 }
 
 /// The ends that the thread of a Connection holds.
@@ -793,8 +807,97 @@ pub fn resume(
     settings: ModelDefaults,
     role: Option<String>,
 ) -> (Connection, Receiver<Event>) {
-    let startup = Startup::Resume(session.to_owned(), settings, role);
+    let startup = Startup::Resume {
+        session: session.to_owned(),
+        settings,
+        recall: false,
+        role,
+    };
     spawn(agent, directory, id, startup)
+}
+
+/// As [`resume`], for a session whose history ahi does not have: it is passed on, and then
+/// [`Event::Loaded`]. The session keeps its own settings, but for those in `settings`.
+pub fn load(
+    agent: &Agent,
+    directory: &Path,
+    id: &str,
+    session: &str,
+    settings: ModelDefaults,
+) -> (Connection, Receiver<Event>) {
+    let startup = Startup::Resume {
+        session: session.to_owned(),
+        settings,
+        recall: true,
+        // One that ahi does not have has none.
+        role: None,
+    };
+    spawn(agent, directory, id, startup)
+}
+
+/// How long an Agent has to list its sessions.
+const LIST_SESSIONS_WAIT: Duration = Duration::from_secs(60);
+
+/// A session as the Agent lists it.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub id: String,
+    pub title: Option<String>,
+    /// ISO 8601, of its last activity.
+    pub updated: Option<String>,
+}
+
+/// The sessions that `agent` has of `directory`, by a process of its own, or why not. None for one
+/// that cannot list its sessions, or cannot load them again.
+pub fn list(agent: &Agent, directory: &Path) -> Receiver<Result<Vec<Listed>, String>> {
+    let (answer, answered) = channel::bounded(1);
+    let mut process = AcpAgentConfig::new(&agent.command).args(agent.args.clone());
+    if let Some(path) = path_with_this_program() {
+        process = process.env("PATH", path);
+    }
+    let process = AcpAgent::new(process);
+    let directory = directory.to_owned();
+    thread::spawn(move || {
+        let listed = Client.v1().name("ahi").connect_with(
+            process,
+            async |connection: ConnectionTo<Peer>| {
+                let request = InitializeRequest::new(ProtocolVersion::V1);
+                let initialized = connection.send_request(request).block_task().await?;
+                let capabilities = initialized.agent_capabilities;
+                let lists = capabilities.session_capabilities.list.is_some();
+                if !lists || !capabilities.load_session {
+                    return Ok(Vec::new());
+                }
+                let mut listed = Vec::new();
+                let mut cursors = HashSet::new();
+                let mut cursor = None;
+                loop {
+                    let request = ListSessionsRequest::new()
+                        .cwd(directory.clone())
+                        .cursor(cursor);
+                    let page = connection.send_request(request).block_task().await?;
+                    listed.extend(page.sessions.into_iter().map(|session| Listed {
+                        id: session.session_id.to_string(),
+                        title: session.title,
+                        updated: session.updated_at,
+                    }));
+                    // One that repeats would never end.
+                    match page.next_cursor {
+                        Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
+                        _ => return Ok(listed),
+                    }
+                }
+            },
+        );
+        let late = async {
+            smol::Timer::after(LIST_SESSIONS_WAIT).await;
+            let why = tr("the Agent did not answer", "Agent가 응답하지 않습니다");
+            Err(Error::internal_error().data(why))
+        };
+        let listed = smol::block_on(smol::future::or(listed, late));
+        let _ = answer.try_send(listed.map_err(|error| describe(&error)));
+    });
+    answered
 }
 
 fn spawn(
@@ -896,8 +999,10 @@ async fn run(
     let (listed, lists) = channel::unbounded();
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
+    // Set while a history that ahi has not read replays.
+    let recalling = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
-    if let Startup::Resume(id, ..) = &startup {
+    if let Startup::Resume { session: id, .. } = &startup {
         let _ = active.set(SessionId::new(id.clone()));
     }
     let offered = Offered::new(events.clone());
@@ -918,6 +1023,7 @@ async fn run(
             {
                 let events = events.clone();
                 let replaying = replaying.clone();
+                let recalling = recalling.clone();
                 let active = active.clone();
                 let offered = offered.clone();
                 async move |notification: SessionNotification, _| {
@@ -945,6 +1051,14 @@ async fn run(
                         return Ok(());
                     }
                     let event = match notification.update {
+                        SessionUpdate::UserMessageChunk(chunk)
+                            if recalling.load(Ordering::Relaxed) =>
+                        {
+                            match chunk.content {
+                                ContentBlock::Text(text) => Some(Event::Recalled(text.text)),
+                                _ => None,
+                            }
+                        }
                         SessionUpdate::ConfigOptionUpdate(u) => {
                             offered.set(u.config_options);
                             None
@@ -1091,10 +1205,16 @@ async fn run(
                     .await?;
                     (result.session_id, wanted, choices, None)
                 }
-                Startup::Resume(id, wanted, role) => {
+                Startup::Resume {
+                    session: id,
+                    settings: wanted,
+                    recall,
+                    role,
+                } => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
-                    replaying.store(true, Ordering::Relaxed);
+                    replaying.store(!recall, Ordering::Relaxed);
+                    recalling.store(recall, Ordering::Relaxed);
                     let id = SessionId::new(id);
                     let request = LoadSessionRequest::new(id.clone(), directory)
                         .mcp_servers(servers)
@@ -1108,6 +1228,9 @@ async fn run(
                     })
                     .await?;
                     replaying.store(false, Ordering::Relaxed);
+                    if recalling.swap(false, Ordering::Relaxed) {
+                        let _ = events.try_send(Event::Loaded);
+                    }
                     (id, wanted, Choices::default(), role)
                 }
             };
@@ -1118,6 +1241,7 @@ async fn run(
             let _ = events.try_send(Event::Started(AcpSession {
                 id: session.to_string(),
                 loads,
+                unread: false,
             }));
             if choices != Choices::default() {
                 let (failures, checked) =

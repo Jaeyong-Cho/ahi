@@ -55,9 +55,9 @@ ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another
 user. For a child to report, give it your $AHI_SESSION in the task.
 
 To wait, run `ahi wait [<id>...]`, without ids for all children. It prints each status and last \
-reply once one is done or needs the user (`--all`: once none is working), when text is sent to \
-you, or after `--timeout <s>`, 180 by default: give the shell command a longer timeout, or pass a \
-shorter one. After `done` or `timeout`, wait again for those still working.
+reply once one stops working or needs the user (`--all`: once none is working), when text is sent \
+to you, or after `--timeout <s>`, 180 by default: give the shell command a longer timeout, or pass \
+a shorter one. After `done` or `timeout`, wait again for those still working.
 ";
 
 /// How the user's reply is drawn and what ahi lets an Agent run, as the server says it.

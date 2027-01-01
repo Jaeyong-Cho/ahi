@@ -4,12 +4,17 @@
 - `src/main.rs` and the modules it declares are the UI.
 - `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
   Scene. `src/diagram_view.rs` only paints Scenes.
+- `src/terminal.rs` runs the shell of a Terminal and emulates it, for the Server alone. The window
+  holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
+  and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
   `Request` of `src/protocol.rs`.
 - `src/cli.rs` holds what an Agent runs in its shell, such as `ahi start`. It asks the Server over
   its socket; the Agent's `AHI_SESSION` names its Session.
+- `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
+  the Server writes for its shells, and which arguments open a Session.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.

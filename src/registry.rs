@@ -5,15 +5,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use smol::channel::Receiver;
 
 use crate::config::Agent;
-use crate::connection::{self, Connection, Event};
+use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
-use crate::protocol::{Choices, Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
-use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
+use crate::protocol::{
+    Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
+};
+use crate::screen::{Screen, ScreenUpdate};
+use crate::store::{
+    AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceLayout, Store,
+};
 
 /// Tells a Session apart from every other one of a [`Registry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +31,34 @@ impl fmt::Display for SessionId {
     }
 }
 
+/// Tells a Terminal apart. Its numbers are those of [`SessionId`], and none is both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalId(u64);
+
+impl fmt::Display for TerminalId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A Terminal of a Space and what it shows: to the Server, what it last told the windows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Terminal {
+    pub id: TerminalId,
+    pub screen: Screen,
+    /// The one the user gave its tab.
+    pub name: Option<String>,
+    /// The last one that its shell was seen in, where a restarted Server starts another.
+    pub directory: PathBuf,
+}
+
+/// What a Space shows as a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tab {
+    Terminal(TerminalId),
+    Session(SessionId),
+}
+
 pub struct Session {
     pub id: SessionId,
     /// The name of the Agent in `config.toml`.
@@ -34,6 +68,13 @@ pub struct Session {
     pub directory: PathBuf,
     /// The Session whose Agent started it, which makes this its Child.
     pub parent: Option<SessionId>,
+    /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
+    pub open: bool,
+    /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
+    /// Terminal has no tab of its own.
+    pub terminal: Option<TerminalId>,
+    /// Whether the user is to pick a past conversation for it, as `claude --resume` asks.
+    pub picks: bool,
     /// The title it was given, if it was.
     name: Option<String>,
     /// The process of the Agent. `None` once disconnected, and for a restored Session until
@@ -57,14 +98,66 @@ pub struct Session {
     unsaved: bool,
     /// Why it takes no prompt, as the Server told the window. The Server itself does not set it.
     pub read_only: Option<ReadOnly>,
+    /// Where its tab stands: its number, or that of the Session it was resumed in place of.
+    pub place: u64,
 }
 
 impl Session {
+    /// An open one with nothing in it, no Agent and no Parent, in a tab of its own.
+    fn new(id: SessionId, agent: String, directory: PathBuf) -> Session {
+        Session {
+            id,
+            agent,
+            conversation: Conversation::default(),
+            directory,
+            parent: None,
+            open: true,
+            terminal: None,
+            picks: false,
+            name: None,
+            connection: None,
+            acp: None,
+            settings: Vec::new(),
+            role: None,
+            key: String::new(),
+            parent_key: None,
+            created: 0,
+            changed: 0,
+            unsaved: false,
+            read_only: None,
+            place: id.0,
+        }
+    }
+
     /// Whether it has no Agent running and one can be started to go on with it: to load its
     /// session, or to make the one that none ever made. One that is neither this nor connected can
     /// only be read.
     pub fn resumable(&self) -> bool {
-        self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
+        self.open && self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
+    }
+
+    /// Whether it is the conversation that `agent` knows as `conversation`.
+    fn is_of(&self, agent: &str, conversation: &str) -> bool {
+        let acp = self.acp.as_ref();
+        self.agent == agent && acp.is_some_and(|acp| acp.id == conversation)
+    }
+
+    /// Whether [`Registry::resume`] is to read its history from the Agent.
+    pub fn unread(&self) -> bool {
+        self.acp.as_ref().is_some_and(|acp| acp.unread)
+    }
+
+    /// Why a window is to take no prompt for it. `agents` are those of `config.toml`.
+    pub fn read_only(&self, agents: &[Agent]) -> Option<ReadOnly> {
+        if self.connection.is_some() {
+            None
+        } else if !agents.iter().any(|agent| agent.name == self.agent) {
+            Some(ReadOnly::NoSuchAgent)
+        } else if !self.resumable() {
+            Some(ReadOnly::AgentCannotContinue)
+        } else {
+            None
+        }
     }
 
     /// As a window is to hold it.
@@ -77,6 +170,9 @@ impl Session {
             parent: self.parent,
             name: self.name.clone(),
             changed: self.changed,
+            place: self.place,
+            terminal: self.terminal,
+            picks: self.picks,
             read_only,
         }
     }
@@ -110,6 +206,37 @@ pub enum Change {
         /// Whether this window asked for it.
         yours: bool,
     },
+    TerminalOpened {
+        terminal: TerminalId,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    /// The mirror no longer holds the Session or the Terminal, which was in the Space of `space`.
+    TabClosed {
+        tab: Tab,
+        space: PathBuf,
+        /// Where its tab stood, for [`Space::tab_beside`].
+        place: u64,
+    },
+    /// What this window asked to close would end an Agent at work or a program.
+    Busy {
+        closing: Closing,
+        agent: bool,
+        program: bool,
+    },
+    /// The text that this window asked of the Terminal.
+    Copied {
+        terminal: TerminalId,
+        text: String,
+    },
+    /// What this window asked to list for the Session.
+    Conversations {
+        session: SessionId,
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+    },
+    /// The conversation that this window chose is open in this Session.
+    Resumed(SessionId),
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
@@ -123,9 +250,56 @@ pub enum Change {
 pub struct Space {
     pub directory: PathBuf,
     pub sessions: Vec<Session>,
+    pub terminals: Vec<Terminal>,
 }
 
 impl Space {
+    /// Its Terminals and its Sessions of no Parent that is there, in the order of their places:
+    /// the oldest first, but a resumed one where the Session that it took over from was.
+    pub fn tabs(&self) -> Vec<Tab> {
+        let roots = self.tree().into_iter().filter(|(depth, _)| *depth == 0);
+        let sessions = roots.filter(|(_, session)| session.open);
+        let sessions = sessions.map(|(_, session)| Tab::Session(session.id));
+        let shown = self.terminals.iter().filter(|t| self.cover(t.id).is_none());
+        let terminals = shown.map(|t| Tab::Terminal(t.id));
+        let mut tabs: Vec<Tab> = sessions.chain(terminals).collect();
+        tabs.sort_by_key(|&tab| self.place(tab));
+        tabs
+    }
+
+    /// The open Session that takes the tab of the Terminal.
+    pub fn cover(&self, terminal: TerminalId) -> Option<&Session> {
+        let mut sessions = self.sessions.iter();
+        sessions.find(|s| s.open && s.terminal == Some(terminal))
+    }
+
+    /// Where `tab` stands: the number of its Terminal, or the place of its Session.
+    fn place(&self, tab: Tab) -> u64 {
+        match tab {
+            Tab::Terminal(id) => id.0,
+            Tab::Session(id) => {
+                let session = self.sessions.iter().find(|s| s.id == id);
+                session.map_or(id.0, |session| session.place)
+            }
+        }
+    }
+
+    /// The tab to show once the one at `closed` is gone: the Terminal that it took the place of,
+    /// else the one before it, else the first.
+    pub fn tab_beside(&self, closed: u64) -> Option<Tab> {
+        let tabs = self.tabs();
+        let before = tabs.iter().rev().find(|&&tab| self.place(tab) <= closed);
+        before.or(tabs.first()).copied()
+    }
+
+    /// Whether `tab` is one of its Terminals or Sessions.
+    pub fn holds(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Terminal(id) => self.terminals.iter().any(|t| t.id == id),
+            Tab::Session(id) => self.sessions.iter().any(|s| s.id == id),
+        }
+    }
+
     /// The Sessions, each followed by its Children, and by how many Parents each is under.
     pub fn tree(&self) -> Vec<(usize, &Session)> {
         let mut tree = Vec::with_capacity(self.sessions.len());
@@ -141,12 +315,13 @@ impl Space {
     }
 
     /// The Status of `of` and all below it that the user is to see first: needs you, then done,
-    /// then working.
+    /// then working, then idle.
     pub fn most_urgent_status(&self, of: &Session) -> Status {
         let urgency = |status: &Status| match status {
-            Status::NeedsYou => 2,
-            Status::Done => 1,
-            Status::Working => 0,
+            Status::NeedsYou => 3,
+            Status::Done => 2,
+            Status::Working => 1,
+            Status::Idle => 0,
         };
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
@@ -155,6 +330,19 @@ impl Space {
             .map(|(_, session)| session.conversation.status());
         let most_urgent = statuses.max_by_key(urgency);
         most_urgent.expect("`of` is in its own tree")
+    }
+
+    /// Its Session that changed last.
+    pub fn latest(&self) -> Option<&Session> {
+        self.sessions.iter().max_by_key(|session| session.changed)
+    }
+
+    /// Whether `of` or one below it has a turn open, which closing it would end.
+    pub fn busy(&self, of: &Session) -> bool {
+        let mut tree = Vec::new();
+        self.branch(of, 0, &mut tree);
+        let mut statuses = tree.iter().map(|(_, s)| s.conversation.status());
+        statuses.any(Status::turn_open)
     }
 
     fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
@@ -176,6 +364,8 @@ pub struct Registry {
     agent_defaults: AgentDefaults,
     /// Whether the Store is behind on the Spaces.
     spaces_unsaved: bool,
+    /// The tabs as the Store last took them.
+    saved_layout: Vec<SpaceLayout>,
     /// Of a mirror: see [`Registry::refused`].
     refused: Option<String>,
 }
@@ -197,33 +387,99 @@ impl Registry {
                 .unwrap_or_else(|| record.directory.clone());
             let space = registry.add_space(record.directory);
             registry.opened += 1;
+            let id = SessionId(registry.opened);
             registry.spaces[space].sessions.push(Session {
-                id: SessionId(registry.opened),
-                agent: record.agent,
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
+                    c.set_unseen(record.status == Status::Done);
                     c
                 },
-                directory,
-                parent: None,
+                open: record.open,
                 parent_key: record.parent,
                 name: record.name,
-                connection: None,
                 acp: record.acp,
                 settings: record.settings,
                 role: record.role,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
-                unsaved: false,
-                read_only: None,
+                ..Session::new(id, record.agent, directory)
             });
         }
         registry.link_parents();
+        registry.lay_out(stored.layout);
         registry.store = Some(store);
         registry.agent_defaults = stored.agent_defaults;
         (registry, stored.problems)
+    }
+
+    /// Puts the restored Sessions in the tabs that `layout` has, with a Terminal, whose shell is
+    /// yet to be started, wherever there was one.
+    fn lay_out(&mut self, layout: Vec<SpaceLayout>) {
+        for saved in layout {
+            let space = self.add_space(saved.directory);
+            for tab in saved.tabs {
+                // The places of the tabs are numbers of the ids, which count up.
+                self.opened += 1;
+                let (terminal, key) = match tab {
+                    SavedTab::Terminal {
+                        directory,
+                        name,
+                        session,
+                    } => {
+                        let id = TerminalId(self.opened);
+                        self.spaces[space].terminals.push(Terminal {
+                            id,
+                            screen: Screen::default(),
+                            name,
+                            directory,
+                        });
+                        (Some(id), session)
+                    }
+                    SavedTab::Session(key) => (None, Some(key)),
+                };
+                let mut sessions = self.spaces[space].sessions.iter_mut();
+                // One that held nothing when the Server ended has no record.
+                let session = sessions.find(|s| s.open && Some(&s.key) == key.as_ref());
+                if let Some(session) = session {
+                    session.terminal = terminal;
+                    session.place = self.opened;
+                }
+            }
+        }
+    }
+
+    /// The tabs of all Spaces, as the Store is to keep them.
+    fn layout(&self) -> Vec<SpaceLayout> {
+        let saved = |space: &Space, tab: Tab| {
+            let (terminal, session) = match tab {
+                Tab::Terminal(id) => (Some(id), None),
+                Tab::Session(id) => {
+                    let session = space.sessions.iter().find(|s| s.id == id)?;
+                    (session.terminal, Some(session))
+                }
+            };
+            let session = session.map(|session| session.key.clone());
+            let terminal = terminal.and_then(|id| space.terminals.iter().find(|t| t.id == id));
+            match terminal {
+                Some(terminal) => Some(SavedTab::Terminal {
+                    directory: terminal.directory.clone(),
+                    name: terminal.name.clone(),
+                    session,
+                }),
+                None => session.map(SavedTab::Session),
+            }
+        };
+        let spaces = self.spaces.iter().map(|space| SpaceLayout {
+            directory: space.directory.clone(),
+            tabs: space
+                .tabs()
+                .into_iter()
+                .filter_map(|tab| saved(space, tab))
+                .collect(),
+        });
+        spaces.filter(|space| !space.tabs.is_empty()).collect()
     }
 
     /// Gives each restored Child the id that its Parent has in this run.
@@ -240,7 +496,8 @@ impl Registry {
     pub fn mirror(spaces: Vec<SpaceSnapshot>) -> Registry {
         let mut registry = Registry::default();
         for space in spaces {
-            registry.add_space(space.directory.clone());
+            let at = registry.add_space(space.directory.clone());
+            registry.spaces[at].terminals = space.terminals;
             for session in space.sessions {
                 registry.insert(space.directory.clone(), session);
             }
@@ -248,19 +505,9 @@ impl Registry {
         registry
     }
 
-    /// All of it, for a window that attaches. `agents` are those of `config.toml`.
+    /// The open Sessions of all Spaces, for a window that attaches. `agents` are those of
+    /// `config.toml`.
     pub fn snapshot(&self, agents: &[Agent]) -> Vec<SpaceSnapshot> {
-        let read_only = |session: &Session| {
-            if session.connection.is_some() {
-                None
-            } else if !agents.iter().any(|agent| agent.name == session.agent) {
-                Some(ReadOnly::NoSuchAgent)
-            } else if !session.resumable() {
-                Some(ReadOnly::AgentCannotContinue)
-            } else {
-                None
-            }
-        };
         self.spaces
             .iter()
             .map(|space| SpaceSnapshot {
@@ -268,8 +515,10 @@ impl Registry {
                 sessions: space
                     .sessions
                     .iter()
-                    .map(|session| session.snapshot(read_only(session)))
+                    .filter(|session| session.open)
+                    .map(|session| session.snapshot(session.read_only(agents)))
                     .collect(),
+                terminals: space.terminals.clone(),
             })
             .collect()
     }
@@ -295,6 +544,41 @@ impl Registry {
                 self.insert(directory, session);
                 Change::SessionOpened { session: id, yours }
             }
+            Message::SessionClosed { session } => self.remove(Tab::Session(session)),
+            Message::TerminalOpened {
+                directory,
+                terminal,
+                yours,
+            } => {
+                let id = terminal.id;
+                let space = self.add_space(directory);
+                self.spaces[space].terminals.push(terminal);
+                Change::TerminalOpened {
+                    terminal: id,
+                    yours,
+                }
+            }
+            Message::Renamed { tab, name } => {
+                self.rename(tab, name);
+                Change::Nothing
+            }
+            Message::TerminalScreen { terminal, update } => {
+                if let Some(terminal) = self.terminal_mut(terminal) {
+                    terminal.screen.apply(update);
+                }
+                Change::Nothing
+            }
+            Message::Copied { terminal, text } => Change::Copied { terminal, text },
+            Message::Busy {
+                closing,
+                agent,
+                program,
+            } => Change::Busy {
+                closing,
+                agent,
+                program,
+            },
+            Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {
                     Change::NeedsYou(session)
@@ -304,15 +588,44 @@ impl Registry {
             }
             Message::Problem(problem) => Change::Problem(problem),
             Message::Unsent { session, text } => Change::Unsent { session, text },
+            Message::Conversations {
+                session,
+                conversations,
+                problem,
+            } => Change::Conversations {
+                session,
+                conversations,
+                problem,
+            },
+            Message::Resumed { session } => Change::Resumed(session),
             // Only for `ahi`.
             Message::Started { .. }
             | Message::Sent { .. }
             | Message::Waited(_)
-            | Message::Answered(_) => Change::Nothing,
+            | Message::Answered(_)
+            | Message::Ended
+            | Message::Declined => Change::Nothing,
             Message::Refused(why) => {
                 self.refused = Some(why);
                 Change::Nothing
             }
+        }
+    }
+
+    /// Takes `tab` out of a mirror.
+    fn remove(&mut self, tab: Tab) -> Change {
+        let Some(space) = self.spaces.iter_mut().find(|space| space.holds(tab)) else {
+            return Change::Nothing;
+        };
+        let place = space.place(tab);
+        match tab {
+            Tab::Terminal(id) => space.terminals.retain(|t| t.id != id),
+            Tab::Session(id) => space.sessions.retain(|s| s.id != id),
+        }
+        Change::TabClosed {
+            tab,
+            space: space.directory.clone(),
+            place,
         }
     }
 
@@ -326,22 +639,15 @@ impl Registry {
     fn insert(&mut self, directory: PathBuf, session: SessionSnapshot) {
         let space = self.add_space(directory);
         self.spaces[space].sessions.push(Session {
-            id: session.id,
-            agent: session.agent,
             conversation: session.conversation,
-            directory: session.directory,
             parent: session.parent,
+            terminal: session.terminal,
+            picks: session.picks,
             name: session.name,
-            connection: None,
-            acp: None,
-            settings: Vec::new(),
-            role: None,
-            key: String::new(),
-            parent_key: None,
-            created: 0,
             changed: session.changed,
-            unsaved: false,
+            place: session.place,
             read_only: session.read_only,
+            ..Session::new(session.id, session.agent, session.directory)
         });
     }
 
@@ -377,6 +683,7 @@ impl Registry {
                     role: session.role.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
+                    open: session.open,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -384,6 +691,14 @@ impl Registry {
                     Ok(()) => session.unsaved = false,
                     Err(error) => problems.push(error.to_string()),
                 }
+            }
+        }
+        // After the records, which it names.
+        let layout = self.layout();
+        if layout != self.saved_layout {
+            match store.save_layout(&layout) {
+                Ok(()) => self.saved_layout = layout,
+                Err(error) => problems.push(error.to_string()),
             }
         }
         problems
@@ -413,15 +728,20 @@ impl Registry {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         self.store.is_some()
             && (self.spaces_unsaved
-                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty()))
+                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty())
+                || self.layout() != self.saved_layout)
     }
 
-    /// How many Sessions have a turn open, whether or not it waits for the user.
-    pub fn working(&self) -> usize {
-        let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
-        sessions
-            .filter(|session| session.conversation.status() != Status::Done)
-            .count()
+    /// What stopping the Server that holds this would end. A turn is open whether or not it waits
+    /// for the user.
+    pub fn ending(&self) -> Ending {
+        let open: Vec<&Session> = self.sessions().filter(|session| session.open).collect();
+        let working = open.iter().filter(|s| s.conversation.status().turn_open());
+        Ending {
+            working: working.count(),
+            sessions: open.len(),
+            shells: self.spaces.iter().map(|space| space.terminals.len()).sum(),
+        }
     }
 
     /// The Session that changed last.
@@ -433,8 +753,7 @@ impl Registry {
     /// Starts `agent` for a restored Session, to go on with it. `None` unless it is
     /// [`Session::resumable`]. The receiver is as that of [`Registry::open_session`].
     pub fn resume(&mut self, id: SessionId, agent: &Agent) -> Option<Receiver<Event>> {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let session = sessions.find(|session| session.id == id)?;
+        let session = self.session_mut(id)?;
         if !session.resumable() {
             return None;
         }
@@ -442,6 +761,7 @@ impl Registry {
         let settings = session.settings.clone();
         let role = session.role.clone();
         let (connection, events) = match &session.acp {
+            Some(acp) if acp.unread => connection::load(agent, directory, key, &acp.id, settings),
             Some(acp) => connection::resume(agent, directory, key, &acp.id, settings, role),
             None => {
                 let choices = Choices {
@@ -466,6 +786,7 @@ impl Registry {
             self.spaces.push(Space {
                 directory,
                 sessions: Vec::new(),
+                terminals: Vec::new(),
             });
             self.spaces_unsaved = true;
             self.spaces.len() - 1
@@ -476,7 +797,15 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let directory = self.spaces[space].directory.clone();
-        self.open(space, agent, directory, None, None, Choices::default())
+        self.open(
+            space,
+            agent,
+            directory,
+            None,
+            None,
+            None,
+            Choices::default(),
+        )
     }
 
     /// As [`Registry::open_session`], for a Child of `parent`, which is in the Space of that and
@@ -491,7 +820,20 @@ impl Registry {
     ) -> Option<(SessionId, Receiver<Event>)> {
         let mut spaces = self.spaces.iter();
         let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
-        Some(self.open(space, agent, directory, Some(parent), name, choices))
+        Some(self.open(space, agent, directory, Some(parent), name, None, choices))
+    }
+
+    /// As [`Registry::open_session`], for one that a command asks for: it works in `directory`,
+    /// with `model` in place of the default one.
+    pub fn open_in(
+        &mut self,
+        space: usize,
+        agent: &Agent,
+        directory: PathBuf,
+        model: Option<String>,
+    ) -> (SessionId, Receiver<Event>) {
+        let choices = Choices::default();
+        self.open(space, agent, directory, None, None, model, choices)
     }
 
     fn open(
@@ -501,46 +843,253 @@ impl Registry {
         directory: PathBuf,
         parent: Option<SessionId>,
         name: Option<String>,
+        model: Option<String>,
         choices: Choices,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
+        let (id, now, key) = self.next_session();
         let space = &mut self.spaces[space];
-        self.opened += 1;
-        let id = SessionId(self.opened);
-        let now = now();
-        // Unlike the id, never that of an earlier run, or of another window of the app.
-        let key = format!("{now}-{}-{}", std::process::id(), id);
-        let defaults = self
+        let mut defaults = self
             .agent_defaults
             .get(&agent.name)
             .cloned()
             .unwrap_or_default();
+        if let Some(model) = model {
+            choose_model(&mut defaults, model);
+        }
         let role = choices.role.clone();
         let (connection, events) =
             connection::connect(agent, &directory, &key, defaults.clone(), choices);
         space.sessions.push(Session {
-            id,
-            agent: agent.name.clone(),
-            conversation: Conversation::default(),
-            directory,
             parent,
             parent_key,
             name,
             connection: Some(connection),
-            acp: None,
             settings: defaults,
             role,
             key,
             created: now,
             changed: now,
-            unsaved: false,
-            read_only: None,
+            ..Session::new(id, agent.name.clone(), directory)
         });
         (id, events)
     }
 
+    /// Has the Session, which no window holds yet, take the tab of the Terminal, in the Space of
+    /// that.
+    pub fn take_over(&mut self, id: SessionId, terminal: TerminalId) {
+        let tab = Tab::Terminal(terminal);
+        let Some(to) = self.spaces.iter().position(|space| space.holds(tab)) else {
+            return;
+        };
+        let Some(session) = self.move_to(id, to) else {
+            return;
+        };
+        session.terminal = Some(terminal);
+        session.place = terminal.0;
+        session.parent = None;
+        session.parent_key = None;
+        session.unsaved = true;
+    }
+
+    /// Moves the Session, which no window holds, to the Space at `space`.
+    fn move_to(&mut self, id: SessionId, space: usize) -> Option<&mut Session> {
+        let session = self.spaces.iter_mut().find_map(|space| {
+            let at = space.sessions.iter().position(|s| s.id == id)?;
+            Some(space.sessions.remove(at))
+        })?;
+        self.spaces[space].sessions.push(session);
+        self.spaces[space].sessions.last_mut()
+    }
+
+    /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
+    /// asks for one. Its Agent has yet to be started.
+    pub fn direct(&mut self, id: SessionId, directory: PathBuf, model: Option<String>) {
+        if let Some(session) = self.session_mut(id) {
+            session.directory = directory;
+            if let Some(model) = model {
+                choose_model(&mut session.settings, model);
+            }
+            session.unsaved = true;
+        }
+    }
+
+    /// Has the windows ask the user which past conversation the Session is to be.
+    pub fn pick(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.picks = true;
+        }
+    }
+
+    /// A new Terminal in the Space at `space`, with an empty screen.
+    pub fn open_terminal(&mut self, space: usize) -> TerminalId {
+        self.opened += 1;
+        let id = TerminalId(self.opened);
+        let directory = self.spaces[space].directory.clone();
+        self.spaces[space].terminals.push(Terminal {
+            id,
+            screen: Screen::default(),
+            name: None,
+            directory,
+        });
+        id
+    }
+
+    /// Gives the tab `name`, or takes its name from it. Whether there is such a tab.
+    pub fn rename(&mut self, tab: Tab, name: Option<String>) -> bool {
+        let named = match tab {
+            Tab::Terminal(id) => self.terminal_mut(id).map(|terminal| terminal.name = name),
+            Tab::Session(id) => self.session_mut(id).map(|session| {
+                session.name = name;
+                session.unsaved = true;
+            }),
+        };
+        named.is_some()
+    }
+
+    pub fn close_terminal(&mut self, id: TerminalId) {
+        self.remove(Tab::Terminal(id));
+        // One whose restored shell did not start keeps its Session, in a tab of its own.
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            session.terminal.take_if(|terminal| *terminal == id);
+        }
+    }
+
+    /// Where the shell of the Terminal now is.
+    pub fn locate(&mut self, id: TerminalId, directory: PathBuf) {
+        if let Some(terminal) = self.terminal_mut(id) {
+            terminal.directory = directory;
+        }
+    }
+
+    pub fn terminal(&self, id: TerminalId) -> Option<&Terminal> {
+        let mut terminals = self.spaces.iter().flat_map(|space| &space.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    fn terminal_mut(&mut self, id: TerminalId) -> Option<&mut Terminal> {
+        let mut terminals = self.spaces.iter_mut().flat_map(|s| &mut s.terminals);
+        terminals.find(|terminal| terminal.id == id)
+    }
+
+    /// Has the Terminal show `screen`, and returns what that changed.
+    pub fn show(&mut self, id: TerminalId, screen: Screen) -> Option<ScreenUpdate> {
+        let terminal = self.terminal_mut(id)?;
+        let update = terminal.screen.update_to(&screen);
+        terminal.screen = screen;
+        update
+    }
+
+    /// The Space that holds `tab`.
+    pub fn space_holding(&self, tab: Tab) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.holds(tab))
+    }
+
+    /// The id of a new Session, the time, and what the Store is to know it by.
+    fn next_session(&mut self) -> (SessionId, u64, String) {
+        self.opened += 1;
+        let id = SessionId(self.opened);
+        let now = now();
+        // Unlike the id, never that of an earlier run, or of another window of the app.
+        let key = format!("{now}-{}-{}", std::process::id(), id);
+        (id, now, key)
+    }
+
+    /// The conversations of `agent` in `directory` that can be resumed, the newest first: those of
+    /// the Sessions, open or closed, and those that the Agent `listed`.
+    pub fn conversations(
+        &self,
+        agent: &str,
+        directory: &Path,
+        listed: Vec<Listed>,
+    ) -> Vec<PastConversation> {
+        let mut found: HashMap<String, PastConversation> = HashMap::new();
+        for listed in listed {
+            let updated = listed.updated.as_deref();
+            let updated = updated.and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+            let past = PastConversation {
+                id: listed.id.clone(),
+                title: listed.title,
+                changed: updated.and_then(|at| u64::try_from(at.timestamp_millis()).ok()),
+                open: false,
+            };
+            found.insert(listed.id, past);
+        }
+        let stored = self.sessions().filter(|session| {
+            session.agent == agent
+                && session.directory == directory
+                // One with nothing in it is no conversation to go back to.
+                && !session.conversation.items().is_empty()
+        });
+        for session in stored {
+            let Some(acp) = &session.acp else {
+                continue;
+            };
+            let past = found.entry(acp.id.clone()).or_insert(PastConversation {
+                id: acp.id.clone(),
+                title: None,
+                changed: None,
+                open: false,
+            });
+            past.title = session.title().map(str::to_owned).or(past.title.take());
+            past.changed = past.changed.max(Some(session.changed));
+            past.open |= session.open;
+        }
+        let mut found: Vec<PastConversation> = found.into_values().collect();
+        found.sort_by(|a, b| (b.changed, &a.id).cmp(&(a.changed, &b.id)));
+        found
+    }
+
+    /// The Session of the conversation that `agent` knows as `conversation`, an open one first.
+    pub fn conversation(&self, agent: &str, conversation: &str) -> Option<&Session> {
+        let sessions = self.sessions();
+        let of = sessions.filter(|session| session.is_of(agent, conversation));
+        of.max_by_key(|session| session.open)
+    }
+
+    /// Opens the Session of `conversation` again, or else a new one for one that ahi does not
+    /// have, which [`Registry::resume`] then reads from the Agent. Either is in the Space of
+    /// `space`, in a tab of its own at `place`, and no Child.
+    pub fn reopen(
+        &mut self,
+        agent: &str,
+        conversation: &str,
+        space: PathBuf,
+        directory: PathBuf,
+        place: u64,
+    ) -> SessionId {
+        let space = self.add_space(space);
+        let known = self.sessions().find(|s| s.is_of(agent, conversation));
+        if let Some(id) = known.map(|session| session.id) {
+            let session = self.move_to(id, space).expect("found above");
+            session.parent = None;
+            session.parent_key = None;
+            session.open = true;
+            session.terminal = None;
+            session.picks = false;
+            session.place = place;
+            session.changed = now();
+            session.unsaved = true;
+            return session.id;
+        }
+        let (id, now, key) = self.next_session();
+        self.spaces[space].sessions.push(Session {
+            acp: Some(AcpSession {
+                id: conversation.to_owned(),
+                loads: true,
+                unread: true,
+            }),
+            key,
+            created: now,
+            changed: now,
+            place,
+            ..Session::new(id, agent.to_owned(), directory)
+        });
+        id
+    }
+
     /// Takes out a Session that holds nothing, and so was never saved, and ends its Agent.
-    pub(crate) fn remove(&mut self, id: SessionId) {
+    pub(crate) fn discard(&mut self, id: SessionId) {
         for space in &mut self.spaces {
             space.sessions.retain(|session| session.id != id);
         }
@@ -554,6 +1103,11 @@ impl Registry {
 
     pub fn session(&self, id: SessionId) -> Option<&Session> {
         self.sessions().find(|session| session.id == id)
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        sessions.find(|session| session.id == id)
     }
 
     /// The Session that `ahi` names `key`.
@@ -576,16 +1130,35 @@ impl Registry {
         self.session(id).map(|session| session.key.as_str())
     }
 
+    /// Closes the Session and all below it, ending their Agents, and returns those that were open,
+    /// each after its Children. Their records are kept.
+    pub fn close(&mut self, id: SessionId) -> Vec<SessionId> {
+        let Some((space, session)) = self.space_of(id).zip(self.session(id)) else {
+            return Vec::new();
+        };
+        let mut tree = Vec::new();
+        space.branch(session, 0, &mut tree);
+        let open = tree.into_iter().rev().filter(|(_, session)| session.open);
+        let closed: Vec<SessionId> = open.map(|(_, session)| session.id).collect();
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            if closed.contains(&session.id) {
+                session.open = false;
+                session.connection = None;
+                session.conversation.close();
+                session.unsaved = true;
+            }
+        }
+        closed
+    }
+
     pub fn take_defaults_feedback(&mut self, id: SessionId) -> Option<String> {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let session = sessions.find(|session| session.id == id)?;
-        session.conversation.defaults_feedback.take()
+        self.session_mut(id)?.conversation.defaults_feedback.take()
     }
 
     /// Whether the Session came to need the user with this event.
     pub fn apply(&mut self, id: SessionId, event: Event) -> bool {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let Some(session) = sessions.find(|session| session.id == id) else {
+        // What its Agent said last may arrive after it was closed.
+        let Some(session) = self.session_mut(id).filter(|session| session.open) else {
             return false;
         };
         let before = session.conversation.status();
@@ -619,6 +1192,8 @@ impl Registry {
                     session.unsaved = true;
                 }
             }
+            // Seeing it does not change it.
+            Event::Seen => session.unsaved = true,
             // Not stored.
             Event::Commands(_)
             | Event::ClearRequested { .. }
@@ -689,4 +1264,10 @@ fn now() -> u64 {
 /// Whether going from `before` to `after` is what the user is to be told of.
 pub fn became_needs_you(before: Status, after: Status) -> bool {
     before != Status::NeedsYou && after == Status::NeedsYou
+}
+
+/// Puts `model` in place of any that `settings` choose. ACP names that setting `model`.
+fn choose_model(settings: &mut ModelDefaults, model: String) {
+    settings.retain(|(id, _)| id != "model");
+    settings.push(("model".to_owned(), model));
 }

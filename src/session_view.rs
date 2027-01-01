@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use ahi::completion::{EXIT, RESUME};
 use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
-use ahi::protocol::{ReadOnly, Request};
+use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use ahi::usage::{nearly_full, short_count, time_left};
@@ -32,6 +33,7 @@ use crate::diagram_view::Diagrams;
 use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
+use crate::spaces_view::{at_work, confirm_end};
 use crate::tool_call_view::ToolCallView;
 
 /// A narrower window has no usage bars in its status line: the numbers stay.
@@ -113,6 +115,7 @@ impl SessionView {
                 |this, _, event, window, cx| match event {
                     ComposerEvent::Submit(text) => this.send(text, window, cx),
                     ComposerEvent::Cancel => this.cancel(cx),
+                    ComposerEvent::Resume(past) => this.resume(past, window, cx),
                 },
             ),
             cx.observe_in(&registry, window, |this, _, window, cx| {
@@ -121,7 +124,7 @@ impl SessionView {
                 cx.notify();
             }),
         ];
-        Self {
+        let this = Self {
             registry,
             id,
             requests,
@@ -143,7 +146,19 @@ impl SessionView {
             asked: None,
             pinned: false,
             _subscriptions: subscriptions,
+        };
+        // `claude --resume` asks which conversation it is to be.
+        let session = this.registry.read(cx).session(id);
+        if session.is_some_and(|s| s.picks && s.conversation.items().is_empty())
+            && this
+                .requests
+                .try_send(Request::Conversations { session: id })
+                .is_ok()
+        {
+            this.composer
+                .update(cx, |composer, cx| composer.list_past(cx));
         }
+        this
     }
 
     /// Has the Server tell what the Agent of this Session offers and uses, resuming it if need be.
@@ -225,21 +240,41 @@ impl SessionView {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// `/model` and `/effort` are for ahi where the Agent offers the setting, and work while it
-    /// does. The rest is a prompt, one turn at a time: what is typed while the Agent works stays
-    /// in the input.
+    /// `/exit` is taken at any time. `/model` and `/effort` are for ahi where the Agent offers the
+    /// setting, and work while it does. `/resume` and a prompt take one turn at a time: what is
+    /// typed while the Agent works stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if text.trim().strip_prefix('/') == Some(EXIT) {
+            self.composer
+                .update(cx, |composer, cx| composer.clear(window, cx));
+            return self.exit();
+        }
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
         if text.trim().is_empty() || session.read_only.is_some() {
             return;
         }
+        if text.trim().strip_prefix('/') == Some(RESUME) {
+            // It fails once the Server is gone, and the text stays.
+            let request = Request::Conversations { session: self.id };
+            if session.conversation.status().turn_open() || self.requests.try_send(request).is_err()
+            {
+                return;
+            }
+            self.composer.update(cx, |composer, cx| {
+                composer.clear(window, cx);
+                composer.list_past(cx);
+            });
+            self.following = true;
+            self.pinned = false;
+            return;
+        }
         let conversation = &session.conversation;
         let settings = conversation.offered_settings();
         match model_command::interpret(text, settings, conversation.applying()) {
             ModelCommand::Pass => {
-                if session.conversation.status() != Status::Done {
+                if session.conversation.status().turn_open() {
                     return;
                 }
                 let prompt = Request::Prompt {
@@ -314,6 +349,52 @@ impl SessionView {
         self.notice = Some((feedback, expiry));
     }
 
+    /// Closes this Session and its Children. The Server asks first when that ends a turn.
+    fn exit(&self) {
+        let closing = Closing::Session(self.id);
+        // Fails only once the Server is gone, which the window then says.
+        let _ = self.requests.try_send(Request::AskClose(closing));
+    }
+
+    /// Has `past` open in place of this Session, asking first when that ends a turn below it.
+    fn resume(&self, past: &PastConversation, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
+        else {
+            return;
+        };
+        let (current, conversation) = (self.id, past.id.clone());
+        let request = move || Request::Resume {
+            session: current,
+            conversation: conversation.clone(),
+        };
+        // One that is open is only selected, and nothing closes.
+        if past.open || !space.busy(session) {
+            let _ = self.requests.try_send(request());
+            return;
+        }
+        let title = tr(
+            "Close this Session and open the other?",
+            "이 Session을 닫고 다른 대화를 열까요?",
+        );
+        let ok = tr("Close and open", "닫고 열기");
+        let at_work = at_work().to_owned();
+        let requests = self.requests.clone();
+        confirm_end(title.into(), at_work, ok, request, requests, window, cx);
+    }
+
+    /// What `/resume` of this Session has to pick from.
+    pub fn listed(
+        &mut self,
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |composer, cx| {
+            composer.listed(conversations, problem, cx)
+        });
+    }
+
     /// Puts a prompt that the Server did not take back into the input.
     pub fn take_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
@@ -322,7 +403,7 @@ impl SessionView {
 
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
-            && session.conversation.status() != Status::Done
+            && session.conversation.status().turn_open()
         {
             let session = self.id;
             let _ = self.requests.try_send(Request::Cancel { session });
@@ -651,7 +732,7 @@ fn status_line(
             bars,
             cx,
         )));
-    if c.applying() && c.status() != Status::Done {
+    if c.applying() && c.status().turn_open() {
         line = line.child(tr(
             "Model settings apply from the next prompt.",
             "모델 설정은 다음 프롬프트부터 적용됩니다.",

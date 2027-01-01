@@ -292,3 +292,26 @@ fn a_session_of_before_there_were_children_has_no_parent_and_works_in_its_space(
     assert_eq!(session.parent, None);
     assert_eq!(session.directory, space.path());
 }
+
+#[test]
+fn a_record_of_before_there_was_closing_is_of_a_closed_session_and_is_kept() {
+    let (dir, space, _) = temp();
+    let session = dir.path().join("sessions/1-2-3");
+    std::fs::create_dir_all(&session).unwrap();
+    let record = serde_json::json!({
+        "directory": space.path(), "agent": "Fake", "acp": null, "title": "hi",
+        "status": "Done", "created": 1, "changed": 1
+    });
+    std::fs::write(session.join("session.json"), record.to_string()).unwrap();
+
+    let mut registry = load(dir.path());
+
+    assert_eq!(registry.spaces()[0].sessions.len(), 1);
+    assert!(
+        Registry::mirror(registry.snapshot(&[])).spaces()[0]
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(registry.save(), Vec::<String>::new());
+    assert!(session.join("session.json").is_file());
+}

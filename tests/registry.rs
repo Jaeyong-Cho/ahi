@@ -52,7 +52,7 @@ fn sessions_of_several_spaces_run_at_once_each_in_its_directory() {
     let second = registry.add_space(two.path().into());
     let sessions = [first, first, second].map(|space| registry.open_session(space, &agent));
     // A Session that nothing was sent to yet.
-    assert!(all(&registry, Status::Done));
+    assert!(all(&registry, Status::Idle));
 
     for (id, _) in &sessions {
         prompt(&registry, *id, "where");
@@ -106,10 +106,10 @@ fn a_directory_is_one_space() {
 
 #[test]
 fn only_coming_to_need_the_user_is_notified() {
-    use Status::{Done, NeedsYou, Working};
-    for before in [Working, NeedsYou, Done] {
-        for after in [Working, NeedsYou, Done] {
-            let expected = matches!((before, after), (Working | Done, NeedsYou));
+    use Status::{Done, Idle, NeedsYou, Working};
+    for before in [Working, NeedsYou, Done, Idle] {
+        for after in [Working, NeedsYou, Done, Idle] {
+            let expected = matches!((before, after), (Working | Done | Idle, NeedsYou));
             assert_eq!(
                 became_needs_you(before, after),
                 expected,
@@ -121,7 +121,7 @@ fn only_coming_to_need_the_user_is_notified() {
 
 #[test]
 fn the_most_urgent_status_of_a_session_and_all_below_it() {
-    use Status::{Done, NeedsYou, Working};
+    use Status::{Done, Idle, NeedsYou, Working};
     let dir = tempfile::tempdir().unwrap();
     let agent = fake(dir.path(), "[]");
     let mut registry = Registry::default();
@@ -150,12 +150,14 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
         },
         choices: Vec::new(),
     });
-    assert_eq!(urgent(&registry, parent), Done);
+    assert_eq!(urgent(&registry, parent), Idle);
 
-    // Done is told of over Working, as it may wait to be read.
     registry.apply(sibling, prompted());
+    assert_eq!(urgent(&registry, parent), Working);
+    // Done is told of over Working, as it waits to be read.
+    registry.apply(child, prompted());
+    registry.apply(child, Event::TurnEnded);
     assert_eq!(urgent(&registry, parent), Done);
-    assert_eq!(urgent(&registry, sibling), Working);
     for id in [parent, child, grandchild] {
         registry.apply(id, prompted());
     }
@@ -166,6 +168,33 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
     assert_eq!(urgent(&registry, child), NeedsYou);
     // Nothing above or beside counts.
     assert_eq!(urgent(&registry, sibling), Working);
+}
+
+#[test]
+fn a_session_is_busy_while_it_or_one_below_it_has_a_turn_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "[]");
+    let mut registry = Registry::default();
+    let space = registry.add_space(dir.path().into());
+    let (parent, _events) = registry.open_session(space, &agent);
+    let mut child_of = |of| {
+        let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());
+        child.unwrap().0
+    };
+    let child = child_of(parent);
+    let sibling = child_of(parent);
+    let busy = |registry: &Registry, of| registry.spaces()[0].busy(registry.session(of).unwrap());
+    assert!(!busy(&registry, parent));
+
+    // A result that waits to be read does not hide a turn that is open.
+    registry.apply(sibling, Event::Prompted("go".into()));
+    registry.apply(sibling, Event::TurnEnded);
+    assert!(!busy(&registry, parent));
+    registry.apply(child, Event::Prompted("go".into()));
+
+    assert!(busy(&registry, parent));
+    assert!(busy(&registry, child));
+    assert!(!busy(&registry, sibling));
 }
 
 #[test]

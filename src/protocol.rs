@@ -3,7 +3,8 @@
 //! [`Message::Snapshot`]. Independent of GPUI.
 //!
 //! The two may be of different versions, which the hello tells. The two hellos and
-//! [`Request::Stop`] keep their shape across versions; all else may change with each.
+//! [`Request::Stop`] keep their shape across versions, but for new fields that have a default; all
+//! else may change with each.
 
 use std::path::PathBuf;
 
@@ -13,7 +14,9 @@ use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
-use crate::registry::SessionId;
+use crate::registry::{SessionId, Tab, Terminal, TerminalId};
+use crate::screen::{Place, ScreenUpdate, Size};
+use crate::shim::{Program, Start};
 use crate::store::ModelDefaults;
 
 /// That of this program, which each side tells the other.
@@ -46,6 +49,47 @@ pub enum Request {
         directory: PathBuf,
         agent: String,
     },
+    /// Starts a shell for a new Terminal in the Space of `directory`, which is added unless it is
+    /// there.
+    OpenTerminal {
+        directory: PathBuf,
+    },
+    /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
+    /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
+    /// closed, which is also what the client going away does to it, with [`Message::Declined`]
+    /// when the program of the user is to run instead, or with why neither.
+    Run {
+        terminal: String,
+        program: Program,
+        /// Where its Agent is to work: that of the shell, absolute.
+        directory: PathBuf,
+        start: Start,
+    },
+    /// What the user typed into the Terminal, as the bytes a terminal sends, from a window that
+    /// shows it at `size`. The Terminal takes that size.
+    Input {
+        terminal: TerminalId,
+        text: String,
+        size: Size,
+    },
+    /// Moves what every window is shown of the Terminal `lines` up into its scrollback, or down
+    /// when negative. An [`Request::Input`] brings it back to the bottom.
+    Scroll {
+        terminal: TerminalId,
+        lines: i32,
+    },
+    /// Comes back as [`Message::Copied`], with the text from one of these cells to the other.
+    Copy {
+        terminal: TerminalId,
+        from: Place,
+        to: Place,
+    },
+    /// The window now shows the Terminal at `size`, which it takes unless another window typed
+    /// into it last.
+    Resize {
+        terminal: TerminalId,
+        size: Size,
+    },
     /// Comes back as [`Message::Unsent`] unless a turn starts with it.
     Prompt {
         session: SessionId,
@@ -53,6 +97,44 @@ pub enum Request {
     },
     Cancel {
         session: SessionId,
+    },
+    /// Ends the Agent of the Session and of all below it. Their records are kept.
+    Close {
+        session: SessionId,
+    },
+    /// Ends the shell of the Terminal.
+    CloseTerminal {
+        terminal: TerminalId,
+    },
+    /// Closes every tab of the Space of `directory`, its Terminals and its Sessions, which leaves
+    /// the Space unlisted.
+    CloseSpace {
+        directory: PathBuf,
+    },
+    /// Closes it as the request for that does, unless an Agent at work or a program in a shell
+    /// would end with it. Then it comes back as [`Message::Busy`] and nothing closes, for the
+    /// user to confirm by [`Closing::request`].
+    AskClose(Closing),
+    /// Names the tab in every window. An empty `name` takes the name from it.
+    Rename {
+        tab: Tab,
+        name: String,
+    },
+    /// The user has the Session in front of them, with its turn over: it is idle, in every window.
+    Seen {
+        session: SessionId,
+    },
+    /// The past conversations of the Agent of the Session in its directory, which `/resume`
+    /// offers. Answered with [`Message::Conversations`].
+    Conversations {
+        session: SessionId,
+    },
+    /// Closes the Session as [`Request::Close`] does, and opens `conversation` of its Agent in its
+    /// place. One that is open already is only selected, by [`Message::Resumed`].
+    Resume {
+        session: SessionId,
+        /// The id by which the Agent knows it.
+        conversation: String,
     },
     /// The user's choice for the permission request of `request`.
     Answer {
@@ -112,6 +194,31 @@ pub enum Request {
     Stop,
 }
 
+/// What the user asks to close.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Closing {
+    /// As [`Request::Close`].
+    Session(SessionId),
+    /// As [`Request::CloseTerminal`].
+    Terminal(TerminalId),
+    /// As [`Request::CloseSpace`].
+    Space(PathBuf),
+}
+
+impl Closing {
+    /// The request that closes it, whatever ends with it.
+    pub fn request(&self) -> Request {
+        match self {
+            &Self::Session(session) => Request::Close { session },
+            &Self::Terminal(terminal) => Request::CloseTerminal { terminal },
+            Self::Space(directory) => Request::CloseSpace {
+                directory: directory.clone(),
+            },
+        }
+    }
+}
+
 /// What `ahi start` chooses for its Child alone, in place of the Agent Model Defaults: the ids of
 /// values that the Agent offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +233,8 @@ pub struct Choices {
 pub enum Message {
     Hello {
         version: String,
-        /// How many Sessions have a turn open, which stopping the Server would end.
-        #[serde(default)]
-        working: usize,
+        #[serde(flatten)]
+        ending: Ending,
     },
     /// All that the Server holds. Every change after it follows.
     Snapshot(Snapshot),
@@ -147,6 +253,54 @@ pub enum Message {
         session: SessionId,
         event: Event,
     },
+    /// A window is to hold the Session no longer.
+    SessionClosed {
+        session: SessionId,
+    },
+    TerminalOpened {
+        directory: PathBuf,
+        terminal: Terminal,
+        /// Whether this window asked for it.
+        yours: bool,
+    },
+    /// The tab now has this name, or none.
+    Renamed {
+        tab: Tab,
+        name: Option<String>,
+    },
+    TerminalScreen {
+        terminal: TerminalId,
+        update: ScreenUpdate,
+    },
+    /// What a [`Request::Copy`] of this window asked for.
+    Copied {
+        terminal: TerminalId,
+        text: String,
+    },
+    /// What a [`Request::AskClose`] of this window would end, which the user is to confirm.
+    Busy {
+        closing: Closing,
+        /// Whether an Agent is at work, of a Session or of a Child of it.
+        agent: bool,
+        /// Whether a program runs in a shell.
+        program: bool,
+    },
+    /// Its shell is over.
+    TerminalClosed {
+        terminal: TerminalId,
+    },
+    /// What a [`Request::Conversations`] of this window came to.
+    Conversations {
+        session: SessionId,
+        /// The newest first.
+        conversations: Vec<PastConversation>,
+        /// Why those that the Agent has are not among them.
+        problem: Option<String>,
+    },
+    /// The conversation that this window chose is open in this Session.
+    Resumed {
+        session: SessionId,
+    },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
     /// A [`Request::Prompt`] of this window that started no turn, with its text.
@@ -154,6 +308,10 @@ pub enum Message {
         session: SessionId,
         text: String,
     },
+    /// The Session of the [`Request::Run`] of this client is closed.
+    Ended,
+    /// The Server has no Session to open for the [`Request::Run`] of this client.
+    Declined,
     /// The Child Session of a [`Request::Start`] of this client, as `ahi` names it.
     Started {
         session: String,
@@ -171,6 +329,30 @@ pub enum Message {
     /// [`Request::Start`] made no Session, why a [`Request::Send`] was not taken, or why a
     /// [`Request::Wait`] or a [`Request::Ask`] does not go on.
     Refused(String),
+}
+
+/// What stopping the Server would end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ending {
+    /// The Sessions that have a turn open.
+    pub working: usize,
+    /// The open Sessions.
+    pub sessions: usize,
+    /// The shells of the Terminals.
+    pub shells: usize,
+}
+
+/// A conversation that can be resumed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastConversation {
+    /// The id by which the Agent knows it.
+    pub id: String,
+    pub title: Option<String>,
+    /// Milliseconds since the Unix epoch, of its last activity, when that is known.
+    pub changed: Option<u64>,
+    /// Whether a Session of it is open.
+    pub open: bool,
 }
 
 /// As `ahi wait` prints it.
@@ -262,6 +444,7 @@ enum StatusName {
     Working,
     NeedsYou,
     Done,
+    Idle,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +467,7 @@ pub struct ListedAgent {
 pub struct SpaceSnapshot {
     pub directory: PathBuf,
     pub sessions: Vec<SessionSnapshot>,
+    pub terminals: Vec<Terminal>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,6 +483,12 @@ pub struct SessionSnapshot {
     pub name: Option<String>,
     /// Milliseconds since the Unix epoch.
     pub changed: u64,
+    /// Where its tab stands among those of its Space.
+    pub place: u64,
+    /// The Terminal whose tab it takes.
+    pub terminal: Option<TerminalId>,
+    /// Whether the user is to pick a past conversation for it.
+    pub picks: bool,
     /// `None` while it takes prompts.
     pub read_only: Option<ReadOnly>,
 }

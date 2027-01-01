@@ -10,7 +10,7 @@ use smol::channel::{Receiver, Sender};
 
 use crate::language::tr;
 use crate::machines::Machine;
-use crate::protocol::{Message, Request, Snapshot, VERSION};
+use crate::protocol::{Ending, Message, Request, Snapshot, VERSION};
 use crate::server;
 
 /// The socket of the Server, in the directory of ahi.
@@ -22,8 +22,8 @@ pub const SOCKET: &str = "server.sock";
 pub struct Mismatch {
     /// That of the Server.
     pub version: String,
-    /// How many Sessions have a turn open there.
-    pub working: usize,
+    /// What stopping it would end.
+    pub ending: Ending,
 }
 
 impl fmt::Display for Mismatch {
@@ -86,8 +86,8 @@ impl Client {
             match self.messages.recv_blocking() {
                 Ok(Message::Snapshot(snapshot)) => return Ok((self, snapshot)),
                 // Before the snapshot, which may be of a shape that this version does not know.
-                Ok(Message::Hello { version, working }) if version != VERSION => {
-                    return Err(io::Error::other(Mismatch { version, working }));
+                Ok(Message::Hello { version, ending }) if version != VERSION => {
+                    return Err(io::Error::other(Mismatch { version, ending }));
                 }
                 Ok(_) => {}
                 Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
@@ -146,9 +146,10 @@ pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
     client.greet()
 }
 
-/// Says `request`, a [`Request::Start`], [`Request::Send`], [`Request::Wait`] or [`Request::Ask`],
-/// to the Server that runs for `directory`, and returns its [`Message::Started`], [`Message::Sent`],
-/// [`Message::Waited`] or [`Message::Answered`], however long that takes.
+/// Says `request`, a [`Request::Start`], [`Request::Send`], [`Request::Wait`], [`Request::Ask`] or
+/// [`Request::Run`], to the Server that runs for `directory`, and returns its [`Message::Started`],
+/// [`Message::Sent`], [`Message::Waited`], [`Message::Answered`], [`Message::Ended`] or
+/// [`Message::Declined`], however long that takes.
 #[cfg(unix)]
 pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
     let no_server = || io::Error::other(tr("no Server runs", "실행 중인 Server가 없습니다"));
@@ -161,7 +162,9 @@ pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
                 answer @ (Message::Started { .. }
                 | Message::Sent { .. }
                 | Message::Waited(_)
-                | Message::Answered(_)),
+                | Message::Answered(_)
+                | Message::Ended
+                | Message::Declined),
             ) => {
                 return Ok(answer);
             }

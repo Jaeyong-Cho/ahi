@@ -5,7 +5,7 @@
 //! Everything that happens goes through one channel that one loop takes from, so that the snapshot
 //! a window gets and the changes after it neither lose nor repeat anything.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,18 +15,28 @@ use std::time::{Duration, Instant};
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
-use crate::connection::{self, Event};
+use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{
-    Awaited, Choices, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION, Waited,
+    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
+    Waited,
 };
 use crate::question::{Answer, Question};
-use crate::registry::{Registry, SessionId};
+use crate::registry::{Registry, Session, SessionId, Tab, TerminalId};
+use crate::screen::Size;
+use crate::shim::{Past, Program, Start};
 use crate::store::Store;
+use crate::terminal::Shell;
 
 /// How long a change waits for more of them before it is saved: a Reply grows many times a second.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// How long what a shell prints waits for more of it before the windows are told: one frame.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How many messages a window may have yet to take before its screens are held back.
+const BACKLOG: usize = 8;
 
 /// Tells the clients apart.
 type ClientId = u64;
@@ -38,6 +48,31 @@ enum Input {
     Agent(SessionId, Event),
     /// The time of the [`Waiter`] of this client is over.
     TimedOut(ClientId),
+    /// The shell of the Terminal has printed something.
+    Printed(TerminalId),
+    /// The windows are to be told what the Terminal shows.
+    Flush(TerminalId),
+    /// The shell of the Terminal is over.
+    Exited(TerminalId),
+    /// What an Agent listed, for the [`Request::Conversations`] of this client about the Session.
+    Listed(ClientId, SessionId, Result<Vec<Listed>, String>),
+    /// What an Agent listed, to continue the last conversation for the command of this client.
+    Continued(ClientId, Asked, Result<Vec<Listed>, String>),
+}
+
+/// What a command asked of a Session whose conversation the user is yet to pick.
+struct Held {
+    model: Option<String>,
+    prompt: Option<String>,
+}
+
+/// A [`Request::Run`] that the Server took.
+struct Asked {
+    terminal: TerminalId,
+    agent: Agent,
+    directory: PathBuf,
+    model: Option<String>,
+    prompt: Option<String>,
 }
 
 /// A client of the Server: a window, or one that only commands it.
@@ -157,11 +192,28 @@ struct Server {
     /// By the client that asks, the Session and the Question it waits with. They end with the
     /// turn of the Session.
     askers: HashMap<ClientId, (SessionId, u64)>,
+    /// By the Terminal a command was typed in, the client that waits for its Session to close.
+    commands: HashMap<TerminalId, ClientId>,
+    /// The prompts of commands that wait for the history of their Session to be read.
+    queued: HashMap<SessionId, String>,
+    /// Until the user picks its conversation, or prompts it as it is.
+    held: HashMap<SessionId, Held>,
     /// The id of the latest Question.
     asked: u64,
+    terminals: HashMap<TerminalId, OpenTerminal>,
+    /// The windows that a screen was held back from, which are owed the whole of it.
+    behind: HashSet<(ClientId, TerminalId)>,
     clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
+}
+
+struct OpenTerminal {
+    shell: Shell,
+    /// The window that typed into it last, whose size it has.
+    typist: Option<ClientId>,
+    /// Whether an [`Input::Flush`] of it is on its way: never more than one is.
+    flush_pending: bool,
 }
 
 /// Takes `received` until a client says stop, then saves and ends the Agents. Returns the clients,
@@ -180,10 +232,16 @@ async fn serve(
         starting: HashMap::new(),
         waiters: HashMap::new(),
         askers: HashMap::new(),
+        commands: HashMap::new(),
+        queued: HashMap::new(),
+        held: HashMap::new(),
         asked: 0,
+        terminals: HashMap::new(),
+        behind: HashSet::new(),
         clients: HashMap::new(),
         inputs,
     };
+    server.restore_terminals();
     let mut save_at = None;
     loop {
         let input = async { received.recv().await.ok() };
@@ -215,6 +273,11 @@ async fn serve(
             save_at = Some(Instant::now() + SAVE_DELAY);
         }
     }
+    // A shell may have moved without printing.
+    let terminals: Vec<TerminalId> = server.terminals.keys().copied().collect();
+    for id in terminals {
+        server.locate(id);
+    }
     server.save();
     server.registry.disconnect();
     server.clients
@@ -234,22 +297,45 @@ impl Server {
             Input::Gone(id) => {
                 self.clients.remove(&id);
                 self.waiters.remove(&id);
+                self.behind.retain(|&(client, _)| client != id);
+                for terminal in self.terminals.values_mut() {
+                    terminal.typist.take_if(|typist| *typist == id);
+                }
                 self.starting.retain(|&child, starting| {
                     let stays = starting.client != id;
                     if !stays {
-                        self.registry.remove(child);
+                        self.registry.discard(child);
                     }
                     stays
                 });
                 if let Some((session, question)) = self.askers.remove(&id) {
                     self.cancel_question(session, question);
                 }
+                // A command that was ended takes its Session with it.
+                let mut commands = self.commands.iter();
+                if let Some((&terminal, _)) = commands.find(|(_, client)| **client == id) {
+                    self.commands.remove(&terminal);
+                    if let Some(session) = self.covering(terminal) {
+                        self.close(session);
+                    }
+                }
             }
+            Input::Printed(terminal) => self.flush_later(terminal),
+            Input::Flush(terminal) => {
+                if let Some(open) = self.terminals.get_mut(&terminal) {
+                    open.flush_pending = false;
+                }
+                self.locate(terminal);
+                self.flush(terminal);
+            }
+            Input::Exited(terminal) => self.close_terminal(terminal),
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
                     self.waited(client, &waiter, Reason::Timeout);
                 }
             }
+            Input::Listed(client, session, listed) => self.listed(client, session, listed),
+            Input::Continued(client, command, listed) => self.continued(client, command, listed),
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
             Input::Agent(session, Event::ClearRequested { client }) => {
@@ -313,10 +399,8 @@ impl Server {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let working = self.registry.working();
-                    let _ = window
-                        .messages
-                        .try_send(Message::Hello { version, working });
+                    let ending = self.registry.ending();
+                    let _ = window.messages.try_send(Message::Hello { version, ending });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
             }
@@ -338,6 +422,46 @@ impl Server {
                 let (id, events) = self.registry.open_session(space, &agent);
                 self.forward(id, events);
                 self.opened(client, id);
+            }
+            Request::OpenTerminal { directory } => self.open_terminal(client, directory),
+            Request::Run {
+                terminal,
+                program,
+                directory,
+                start,
+            } => self.run_command(client, &terminal, program, directory, start),
+            Request::Input {
+                terminal,
+                text,
+                size,
+            } => {
+                if let Some(open) = self.terminals.get_mut(&terminal) {
+                    open.typist = Some(client);
+                    open.shell.write(text);
+                    let scrolled = open.shell.scroll_to_bottom();
+                    self.resize(terminal, size);
+                    if scrolled {
+                        self.flush(terminal);
+                    }
+                }
+            }
+            Request::Scroll { terminal, lines } => {
+                if let Some(open) = self.terminals.get(&terminal) {
+                    open.shell.scroll(lines);
+                    self.flush(terminal);
+                }
+            }
+            Request::Copy { terminal, from, to } => {
+                if let Some(open) = self.terminals.get(&terminal) {
+                    let text = open.shell.text(from, to);
+                    self.tell(client, Message::Copied { terminal, text });
+                }
+            }
+            Request::Resize { terminal, size } => {
+                let open = self.terminals.get(&terminal);
+                if open.is_some_and(|open| open.typist.is_none_or(|typist| typist == client)) {
+                    self.resize(terminal, size);
+                }
             }
             Request::Start {
                 parent,
@@ -371,6 +495,7 @@ impl Server {
             }
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
+                self.held.remove(&session);
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
                 }
@@ -378,7 +503,7 @@ impl Server {
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
                     && let Some(connection) = &open.connection
-                    && open.conversation.status() != Status::Done
+                    && open.conversation.status().turn_open()
                 {
                     connection.cancel();
                     // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
@@ -386,6 +511,32 @@ impl Server {
                     for question in self.end_asks(session) {
                         self.cancel_question(session, question);
                     }
+                }
+            }
+            Request::Close { session } => self.close(session),
+            Request::CloseTerminal { terminal } => self.close_terminal(terminal),
+            Request::CloseSpace { directory } => self.close_space(&directory),
+            Request::AskClose(closing) => self.ask_close(client, closing),
+            Request::Rename { tab, name } => {
+                let name = name.trim();
+                let name = (!name.is_empty()).then(|| name.to_owned());
+                if self.registry.rename(tab, name.clone()) {
+                    self.broadcast(|_| Message::Renamed {
+                        tab,
+                        name: name.clone(),
+                    });
+                }
+            }
+            Request::Conversations { session } => self.list(client, session),
+            Request::Resume {
+                session,
+                conversation,
+            } => self.open_conversation(client, session, &conversation),
+            Request::Seen { session } => {
+                let shown = self.registry.session(session);
+                // A turn that is open now is yet to be seen.
+                if shown.is_some_and(|s| s.conversation.status() == Status::Done) {
+                    self.record(session, Event::Seen);
                 }
             }
             Request::Answer {
@@ -473,11 +624,500 @@ impl Server {
         failure
     }
 
+    /// Asks the Agent of the Session what it has, which comes back as [`Input::Listed`].
+    fn list(&mut self, client: ClientId, session: SessionId) {
+        let Some(open) = self.registry.session(session) else {
+            return;
+        };
+        let (name, directory) = (open.agent.clone(), open.directory.clone());
+        let Some(agent) = self.agent(client, &name) else {
+            return;
+        };
+        let listed = connection::list(&agent, &directory);
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            if let Ok(listed) = listed.recv().await {
+                let _ = inputs.try_send(Input::Listed(client, session, listed));
+            }
+        })
+        .detach();
+    }
+
+    fn listed(&self, client: ClientId, session: SessionId, listed: Result<Vec<Listed>, String>) {
+        let Some(open) = self.registry.session(session) else {
+            return;
+        };
+        let (listed, problem) = match listed {
+            Ok(listed) => (listed, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let mut conversations = self
+            .registry
+            .conversations(&open.agent, &open.directory, listed);
+        // It is what the user would leave.
+        conversations.retain(|past| {
+            let of = self.registry.conversation(&open.agent, &past.id);
+            of.is_none_or(|of| of.id != session)
+        });
+        let message = Message::Conversations {
+            session,
+            conversations,
+            problem,
+        };
+        self.tell(client, message);
+    }
+
+    /// Has `conversation` of the Agent of `current` open in place of that.
+    fn open_conversation(&mut self, client: ClientId, current: SessionId, conversation: &str) {
+        let Some(session) = self.registry.session(current).filter(|s| s.open) else {
+            return;
+        };
+        let (name, directory) = (session.agent.clone(), session.directory.clone());
+        let (place, terminal) = (session.place, session.terminal);
+        let known = self.registry.conversation(&name, conversation);
+        if let Some(open) = known.filter(|s| s.open) {
+            let session = open.id;
+            return self.tell(client, Message::Resumed { session });
+        }
+        // Before anything is closed for it.
+        if self.agent(client, &name).is_none() {
+            return;
+        }
+        let space = self.registry.space_of(current).expect("found above");
+        let space = space.directory.clone();
+        let held = self.held.remove(&current);
+        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
+        // Closed first, as the one to open may be below it. Told last, so that no window has
+        // nothing selected in between.
+        let closed = self.registry.close(current);
+        let id = self
+            .registry
+            .reopen(&name, conversation, space, directory.clone(), place);
+        if model.is_some() {
+            self.registry.direct(id, directory, model);
+        }
+        // The command that waits in its Terminal now waits for this one.
+        if let Some(terminal) = terminal {
+            self.registry.take_over(id, terminal);
+        }
+        if self.registry.session(id).is_some_and(Session::unread) {
+            self.resume(client, id);
+        }
+        self.opened(client, id);
+        self.closed(closed);
+        self.prompt_for_command(client, id, prompt);
+    }
+
+    fn ask_close(&mut self, client: ClientId, closing: Closing) {
+        let (agent, program) = self.at_stake(&closing);
+        if agent || program {
+            let message = Message::Busy {
+                closing,
+                agent,
+                program,
+            };
+            return self.tell(client, message);
+        }
+        self.request(client, closing.request());
+    }
+
+    /// Whether an Agent at work, and whether a program in a shell, would end with `closing`.
+    fn at_stake(&self, closing: &Closing) -> (bool, bool) {
+        let (sessions, terminals): (Vec<SessionId>, Vec<TerminalId>) = match closing {
+            &Closing::Session(session) => (vec![session], Vec::new()),
+            &Closing::Terminal(terminal) => (
+                self.covering(terminal).into_iter().collect(),
+                vec![terminal],
+            ),
+            Closing::Space(directory) => {
+                let mut spaces = self.registry.spaces().iter();
+                let space = spaces.find(|space| &space.directory == directory);
+                space.map_or_else(Default::default, |space| {
+                    let sessions = space.sessions.iter().map(|s| s.id);
+                    let terminals = space.terminals.iter().map(|t| t.id);
+                    (sessions.collect(), terminals.collect())
+                })
+            }
+        };
+        let agent = sessions.into_iter().any(|id| {
+            let space = self.registry.space_of(id);
+            let session = space.zip(self.registry.session(id));
+            session.is_some_and(|(space, session)| space.busy(session))
+        });
+        let program = terminals.into_iter().any(|id| {
+            let open = self.terminals.get(&id);
+            open.is_some_and(|open| open.shell.running(self.commands.contains_key(&id)))
+        });
+        (agent, program)
+    }
+
+    fn close(&mut self, session: SessionId) {
+        let closed = self.registry.close(session);
+        self.closed(closed);
+    }
+
+    fn close_space(&mut self, directory: &Path) {
+        let spaces = self.registry.spaces();
+        let Some(space) = spaces.iter().find(|space| space.directory == directory) else {
+            return;
+        };
+        // Closing one closes those below it, and closing again does nothing.
+        let sessions: Vec<SessionId> = space.sessions.iter().map(|s| s.id).collect();
+        let terminals: Vec<TerminalId> = space.terminals.iter().map(|t| t.id).collect();
+        for id in terminals {
+            self.close_terminal(id);
+        }
+        for id in sessions {
+            self.close(id);
+        }
+    }
+
+    /// Ends what goes with the Sessions that the Registry closed, and tells the windows.
+    fn closed(&mut self, sessions: Vec<SessionId>) {
+        for id in sessions {
+            // One that had yet to start is not to start now.
+            if let Some(starting) = self.starting.remove(&id) {
+                let key = self
+                    .registry
+                    .key(id)
+                    .expect("closed, not removed")
+                    .to_owned();
+                let why = tr(
+                    format!("The Session {key} was closed before it started."),
+                    format!("{key} Session은 시작하기 전에 닫혔습니다."),
+                );
+                self.refuse_child(starting.client, id, why);
+                continue;
+            }
+            self.inboxes.remove(&id);
+            self.end_waits(id);
+            self.end_asks(id);
+            self.queued.remove(&id);
+            self.held.remove(&id);
+            self.broadcast(|_| Message::SessionClosed { session: id });
+            let terminal = self.registry.session(id).and_then(|s| s.terminal);
+            if let Some(terminal) = terminal
+                && self.covering(terminal).is_none()
+                && let Some(client) = self.commands.remove(&terminal)
+            {
+                self.tell(client, Message::Ended);
+            }
+        }
+        // Those that await one of them are told where it stands.
+        self.settle();
+    }
+
+    /// The open Session that takes the tab of the Terminal.
+    fn covering(&self, terminal: TerminalId) -> Option<SessionId> {
+        let space = self.registry.space_holding(Tab::Terminal(terminal))?;
+        space.cover(terminal).map(|session| session.id)
+    }
+
+    fn run_command(
+        &mut self,
+        client: ClientId,
+        terminal: &str,
+        program: Program,
+        directory: PathBuf,
+        start: Start,
+    ) {
+        let mut terminals = self.terminals.keys();
+        let found = terminals.find(|&&id| terminal_name(id) == terminal);
+        // One of an earlier Server, or a Terminal that another command already has.
+        let Some(&terminal) = found.filter(|id| !self.commands.contains_key(id)) else {
+            return self.tell(client, Message::Declined);
+        };
+        let agents = self.config().agents;
+        let agent = agents.into_iter().find(|a| a.name == program.agent());
+        let Some(agent) = agent.filter(|_| directory.is_dir()) else {
+            return self.tell(client, Message::Declined);
+        };
+        self.commands.insert(terminal, client);
+        // While the shell is still where the command was typed.
+        self.locate(terminal);
+        let Start {
+            past,
+            model,
+            prompt,
+        } = start;
+        let command = Asked {
+            terminal,
+            agent,
+            directory,
+            model,
+            prompt,
+        };
+        match past {
+            Past::New => self.open_new(client, command, false),
+            Past::Pick => self.open_new(client, command, true),
+            Past::Resume(conversation) => self.open_past(client, command, &conversation),
+            Past::Continue => {
+                let listed = connection::list(&command.agent, &command.directory);
+                let inputs = self.inputs.clone();
+                smol::spawn(async move {
+                    if let Ok(listed) = listed.recv().await {
+                        let _ = inputs.try_send(Input::Continued(client, command, listed));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn continued(&mut self, client: ClientId, command: Asked, listed: Result<Vec<Listed>, String>) {
+        // It may have been ended while the Agent listed.
+        if self.commands.get(&command.terminal) != Some(&client) {
+            return;
+        }
+        // Those that ahi stored are there even when the Agent cannot say.
+        let listed = listed.unwrap_or_default();
+        let conversations =
+            self.registry
+                .conversations(&command.agent.name, &command.directory, listed);
+        // The last one, which is refused while it is open.
+        match conversations.into_iter().next() {
+            Some(past) => self.open_past(client, command, &past.id),
+            None => self.refuse_command(
+                client,
+                command.terminal,
+                tr(
+                    "There is no conversation to continue in this directory.",
+                    "이 디렉터리에 이어서 할 대화가 없습니다.",
+                )
+                .to_owned(),
+            ),
+        }
+    }
+
+    fn refuse_command(&mut self, client: ClientId, terminal: TerminalId, why: String) {
+        self.commands.remove(&terminal);
+        self.tell(client, Message::Refused(why));
+    }
+
+    /// The Space of the Terminal, which is there.
+    fn space_of_terminal(&mut self, terminal: TerminalId) -> usize {
+        let space = self.registry.space_holding(Tab::Terminal(terminal));
+        let directory = space.expect("it has a shell").directory.clone();
+        self.registry.add_space(directory)
+    }
+
+    fn open_new(&mut self, client: ClientId, command: Asked, picks: bool) {
+        let space = self.space_of_terminal(command.terminal);
+        let model = command.model.clone();
+        let (id, events) = self
+            .registry
+            .open_in(space, &command.agent, command.directory, model);
+        self.registry.take_over(id, command.terminal);
+        if picks {
+            self.registry.pick(id);
+        }
+        self.forward(id, events);
+        self.opened(client, id);
+        if picks {
+            let (model, prompt) = (command.model, command.prompt);
+            self.held.insert(id, Held { model, prompt });
+        } else {
+            self.prompt_for_command(client, id, command.prompt);
+        }
+    }
+
+    /// As [`Server::open_new`], for `conversation` of the Agent.
+    fn open_past(&mut self, client: ClientId, command: Asked, conversation: &str) {
+        let name = &command.agent.name;
+        let known = self.registry.conversation(name, conversation);
+        if known.is_some_and(|session| session.open) {
+            let why = tr(
+                "That conversation is already open.",
+                "그 대화는 이미 열려 있습니다.",
+            );
+            return self.refuse_command(client, command.terminal, why.to_owned());
+        }
+        let space = self.space_of_terminal(command.terminal);
+        let space = self.registry.spaces()[space].directory.clone();
+        let directory = command.directory.clone();
+        // The place is that of the Terminal, which it is given next.
+        let id = self
+            .registry
+            .reopen(name, conversation, space, directory.clone(), 0);
+        self.registry.take_over(id, command.terminal);
+        self.registry.direct(id, directory, command.model);
+        if self.registry.session(id).is_some_and(Session::unread) {
+            self.resume(client, id);
+        }
+        self.opened(client, id);
+        self.prompt_for_command(client, id, command.prompt);
+    }
+
+    fn prompt_for_command(&mut self, client: ClientId, id: SessionId, prompt: Option<String>) {
+        let Some(prompt) = prompt else { return };
+        if !self.prompt(client, id, &prompt) {
+            // Its history is still being read.
+            self.queued.insert(id, prompt);
+        }
+    }
+
+    fn open_terminal(&mut self, client: ClientId, directory: PathBuf) {
+        // The shell would start elsewhere.
+        if !directory.is_dir() {
+            return self.tell(client, Message::Refused(not_a_directory(&directory)));
+        }
+        let space = self.registry.add_space(directory.clone());
+        let id = self.registry.open_terminal(space);
+        if let Err(why) = self.start_shell(id, &directory) {
+            self.registry.close_terminal(id);
+            return self.tell(client, Message::Problem(why));
+        }
+        let terminal = self.registry.terminal(id).expect("just opened").clone();
+        self.broadcast(|window| Message::TerminalOpened {
+            directory: directory.clone(),
+            terminal: terminal.clone(),
+            yours: window == client,
+        });
+    }
+
+    /// Starts a new shell for each restored Terminal, in the directory that the last one was in.
+    fn restore_terminals(&mut self) {
+        let restored: Vec<(TerminalId, PathBuf, PathBuf)> = self
+            .registry
+            .spaces()
+            .iter()
+            .flat_map(|space| {
+                let terminals = space.terminals.iter();
+                terminals.map(|t| (t.id, t.directory.clone(), space.directory.clone()))
+            })
+            .collect();
+        for (id, last, space) in restored {
+            // Else that of the Space, should it be gone.
+            let directory = if last.is_dir() { last } else { space };
+            if let Err(why) = self.start_shell(id, &directory) {
+                self.registry.close_terminal(id);
+                self.problems.push(why);
+            }
+        }
+    }
+
+    /// Starts the shell of the Terminal of `id`, or says why it cannot.
+    fn start_shell(&mut self, id: TerminalId, directory: &Path) -> Result<(), String> {
+        let (printed, exited) = (self.inputs.clone(), self.inputs.clone());
+        let shell = Shell::spawn(
+            directory,
+            &self.directory,
+            &terminal_name(id),
+            move || {
+                let _ = printed.try_send(Input::Printed(id));
+            },
+            move || {
+                let _ = exited.try_send(Input::Exited(id));
+            },
+        );
+        let shell = shell.map_err(|error| {
+            tr(
+                format!("Could not start a shell: {error}"),
+                format!("셸을 시작할 수 없습니다: {error}"),
+            )
+        })?;
+        self.registry.show(id, shell.screen().0);
+        let typist = None;
+        let open = OpenTerminal {
+            shell,
+            typist,
+            flush_pending: false,
+        };
+        self.terminals.insert(id, open);
+        Ok(())
+    }
+
+    /// Notes where the shell of the Terminal now is, for a restart to start there.
+    fn locate(&mut self, id: TerminalId) {
+        let open = self.terminals.get(&id);
+        if let Some(directory) = open.and_then(|open| open.shell.directory()) {
+            self.registry.locate(id, directory);
+        }
+    }
+
+    fn resize(&mut self, id: TerminalId, size: Size) {
+        let open = self.terminals.get_mut(&id);
+        // The shell may print nothing about it.
+        if open.is_some_and(|open| open.shell.resize(size)) {
+            self.flush(id);
+        }
+    }
+
+    /// Tells the windows what changed of what the Terminal shows. One that has yet to take what
+    /// it was told is told the whole screen later, so that a flood of output piles up nowhere.
+    fn flush(&mut self, id: TerminalId) {
+        let Some(open) = self.terminals.get(&id) else {
+            return;
+        };
+        let (screen, drawing) = open.shell.screen();
+        if drawing {
+            return self.flush_later(id);
+        }
+        let update = self.registry.show(id, screen);
+        let shown = &self.registry.terminal(id).expect("it has a shell").screen;
+        let mut held_back = false;
+        for (&client, window) in self.clients.iter().filter(|(_, c)| c.greeted) {
+            let owed = self.behind.contains(&(client, id));
+            if !owed && update.is_none() {
+                continue;
+            }
+            if window.messages.len() > BACKLOG {
+                self.behind.insert((client, id));
+                held_back = true;
+                continue;
+            }
+            let update = match &update {
+                Some(update) if !owed => update.clone(),
+                _ => shown.whole(),
+            };
+            self.behind.remove(&(client, id));
+            let _ = window.messages.try_send(Message::TerminalScreen {
+                terminal: id,
+                update,
+            });
+        }
+        if held_back {
+            self.flush_later(id);
+        }
+    }
+
+    /// Has the Terminal of `id` flushed in a frame, unless that is to happen already. Each flush
+    /// that asks for another would otherwise add to those that what the shell prints asks for.
+    fn flush_later(&mut self, id: TerminalId) {
+        let Some(open) = self.terminals.get_mut(&id) else {
+            return;
+        };
+        if std::mem::replace(&mut open.flush_pending, true) {
+            return;
+        }
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            smol::Timer::after(FRAME).await;
+            let _ = inputs.try_send(Input::Flush(id));
+        })
+        .detach();
+    }
+
+    fn close_terminal(&mut self, id: TerminalId) {
+        if self.terminals.remove(&id).is_none() {
+            return;
+        }
+        self.behind.retain(|&(_, terminal)| terminal != id);
+        // Its command is gone with the shell, and the Session with that.
+        self.commands.remove(&id);
+        if let Some(session) = self.covering(id) {
+            self.close(session);
+        }
+        self.registry.close_terminal(id);
+        self.broadcast(|_| Message::TerminalClosed { terminal: id });
+    }
+
     /// Tells the windows of the new Session of `id`, which `client` asked for.
     fn opened(&self, client: ClientId, id: SessionId) {
+        let agents = self.config().agents;
         let space = self.registry.space_of(id).expect("just opened");
         let session = self.registry.session(id).expect("just opened");
-        let session = session.snapshot(None);
+        let session = session.snapshot(session.read_only(&agents));
         self.broadcast(|window| Message::SessionOpened {
             directory: space.directory.clone(),
             session: session.clone(),
@@ -496,7 +1136,7 @@ impl Server {
         directory: Option<PathBuf>,
         choices: Choices,
     ) {
-        let Some(parent) = self.registry.keyed(parent) else {
+        let Some(parent) = self.registry.keyed(parent).filter(|parent| parent.open) else {
             return self.tell(client, Message::Refused(no_session(parent)));
         };
         let name = agent.unwrap_or_else(|| parent.agent.clone());
@@ -532,7 +1172,7 @@ impl Server {
 
     /// Removes a Child that did not start, and tells `client` why.
     fn refuse_child(&mut self, client: ClientId, id: SessionId, why: String) {
-        self.registry.remove(id);
+        self.registry.discard(id);
         self.tell(client, Message::Refused(why));
     }
 
@@ -543,7 +1183,14 @@ impl Server {
         let Some(receiver) = self.registry.keyed(to) else {
             return self.tell(client, Message::Refused(no_session(to)));
         };
-        let (id, queued) = (receiver.id, receiver.conversation.status() != Status::Done);
+        if !receiver.open {
+            let why = tr(
+                format!("The Session {to} is closed."),
+                format!("{to} Session은 닫혔습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        }
+        let (id, queued) = (receiver.id, receiver.conversation.status().turn_open());
         let letter = Letter { from, text };
         if queued {
             self.inboxes.entry(id).or_default().push_back(letter);
@@ -570,7 +1217,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else it would stay to take what is sent to a later turn.
-        if waiting.conversation.status() == Status::Done {
+        if !waiting.conversation.status().turn_open() {
             return self.tell(client, Message::Refused(wait_ended()));
         }
         let from = waiting.id;
@@ -579,7 +1226,7 @@ impl Server {
             let children = space
                 .sessions
                 .iter()
-                .filter(|s| s.parent == Some(from) && !self.starting.contains_key(&s.id));
+                .filter(|s| s.open && s.parent == Some(from) && !self.starting.contains_key(&s.id));
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -680,7 +1327,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else no turn would end the Question.
-        if asking.conversation.status() == Status::Done {
+        if !asking.conversation.status().turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
         let session = asking.id;
@@ -751,7 +1398,12 @@ impl Server {
             let Some(agent) = self.agent(client, &name) else {
                 return;
             };
+            let unread = self.registry.session(id).is_some_and(Session::unread);
             if let Some(events) = self.registry.resume(id, &agent) {
+                // Ahead of what the Agent replays, and of any prompt.
+                if unread {
+                    self.record(id, Event::Loading);
+                }
                 self.forward(id, events);
             }
         }
@@ -762,10 +1414,15 @@ impl Server {
         let Some(session) = self.registry.session(id) else {
             return false;
         };
-        if session.conversation.status() != Status::Done {
+        if session.conversation.status().turn_open() {
             return false;
         }
         self.resume(client, id);
+        // It may have its history to read first.
+        let session = self.registry.session(id);
+        if session.is_some_and(|s| s.conversation.status().turn_open()) {
+            return false;
+        }
         self.start_turn(id, text)
     }
 
@@ -833,7 +1490,7 @@ impl Server {
     fn record(&mut self, session: SessionId, event: Event) {
         let open = |registry: &Registry| {
             let session = registry.session(session);
-            session.is_some_and(|session| session.conversation.status() != Status::Done)
+            session.is_some_and(|session| session.conversation.status().turn_open())
         };
         // Its snapshot, once it begins, holds what came of this. An Agent that was removed may
         // still have events on their way.
@@ -861,7 +1518,12 @@ impl Server {
             self.end_waits(session);
             // The conversation has closed their Questions with the turn.
             self.end_asks(session);
-            self.deliver(session);
+            match self.queued.remove(&session) {
+                Some(prompt) => {
+                    self.start_turn(session, &prompt);
+                }
+                None => self.deliver(session),
+            }
         }
         // After the delivery, as a Session with a letter goes on working.
         self.settle();
@@ -884,6 +1546,12 @@ impl Server {
             }
         }
     }
+}
+
+/// How a shell of this Server is told which Terminal it is in. That of an earlier Server, which a
+/// program may have kept, names none of this one.
+fn terminal_name(id: TerminalId) -> String {
+    format!("{}-{id}", std::process::id())
 }
 
 fn no_session(key: &str) -> String {

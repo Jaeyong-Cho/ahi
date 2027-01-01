@@ -1,13 +1,64 @@
 # ahi
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
-visually. It is in early development. The sidebar lists your project directories, and each holds as
-many conversations as you open there, each with an Agent of its own, running at once.
+visually. It is in early development. You open as many conversations as you like in your project
+directories, each with an Agent of its own, running at once. The sidebar lists the directories that
+have an open conversation or terminal, and below them the open conversations of all of them. A
+conversation stays open until you close it, which ends its Agent and those it started, and keeps its
+record.
+
+## Terminals
+
+On macOS and Linux, a newly added Space opens a terminal with your shell, and the `+` of a Space
+opens another. The terminals and conversations of a Space are tabs. A shell goes on while the
+window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
+terminals yet.
+
+When the Server starts again, the tabs are as you left them, also after it was killed: in their
+order and with their names, each terminal with a new shell in the directory that the last one was
+in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
+again.
+
+Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
+terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
+A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
+`resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
+typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
+bash and POSIX `sh` keep finding the two after your shell files change `PATH`; in another shell, in
+a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
+your own program can win. An alias to the path of a program always runs it.
+
+## Keys
+
+These work wherever the focus is, in a terminal or in a conversation. The chords are held with Cmd on
+macOS and with Ctrl+Shift elsewhere. The others follow `Ctrl+A`, as in tmux. Press `Ctrl+A` twice to
+give it to the shell or the prompt.
+
+| Chord | After `Ctrl+A` | What it does |
+| --- | --- | --- |
+| `N` | | Adds a Space |
+| `T` | `c` | Opens a terminal in the Space (on Windows, a conversation) |
+| `W` | `x` | Closes the tab, with its shell and conversation, or the Child Session shown |
+| | `&` | Closes the Space: all its terminals and conversations |
+| `1` to `9` | `1` to `9` | Goes to that tab |
+| `[` and `]` with Shift | `p` and `n` | Goes to the previous or next tab |
+| | `w` | Lists the tabs to pick from |
+| | `s` | Lists the Spaces to pick from |
+| | `,` | Renames the tab |
+| | `d` | Closes the window; shells and Agents go on |
+
+In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
+
+Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
+that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
+Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
+by `/exit` or its close button, returns to its shell; closing its tab ends both.
 
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured, the `+` of a project offers two, and a newly added project starts with Claude Code:
+configured, the menu beside the `+` of a Space offers two (on Windows the menu is the `+` itself,
+and a newly added Space starts with Claude Code):
 
 - Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
   It needs Node.js 22 or later and a signed-in Claude Code.
@@ -17,9 +68,10 @@ configured, the `+` of a project offers two, and a newly added project starts wi
 The first start of each downloads it and takes a while.
 
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
-`%APPDATA%\ahi` on Windows. The list replaces the two above. `icon` is what the rows of an Agent's
-conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left out. With one Agent, `+` opens a
-conversation with it at once. With more, it asks which, and a newly added project starts with the
+`%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. `icon` is what
+the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left out.
+On Windows, with one Agent, `+` opens a conversation with it at once, and a newly added Space starts
+with the
 first:
 
 ```toml
@@ -54,7 +106,8 @@ setup = "Install it with `npm install -g @google/gemini-cli`, then send your mes
 login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 
-Type a prompt and press Enter to send it. Shift+Enter starts a new line.
+Type a prompt and press Enter to send it. Shift+Enter starts a new line. `/resume` opens a past
+conversation in place of this one, and `/exit` closes it.
 
 When the Agent asks for permission, choose on the card. To use the keys (y: allow once, a: always
 allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card
@@ -106,7 +159,8 @@ registered developer, so a downloaded one is warned about:
 ## Update
 
 When there is a newer release, an update button appears at the top right. It installs the release,
-and then restarts the app into it.
+and then restarts the app into it. Beside the button that restarts, it says how many conversations
+and shells that ends. Their tabs come back, as after any restart of the Server.
 
 ## Language
 

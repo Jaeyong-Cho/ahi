@@ -1,9 +1,13 @@
-//! Where the user writes the prompt, with what `/` and `@` in it complete to listed above it.
+//! Where the user writes the prompt, with what `/` and `@` in it complete to listed above it, and
+//! the past conversations that `/resume` picks from.
 
 use std::path::PathBuf;
 
-use ahi::completion::{self, Kind, Token};
+use ahi::completion::{self, EXIT, Kind, RESUME, Token};
 use ahi::connection::Command;
+use ahi::language::tr;
+use ahi::protocol::PastConversation;
+use chrono::{DateTime, Local};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -21,18 +25,32 @@ pub enum ComposerEvent {
     Submit(SharedString),
     /// `Esc` with nothing else to close.
     Cancel,
+    /// The user picked this of those given to [`Composer::listed`].
+    Resume(PastConversation),
 }
 
-/// The choices for the token at the cursor, never none.
+/// What `/resume` has to pick from.
+enum Past {
+    Listing,
+    Listed {
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+    },
+}
+
+/// The choices to list above the input, never none.
 struct Menu {
-    token: Token,
+    /// The one at the cursor that they complete. `None` when they are past conversations.
+    token: Option<Token>,
     choices: Vec<Choice>,
     selected: usize,
 }
 
+#[derive(Clone)]
 struct Choice {
     value: String,
     description: String,
+    past: Option<PastConversation>,
 }
 
 pub struct Composer {
@@ -49,6 +67,8 @@ pub struct Composer {
     selected: usize,
     /// Where the token started whose list `Esc` closed.
     dismissed: Option<usize>,
+    /// Set while `/resume` picks: the input then filters what it lists.
+    past: Option<Past>,
     _subscription: Subscription,
 }
 
@@ -77,6 +97,7 @@ impl Composer {
             listed_for: None,
             selected: 0,
             dismissed: None,
+            past: None,
             _subscription: subscription,
         }
     }
@@ -121,6 +142,29 @@ impl Composer {
             .update(cx, |prompt, cx| prompt.set_value("", window, cx));
         self.listed_for = None;
         self.dismissed = None;
+    }
+
+    /// Waits for the past conversations to pick from.
+    pub fn list_past(&mut self, cx: &mut Context<Self>) {
+        self.past = Some(Past::Listing);
+        self.selected = 0;
+        cx.notify();
+    }
+
+    /// The conversations that came, unless the user no longer waits for them.
+    pub fn listed(
+        &mut self,
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.past.is_some() {
+            self.past = Some(Past::Listed {
+                conversations,
+                problem,
+            });
+            cx.notify();
+        }
     }
 
     /// Has the input hold `text` again, ahead of what was typed since it was submitted.
@@ -173,29 +217,17 @@ impl Composer {
     }
 
     fn menu(&self, cx: &App) -> Option<Menu> {
-        let token = self.token(cx)?;
-        if self.dismissed == Some(token.range.start) {
-            return None;
-        }
-        let candidates: Vec<&str> = match token.kind {
-            Kind::Command => self.commands.iter().map(|c| c.name.as_str()).collect(),
-            Kind::File => self.files.iter().map(String::as_str).collect(),
+        let (token, choices) = match &self.past {
+            Some(past) => (None, self.past_choices(past, cx)),
+            None => {
+                let token = self.token(cx)?;
+                if self.dismissed == Some(token.range.start) {
+                    return None;
+                }
+                let choices = self.completions(&token);
+                (Some(token), choices)
+            }
         };
-        let choices: Vec<Choice> = completion::matches(&token.query, &candidates)
-            .into_iter()
-            .map(|value| Choice {
-                value: value.to_owned(),
-                description: match token.kind {
-                    Kind::Command => self
-                        .commands
-                        .iter()
-                        .find(|command| command.name == value)
-                        .map(|command| command.description.clone())
-                        .unwrap_or_default(),
-                    Kind::File => String::new(),
-                },
-            })
-            .collect();
         let last = choices.len().checked_sub(1)?;
         Some(Menu {
             token,
@@ -204,12 +236,104 @@ impl Composer {
         })
     }
 
+    fn completions(&self, token: &Token) -> Vec<Choice> {
+        let candidates: Vec<&str> = match token.kind {
+            Kind::Command => {
+                let agents = self.commands.iter().map(|c| c.name.as_str());
+                let agents = agents.filter(|&name| name != RESUME && name != EXIT);
+                [RESUME, EXIT].into_iter().chain(agents).collect()
+            }
+            Kind::File => self.files.iter().map(String::as_str).collect(),
+        };
+        completion::matches(&token.query, &candidates)
+            .into_iter()
+            .map(|value| Choice {
+                value: value.to_owned(),
+                description: match token.kind {
+                    Kind::Command if value == RESUME => tr(
+                        "Open a past conversation here",
+                        "지난 대화를 이 자리에서 열기",
+                    )
+                    .to_owned(),
+                    Kind::Command if value == EXIT => {
+                        tr("Close this Session", "이 Session 닫기").to_owned()
+                    }
+                    Kind::Command => self
+                        .commands
+                        .iter()
+                        .find(|command| command.name == value)
+                        .map(|command| command.description.clone())
+                        .unwrap_or_default(),
+                    Kind::File => String::new(),
+                },
+                past: None,
+            })
+            .collect()
+    }
+
+    /// Those whose title holds what the input does, in the order they came.
+    fn past_choices(&self, past: &Past, cx: &App) -> Vec<Choice> {
+        let Past::Listed { conversations, .. } = past else {
+            return Vec::new();
+        };
+        let query = self.prompt.read(cx).value().to_lowercase();
+        conversations
+            .iter()
+            .filter_map(|past| {
+                let title = past.title.as_deref().unwrap_or_default();
+                let title = match title.trim().lines().next() {
+                    Some(line) => line.to_owned(),
+                    None => tr("Untitled", "제목 없음").to_owned(),
+                };
+                if !title.to_lowercase().contains(&query) {
+                    return None;
+                }
+                let when = past.changed.and_then(|at| {
+                    let at = DateTime::from_timestamp_millis(at.try_into().ok()?)?;
+                    Some(at.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+                });
+                let open = past.open.then(|| tr("open", "열림").to_owned());
+                let description: Vec<String> = when.into_iter().chain(open).collect();
+                Some(Choice {
+                    value: title,
+                    description: description.join(" · "),
+                    past: Some(past.clone()),
+                })
+            })
+            .collect()
+    }
+
     fn select(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu(cx) {
             let length = menu.choices.len() as isize;
             self.selected = (menu.selected as isize + step).rem_euclid(length) as usize;
             cx.stop_propagation();
             cx.notify();
+        }
+    }
+
+    /// Picks the selected one of `menu`, or completes with it.
+    fn choose_selected(&mut self, mut menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = menu.choices.swap_remove(menu.selected);
+        self.choose(menu.token.as_ref(), choice, window, cx);
+    }
+
+    fn choose(
+        &mut self,
+        token: Option<&Token>,
+        choice: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (token, choice.past) {
+            (Some(token), _) => self.accept(token, &choice.value, window, cx),
+            (None, Some(past)) => {
+                self.past = None;
+                self.clear(window, cx);
+                cx.emit(ComposerEvent::Resume(past));
+                cx.notify();
+            }
+            (None, None) => {}
         }
     }
 
@@ -236,28 +360,67 @@ impl Composer {
         if enter.shift {
             return;
         }
+        // While it picks, `Enter` sends nothing.
+        if self.past.is_some() {
+            cx.stop_propagation();
+        }
         if let Some(menu) = self.menu(cx) {
             let value = &menu.choices[menu.selected].value;
-            if !self.is_typed(&menu.token, value, cx) {
-                self.accept(&menu.token, value, window, cx);
+            let typed = menu.token.as_ref();
+            if !typed.is_some_and(|token| self.is_typed(token, value, cx)) {
+                self.choose_selected(menu, window, cx);
                 cx.stop_propagation();
             }
         }
     }
 
-    fn escape(&mut self, cx: &mut Context<Self>) {
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // It ends the composition of the input method, and nothing else.
         if self.prompt.read(cx).is_composing() {
             return;
         }
-        match self.menu(cx) {
-            Some(menu) => {
-                self.dismissed = Some(menu.token.range.start);
+        if self.past.take().is_some() {
+            // What was typed only filtered the list.
+            self.clear(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        match self.menu(cx).and_then(|menu| menu.token) {
+            Some(token) => {
+                self.dismissed = Some(token.range.start);
                 cx.stop_propagation();
                 cx.notify();
             }
             None => cx.emit(ComposerEvent::Cancel),
         }
+    }
+
+    /// What `/resume` says above what it lists.
+    fn past_heading(&self, listed: bool) -> Option<String> {
+        let heading = match self.past.as_ref()? {
+            Past::Listing => tr("Listing past conversations…", "지난 대화를 불러오는 중…").into(),
+            Past::Listed {
+                problem: Some(why), ..
+            } => tr(
+                format!("The Agent could not list its conversations: {why}"),
+                format!("Agent의 대화 목록을 가져오지 못했습니다: {why}"),
+            ),
+            Past::Listed { conversations, .. } if conversations.is_empty() => tr(
+                "No past conversation · Esc to close",
+                "지난 대화 없음 · Esc로 닫기",
+            )
+            .into(),
+            Past::Listed { .. } if !listed => {
+                tr("No match · Esc to close", "일치하는 대화 없음 · Esc로 닫기").into()
+            }
+            Past::Listed { .. } => tr(
+                "Past conversations · type to filter · Esc to close",
+                "지난 대화 · 입력하면 걸러집니다 · Esc로 닫기",
+            )
+            .into(),
+        };
+        Some(heading)
     }
 
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
@@ -275,9 +438,11 @@ impl Composer {
                     .skip(first)
                     .take(LISTED)
                     .map(|(index, choice)| {
-                        let label = match menu.token.kind {
-                            Kind::Command => format!("/{}", choice.value),
-                            Kind::File => choice.value.clone(),
+                        let label = match &menu.token {
+                            Some(token) if token.kind == Kind::Command => {
+                                format!("/{}", choice.value)
+                            }
+                            _ => choice.value.clone(),
                         };
                         let token = menu.token.clone();
                         // A child of the full width, as a button centres its label.
@@ -287,7 +452,7 @@ impl Composer {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(choice.description),
+                                .child(choice.description.clone()),
                         );
                         Button::new(("completion", index))
                             .ghost()
@@ -297,7 +462,7 @@ impl Composer {
                             .accessibility_label(label)
                             .child(row)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.accept(&token, &choice.value, window, cx)
+                                this.choose(token.as_ref(), choice.clone(), window, cx)
                             }))
                     }),
             )
@@ -307,6 +472,13 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let menu = self.menu(cx);
+        let heading = self.past_heading(menu.is_some()).map(|heading| {
+            div()
+                .pb_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(heading)
+        });
         // Captured, so that the list has its keys before the input does.
         v_flex()
             .p_4()
@@ -316,12 +488,12 @@ impl Render for Composer {
             .capture_action(cx.listener(Self::enter))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if let Some(menu) = this.menu(cx) {
-                    let value = &menu.choices[menu.selected].value;
-                    this.accept(&menu.token, value, window, cx);
+                    this.choose_selected(menu, window, cx);
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
             .child(Textarea::new(&self.prompt))
     }
