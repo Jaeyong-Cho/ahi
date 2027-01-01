@@ -3093,3 +3093,112 @@ fn resume_in_the_session_of_a_command_keeps_the_place_of_its_terminal() {
     window.close(resumed);
     window.until_line(terminal, "back");
 }
+
+/// The name and what `pwd -P` prints in each tab of the first Space, which are all Terminals.
+fn named_directories(window: &mut Window) -> Vec<(Option<String>, String)> {
+    let tabs = window.tabs();
+    tabs.into_iter()
+        .map(|tab| {
+            let Tab::Terminal(id) = tab else {
+                panic!("{tab:?} is no Terminal")
+            };
+            window.type_in(id, "clear; echo \"at=$(pwd -P)\"\r");
+            let at = |screen: &str| {
+                let line = screen.lines().find_map(|line| line.strip_prefix("at="));
+                line.map(str::to_owned)
+            };
+            window.until_screen(id, |screen| at(screen).is_some());
+            let name = window.registry.terminal(id).unwrap().name.clone();
+            (name, at(&window.screen(id)).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_directories() {
+    for killed in [false, true] {
+        let home = Home::new("[]");
+        let mut server = home.command(&["server"]).spawn().unwrap();
+        while !home.directory().join(client::SOCKET).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut window = home.window();
+        let first = window.open_terminal(&home);
+        let second = window.open_terminal(&home);
+        window.type_in(first, "mkdir sub && cd sub && echo moved\r");
+        window.until_line(first, "moved");
+        window.client.send(Request::Rename {
+            tab: Tab::Terminal(second),
+            name: "build".into(),
+        });
+        while window.registry.terminal(second).unwrap().name.is_none() {
+            window.next();
+        }
+        if killed {
+            // Longer than a change waits to be saved.
+            thread::sleep(Duration::from_secs(1));
+            server.kill().unwrap();
+        } else {
+            home.stop();
+        }
+        server.wait().unwrap();
+
+        let mut window = home.window();
+
+        let root = home.0.path().canonicalize().unwrap();
+        let root = root.to_str().unwrap();
+        assert_eq!(
+            named_directories(&mut window),
+            [
+                (None, format!("{root}/sub")),
+                (Some("build".to_owned()), root.to_owned()),
+            ],
+            "killed: {killed}"
+        );
+    }
+}
+
+#[test]
+fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_that_shell() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let first = window.open_terminal(&home);
+    window.type_in(first, "mkdir sub && cd sub && claude cwd\r");
+    let session = window.opened_by_command();
+    answered(&mut window, session, "cwd");
+    window.client.send(Request::Seen { session });
+    window.until(session, |s| s.conversation.status() == Status::Idle);
+    window.open_terminal(&home);
+    home.stop();
+
+    let mut window = home.window_running("/bin/sh");
+
+    let tabs = window.tabs();
+    let [Tab::Session(session), Tab::Terminal(_)] = tabs[..] else {
+        panic!("{tabs:?}")
+    };
+    assert_eq!(window.status(session), Status::Idle);
+    let terminal = window.session(session).terminal.unwrap();
+
+    window.close(session);
+
+    assert_eq!(window.tabs(), [Tab::Terminal(terminal), tabs[1]]);
+    window.type_in(terminal, "clear; basename \"$PWD\"\r");
+    window.until_screen(terminal, |screen| screen.lines().any(|line| line == "sub"));
+}
+
+#[test]
+fn what_was_stored_without_a_layout_still_loads() {
+    let home = Home::new(r#"[{"reply": "yes"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    turn(&mut window, id, "hi");
+    window.open_terminal(&home);
+    home.stop();
+    std::fs::remove_file(home.directory().join("layout.json")).unwrap();
+
+    let window = home.window();
+
+    let tabs = window.tabs();
+    assert!(matches!(tabs[..], [Tab::Session(_)]), "{tabs:?}");
+}

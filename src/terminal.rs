@@ -2,7 +2,7 @@
 //! Independent of GPUI.
 
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -84,6 +84,8 @@ impl Emulator {
 
 /// Dropping it hangs the shell up.
 pub struct Shell {
+    /// That of the process of the shell, until it has exited.
+    pid: Option<u32>,
     emulator: Arc<Mutex<Emulator>>,
     input: Input,
     master: Box<dyn MasterPty + Send>,
@@ -137,6 +139,7 @@ impl Shell {
             command.env("LANG", utf8);
         }
         let mut child = pty.slave.spawn_command(command).map_err(io::Error::other)?;
+        let pid = child.process_id();
         let killer = child.clone_killer();
         let mut reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
         let mut writer = pty.master.take_writer().map_err(io::Error::other)?;
@@ -184,6 +187,7 @@ impl Shell {
             exited();
         });
         Ok(Self {
+            pid,
             emulator,
             input,
             master: pty.master,
@@ -191,6 +195,11 @@ impl Shell {
             dirty,
             size,
         })
+    }
+
+    /// The directory that the shell is in, where the system tells.
+    pub fn directory(&self) -> Option<PathBuf> {
+        process::directory(self.pid?)
     }
 
     pub fn write(&self, text: String) {
@@ -324,6 +333,46 @@ impl Drop for Shell {
     fn drop(&mut self) {
         // Fails once it is over.
         let _ = self.killer.kill();
+    }
+}
+
+/// What the system tells of the process of a shell.
+mod process {
+    use std::path::PathBuf;
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn directory(pid: u32) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = size_of_val(&info) as libc::c_int;
+        // SAFETY: `info` has room for the `size` bytes that it is to be filled with.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                i32::try_from(pid).ok()?,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        let path = info.pvi_cdir.vip_path.as_flattened();
+        let path: Vec<u8> = path
+            .iter()
+            .map(|&c| c as u8)
+            .take_while(|&c| c != 0)
+            .collect();
+        (read == size && !path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn directory(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(super) fn directory(_: u32) -> Option<PathBuf> {
+        None
     }
 }
 

@@ -271,6 +271,7 @@ dependencies = [
  "glob",
  "gpui-kit",
  "ignore",
+ "libc",
  "markdown",
  "merman",
  "portable-pty",

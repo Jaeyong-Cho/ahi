@@ -15,7 +15,9 @@ use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
 use crate::protocol::{Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot};
 use crate::screen::{Screen, ScreenUpdate};
-use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
+use crate::store::{
+    AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceLayout, Store,
+};
 
 /// Tells a Session apart from every other one of a [`Registry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,8 +44,10 @@ impl fmt::Display for TerminalId {
 pub struct Terminal {
     pub id: TerminalId,
     pub screen: Screen,
-    /// The one the user gave its tab. The Server does not keep it across restarts.
+    /// The one the user gave its tab.
     pub name: Option<String>,
+    /// The last one that its shell was seen in, where a restarted Server starts another.
+    pub directory: PathBuf,
 }
 
 /// What a Space shows as a tab.
@@ -323,6 +327,8 @@ pub struct Registry {
     agent_defaults: AgentDefaults,
     /// Whether the Store is behind on the Spaces.
     spaces_unsaved: bool,
+    /// The tabs as the Store last took them.
+    saved_layout: Vec<SpaceLayout>,
     /// Of a mirror: see [`Registry::refused`].
     refused: Option<String>,
 }
@@ -372,9 +378,78 @@ impl Registry {
             });
         }
         registry.link_parents();
+        registry.lay_out(stored.layout);
         registry.store = Some(store);
         registry.agent_defaults = stored.agent_defaults;
         (registry, stored.problems)
+    }
+
+    /// Puts the restored Sessions in the tabs that `layout` has, with a Terminal, whose shell is
+    /// yet to be started, wherever there was one.
+    fn lay_out(&mut self, layout: Vec<SpaceLayout>) {
+        for saved in layout {
+            let space = self.add_space(saved.directory);
+            for tab in saved.tabs {
+                // The places of the tabs are numbers of the ids, which count up.
+                self.opened += 1;
+                let (terminal, key) = match tab {
+                    SavedTab::Terminal {
+                        directory,
+                        name,
+                        session,
+                    } => {
+                        let id = TerminalId(self.opened);
+                        self.spaces[space].terminals.push(Terminal {
+                            id,
+                            screen: Screen::default(),
+                            name,
+                            directory,
+                        });
+                        (Some(id), session)
+                    }
+                    SavedTab::Session(key) => (None, Some(key)),
+                };
+                let mut sessions = self.spaces[space].sessions.iter_mut();
+                // One that held nothing when the Server ended has no record.
+                let session = sessions.find(|s| s.open && Some(&s.key) == key.as_ref());
+                if let Some(session) = session {
+                    session.terminal = terminal;
+                    session.place = self.opened;
+                }
+            }
+        }
+    }
+
+    /// The tabs of all Spaces, as the Store is to keep them.
+    fn layout(&self) -> Vec<SpaceLayout> {
+        let saved = |space: &Space, tab: Tab| {
+            let (terminal, session) = match tab {
+                Tab::Terminal(id) => (Some(id), None),
+                Tab::Session(id) => {
+                    let session = space.sessions.iter().find(|s| s.id == id)?;
+                    (session.terminal, Some(session))
+                }
+            };
+            let session = session.map(|session| session.key.clone());
+            let terminal = terminal.and_then(|id| space.terminals.iter().find(|t| t.id == id));
+            match terminal {
+                Some(terminal) => Some(SavedTab::Terminal {
+                    directory: terminal.directory.clone(),
+                    name: terminal.name.clone(),
+                    session,
+                }),
+                None => session.map(SavedTab::Session),
+            }
+        };
+        let spaces = self.spaces.iter().map(|space| SpaceLayout {
+            directory: space.directory.clone(),
+            tabs: space
+                .tabs()
+                .into_iter()
+                .filter_map(|tab| saved(space, tab))
+                .collect(),
+        });
+        spaces.filter(|space| !space.tabs.is_empty()).collect()
     }
 
     /// Gives each restored Child the id that its Parent has in this run.
@@ -588,6 +663,14 @@ impl Registry {
                 }
             }
         }
+        // After the records, which it names.
+        let layout = self.layout();
+        if layout != self.saved_layout {
+            match store.save_layout(&layout) {
+                Ok(()) => self.saved_layout = layout,
+                Err(error) => problems.push(error.to_string()),
+            }
+        }
         problems
     }
 
@@ -615,7 +698,8 @@ impl Registry {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         self.store.is_some()
             && (self.spaces_unsaved
-                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty()))
+                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty())
+                || self.layout() != self.saved_layout)
     }
 
     /// How many Sessions have a turn open, whether or not it waits for the user.
@@ -794,11 +878,12 @@ impl Registry {
     pub fn open_terminal(&mut self, space: usize) -> TerminalId {
         self.opened += 1;
         let id = TerminalId(self.opened);
-        let screen = Screen::default();
+        let directory = self.spaces[space].directory.clone();
         self.spaces[space].terminals.push(Terminal {
             id,
-            screen,
+            screen: Screen::default(),
             name: None,
+            directory,
         });
         id
     }
@@ -820,6 +905,17 @@ impl Registry {
 
     pub fn close_terminal(&mut self, id: TerminalId) {
         self.remove(Tab::Terminal(id));
+        // One whose restored shell did not start keeps its Session, in a tab of its own.
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            session.terminal.take_if(|terminal| *terminal == id);
+        }
+    }
+
+    /// Where the shell of the Terminal now is.
+    pub fn locate(&mut self, id: TerminalId, directory: PathBuf) {
+        if let Some(terminal) = self.terminal_mut(id) {
+            terminal.directory = directory;
+        }
     }
 
     pub fn terminal(&self, id: TerminalId) -> Option<&Terminal> {

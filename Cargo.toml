@@ -44,6 +44,8 @@ tokio = { version = "1", features = ["rt", "time"] }
 toml_edit = { version = "0.25", features = ["serde"] }
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
+# What the system tells of the shell of a Terminal. portable-pty already builds it.
+libc = "0.2"
 
 [build-dependencies]
 embed-resource = "3"

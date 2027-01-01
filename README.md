@@ -14,6 +14,11 @@ opens another. The terminals and conversations of a project are tabs. A shell go
 window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
 terminals yet.
 
+When the Server starts again, the tabs are as you left them, also after it was killed: in their
+order and with their names, each terminal with a new shell in the directory that the last one was
+in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
+again.
+
 Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
 terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
 A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
@@ -39,7 +44,7 @@ give it to the shell or the prompt.
 | `[` and `]` with Shift | `p` and `n` | Goes to the previous or next tab |
 | | `w` | Lists the tabs to pick from |
 | | `s` | Lists the projects to pick from |
-| | `,` | Renames the tab (a terminal's name lasts until the Server stops) |
+| | `,` | Renames the tab |
 | | `d` | Closes the window; shells and Agents go on |
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it. Closing asks
