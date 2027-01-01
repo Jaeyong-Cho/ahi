@@ -196,18 +196,12 @@ impl Conversation {
     pub fn close(&mut self) {
         self.working = false;
         for item in &mut self.items {
-            match item {
-                Item::Reply { ended, .. } => *ended = true,
-                // The Agent that asked is gone.
-                Item::Permission(permission) if permission.outcome.is_none() => {
-                    permission.outcome = Some(Outcome::Cancelled);
-                }
-                Item::Question { outcome, .. } => {
-                    outcome.get_or_insert(QuestionOutcome::Cancelled);
-                }
-                _ => {}
+            if let Item::Reply { ended, .. } = item {
+                *ended = true;
             }
         }
+        // The Agent that asked is gone.
+        self.cancel_asks();
         self.stop_tool_calls();
     }
 
@@ -379,6 +373,11 @@ impl Conversation {
     fn end_turn(&mut self) {
         self.working = false;
         self.end_reply();
+        self.cancel_asks();
+    }
+
+    /// Cancels the permission requests and Questions that still wait.
+    fn cancel_asks(&mut self) {
         for item in &mut self.items {
             match item {
                 Item::Permission(permission) => {

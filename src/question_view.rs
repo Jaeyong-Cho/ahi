@@ -152,11 +152,10 @@ impl QuestionForm {
     }
 
     fn confirm(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let choices = [(true, tr("Yes", "예")), (false, tr("No", "아니요"))];
-        h_flex().gap_4().children(choices.map(|(value, label)| {
+        h_flex().gap_4().children([true, false].map(|value| {
             let id = SharedString::from(format!("question-{}-{index}-{value}", self.id));
             Radio::new(id)
-                .label(label)
+                .label(yes_or_no(value))
                 .checked(self.drafts[index].confirmed == Some(value))
                 .on_click(cx.listener(move |this, _: &bool, _, cx| {
                     this.drafts[index].confirmed = Some(value);
@@ -219,6 +218,14 @@ impl Render for QuestionForm {
     }
 }
 
+fn yes_or_no(value: bool) -> &'static str {
+    if value {
+        tr("Yes", "예")
+    } else {
+        tr("No", "아니요")
+    }
+}
+
 /// What a Question that waits no more shows below its body: each question and its Answer.
 pub fn closed(question: &Question, outcome: &QuestionOutcome, cx: &App) -> impl IntoElement {
     let answers = match outcome {
@@ -229,8 +236,7 @@ pub fn closed(question: &Question, outcome: &QuestionOutcome, cx: &App) -> impl 
         .gap_1()
         .children(question.questions.iter().enumerate().map(|(index, field)| {
             let answer = answers.get(index).map(|answer| match answer {
-                Answer::Confirm(true) => tr("Yes", "예").to_owned(),
-                Answer::Confirm(false) => tr("No", "아니요").to_owned(),
+                Answer::Confirm(value) => yes_or_no(*value).to_owned(),
                 Answer::Text(text) => text.clone(),
                 Answer::Many(all) => all.join(", "),
             });

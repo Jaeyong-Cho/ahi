@@ -26,7 +26,7 @@ pub fn wait(args: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 /// `ahi ask`, with a Question as JSON on its standard input.
-pub fn question(args: impl Iterator<Item = OsString>) -> ExitCode {
+pub fn ask(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(asked(args))
 }
 
@@ -97,7 +97,7 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
     let task = task
         .filter(|task| !task.trim().is_empty())
         .ok_or_else(usage)?;
-    ask(Request::Start {
+    ask_server(Request::Start {
         parent: caller()?,
         task,
         agent,
@@ -114,7 +114,7 @@ fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
         return Err(usage());
     }
     let from = caller()?;
-    ask(Request::Send { from, to, text })
+    ask_server(Request::Send { from, to, text })
 }
 
 fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
@@ -133,7 +133,7 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
             _ => return Err(usage()),
         }
     }
-    ask(Request::Wait {
+    ask_server(Request::Wait {
         from: caller()?,
         sessions,
         all,
@@ -154,18 +154,18 @@ fn asked(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
         .map_err(|error| error.to_string())?;
     let question =
         serde_json::from_str(&written).map_err(|error| format!("{error}\n{}", usage()))?;
-    ask(Request::Ask { from, question })
+    ask_server(Request::Ask { from, question })
 }
 
 #[cfg(unix)]
-fn ask(request: Request) -> Result<Message, String> {
+fn ask_server(request: Request) -> Result<Message, String> {
     let directory = crate::config::directory()
         .ok_or_else(|| tr("no home directory", "홈 디렉터리가 없습니다"))?;
     crate::client::ask(&directory, request).map_err(|error| error.to_string())
 }
 
 #[cfg(not(unix))]
-fn ask(_: Request) -> Result<Message, String> {
+fn ask_server(_: Request) -> Result<Message, String> {
     Err(tr(
         "this command is not available on this system",
         "이 시스템에서는 이 명령을 사용할 수 없습니다",

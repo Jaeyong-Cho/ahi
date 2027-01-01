@@ -191,7 +191,7 @@ fn main() -> ExitCode {
         Some("start") => return ahi::cli::start(args),
         Some("send") => return ahi::cli::send(args),
         Some("wait") => return ahi::cli::wait(args),
-        Some("ask") => return ahi::cli::question(args),
+        Some("ask") => return ahi::cli::ask(args),
         // `ahi --connect <host>`: the window is that of the Server of another machine.
         Some("--connect") => {
             let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {

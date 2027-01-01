@@ -6,6 +6,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::language::tr;
+
 /// Markdown, and the questions that are answered together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Written")]
@@ -144,7 +146,7 @@ impl TryFrom<Written> for Question {
 
     fn try_from(written: Written) -> Result<Self, String> {
         if written.questions.is_empty() {
-            return Err("`questions` is empty".into());
+            return Err(tr("`questions` is empty", "`questions`가 비어 있습니다").into());
         }
         let questions: Result<_, _> = written.questions.into_iter().map(field).collect();
         Ok(Question {
@@ -162,7 +164,7 @@ fn field(written: WrittenField) -> Result<Field, String> {
         allow_other,
     } = written;
     if prompt.trim().is_empty() {
-        return Err("a `prompt` is empty".into());
+        return Err(tr("a `prompt` is empty", "`prompt`가 비어 있습니다").into());
     }
     let allow_other = allow_other.unwrap_or(true);
     let input = match kind {
@@ -173,8 +175,13 @@ fn field(written: WrittenField) -> Result<Field, String> {
                     .iter()
                     .all(|o| !o.trim().is_empty() && seen.insert(o))
             {
-                return Err(format!(
-                    "`options` of \"{prompt}\" must be distinct, not blank and at least one"
+                return Err(tr(
+                    format!(
+                        "`options` of \"{prompt}\" must be distinct, not blank and at least one"
+                    ),
+                    format!(
+                        "\"{prompt}\"의 `options`는 하나 이상이어야 하며, 비거나 겹칠 수 없습니다"
+                    ),
                 ));
             }
             match kind {
@@ -189,7 +196,10 @@ fn field(written: WrittenField) -> Result<Field, String> {
             }
         }
         Kind::Text | Kind::Confirm if !options.is_empty() => {
-            return Err(format!("\"{prompt}\" takes no `options`"));
+            return Err(tr(
+                format!("\"{prompt}\" takes no `options`"),
+                format!("\"{prompt}\"에는 `options`를 쓸 수 없습니다"),
+            ));
         }
         Kind::Text => Input::Text,
         Kind::Confirm => Input::Confirm,

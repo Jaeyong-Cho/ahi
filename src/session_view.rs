@@ -453,7 +453,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        let pinned = waiting
+        let pinned_item = waiting
             .first()
             .map(|(index, ..)| *index)
             .filter(|_| self.pinned);
@@ -517,7 +517,7 @@ impl Render for SessionView {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
-        if let Some(index) = pinned.filter(|_| reveal.is_none()) {
+        if let Some(index) = pinned_item.filter(|_| reveal.is_none()) {
             self.scroll.scroll_to_top_of_item(index);
         } else if self.following {
             self.scroll.scroll_to_bottom();
