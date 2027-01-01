@@ -2970,6 +2970,43 @@ fn closing_the_parent_of_a_child_that_is_reopening_refuses_what_was_sent() {
 }
 
 #[test]
+fn ahi_send_to_the_closed_child_of_a_child_that_is_only_reopening_is_refused() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "child"]}]]},
+            {"when": ["child", [{"ahi": ["start", "grand"]}]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    let grand = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(grand, |s| !s.conversation.items().is_empty() && done(s));
+    let started = |window: &Window, by| -> String {
+        let printed: serde_json::Value = serde_json::from_str(window.reply_of(by)).unwrap();
+        printed["session"].as_str().unwrap().to_owned()
+    };
+    let (of_child, of_grand) = (started(&window, parent), started(&window, child));
+    // Closing the Child closes what is below it.
+    window.client.send(Request::Close { session: child });
+    while window.sessions().count() > 1 {
+        window.next();
+    }
+    home.play(r#"[{"load_session": [{"wait": 2000}, {"fail": "boom"}]}]"#);
+    let one = home.sending(&of_child, &of_child, "one");
+
+    home.play(SLOW_LOAD);
+    let two = home.sending(&of_child, &of_grand, "two");
+
+    let said = refused(two);
+    assert!(said.contains("is closed"), "{said}");
+    assert!(refused(one).contains("boom"));
+    assert!(hello(&home).contains("\"sessions\":1,"));
+}
+
+#[test]
 fn a_child_that_was_reopening_as_the_server_stopped_stays_closed() {
     let (home, _window, [(_, from), (_, to)]) = closed_child();
     home.play(SLOW_LOAD);
