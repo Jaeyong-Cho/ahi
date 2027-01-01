@@ -28,11 +28,15 @@ _Avoid_: Host, remote
 One conversation with one **Agent** in a **Space**. It is open until the user closes it, and a closed one can be resumed.
 _Avoid_: Chat, thread, pane, tab
 
+**Clear**:
+To close a **Session** and open a new one with the same **Agent** in its place. The closed one can be resumed.
+_Avoid_: Reset, delete
+
 **Session Model**:
 The model the **Agent** uses to answer the next prompt in a **Session**.
 
 **Agent Model Defaults**:
-The confirmed model settings saved for one configured **Agent** on a **Machine**. New **Sessions**, including **Child Sessions**, use them on their first prompt. Reopened **Sessions** keep their own confirmed settings.
+The confirmed model settings saved for one configured **Agent** on a **Machine**. New **Sessions**, including **Child Sessions**, use them on their first prompt. Reopened **Sessions** keep their own confirmed settings. A **Session** opened by a **Clear** takes those of the one it replaces.
 
 **Context Usage**:
 The percentage of the model’s context window currently occupied in a **Session**.
