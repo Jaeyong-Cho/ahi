@@ -970,9 +970,18 @@ fn only_a_command_that_codex_leaves_in_progress_is_background_work() {
     let running = command_call("execute", "in_progress");
     assert!(background_after(CODEX, &running));
     assert!(!background_after("other", &running));
-    assert!(!background_after(
+    // `codex-acp` gives a command that only reads or searches, such as `tail -f`, those kinds.
+    assert!(background_after(
         CODEX,
         &command_call("read", "in_progress")
+    ));
+    assert!(background_after(
+        CODEX,
+        &command_call("search", "in_progress")
+    ));
+    assert!(!background_after(
+        CODEX,
+        &command_call("edit", "in_progress")
     ));
     // As a command of a cancelled turn, which fails before its turn ends.
     let failed = r#"{"tool_update": {"toolCallId": "1", "status": "failed"}}"#;

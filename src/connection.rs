@@ -133,7 +133,11 @@ impl Work {
         match event {
             Event::ToolCalled(call)
                 if self.codex
-                    && call.kind == ToolKind::Execute
+                    // `codex-acp` calls a command that only reads or searches by that kind.
+                    && matches!(
+                        call.kind,
+                        ToolKind::Execute | ToolKind::Read | ToolKind::Search
+                    )
                     && call.status == ToolStatus::InProgress =>
             {
                 self.commands.insert(call.id.clone());
