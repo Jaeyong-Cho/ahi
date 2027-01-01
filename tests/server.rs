@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
@@ -2265,4 +2265,31 @@ fn a_flood_of_output_reaches_a_window_as_few_screens() {
     window.type_in(id, "clear; echo still\r");
     window.until_screen(id, |screen| screen.starts_with("still\n"));
     assert_eq!(home.window().screen(id), window.screen(id));
+}
+
+#[test]
+fn a_window_that_reads_nothing_does_not_multiply_the_screens_of_the_others() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    let mut stalled = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
+    let hello = Request::Hello {
+        version: VERSION.into(),
+    };
+    writeln!(stalled, "{}", serde_json::to_string(&hello).unwrap()).unwrap();
+
+    window.type_in(id, "seq 1 1000000000\r");
+    // Long enough for the stalled one to be held back.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        window.next();
+    }
+
+    let (start, mut screens) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(1) {
+        window.next();
+        screens += 1;
+    }
+    // One a frame is about 60.
+    assert!(screens < 120, "{screens} screens in a second");
 }

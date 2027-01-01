@@ -44,6 +44,8 @@ enum Input {
     Agent(SessionId, Event),
     /// The time of the [`Waiter`] of this client is over.
     TimedOut(ClientId),
+    /// The shell of the Terminal has printed something.
+    Printed(TerminalId),
     /// The windows are to be told what the Terminal shows.
     Flush(TerminalId),
     /// The shell of the Terminal is over.
@@ -172,6 +174,8 @@ struct OpenTerminal {
     shell: Shell,
     /// The window that typed into it last, whose size it has.
     typist: Option<ClientId>,
+    /// Whether an [`Input::Flush`] of it is on its way: never more than one is.
+    flush_pending: bool,
 }
 
 /// Takes `received` until a client says stop, then saves and ends the Agents. Returns the clients,
@@ -253,7 +257,13 @@ impl Server {
                     self.cancel_question(session, question);
                 }
             }
-            Input::Flush(terminal) => self.flush(terminal),
+            Input::Printed(terminal) => self.flush_later(terminal),
+            Input::Flush(terminal) => {
+                if let Some(open) = self.terminals.get_mut(&terminal) {
+                    open.flush_pending = false;
+                }
+                self.flush(terminal);
+            }
             Input::Exited(terminal) => self.close_terminal(terminal),
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
@@ -486,7 +496,9 @@ impl Server {
         let (printed, exited) = (self.inputs.clone(), self.inputs.clone());
         let shell = Shell::spawn(
             &directory,
-            move || flush_later(printed.clone(), id),
+            move || {
+                let _ = printed.try_send(Input::Printed(id));
+            },
             move || {
                 let _ = exited.try_send(Input::Exited(id));
             },
@@ -504,7 +516,12 @@ impl Server {
         };
         self.registry.show(id, shell.screen().0);
         let typist = None;
-        self.terminals.insert(id, OpenTerminal { shell, typist });
+        let open = OpenTerminal {
+            shell,
+            typist,
+            flush_pending: false,
+        };
+        self.terminals.insert(id, open);
         let terminal = self.registry.terminal(id).expect("just opened").clone();
         self.broadcast(|window| Message::TerminalOpened {
             directory: directory.clone(),
@@ -529,7 +546,7 @@ impl Server {
         };
         let (screen, drawing) = open.shell.screen();
         if drawing {
-            return flush_later(self.inputs.clone(), id);
+            return self.flush_later(id);
         }
         let update = self.registry.show(id, screen);
         let shown = &self.registry.terminal(id).expect("it has a shell").screen;
@@ -555,8 +572,25 @@ impl Server {
             });
         }
         if held_back {
-            flush_later(self.inputs.clone(), id);
+            self.flush_later(id);
         }
+    }
+
+    /// Has the Terminal of `id` flushed in a frame, unless that is to happen already. Each flush
+    /// that asks for another would otherwise add to those that what the shell prints asks for.
+    fn flush_later(&mut self, id: TerminalId) {
+        let Some(open) = self.terminals.get_mut(&id) else {
+            return;
+        };
+        if std::mem::replace(&mut open.flush_pending, true) {
+            return;
+        }
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            smol::Timer::after(FRAME).await;
+            let _ = inputs.try_send(Input::Flush(id));
+        })
+        .detach();
     }
 
     fn close_terminal(&mut self, id: TerminalId) {
@@ -957,15 +991,6 @@ impl Server {
             }
         }
     }
-}
-
-/// Has the Server flush the Terminal of `id` in a frame.
-fn flush_later(inputs: Sender<Input>, id: TerminalId) {
-    smol::spawn(async move {
-        smol::Timer::after(FRAME).await;
-        let _ = inputs.try_send(Input::Flush(id));
-    })
-    .detach();
 }
 
 fn no_session(key: &str) -> String {
