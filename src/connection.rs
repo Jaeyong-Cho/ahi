@@ -13,7 +13,7 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
     ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionKind,
     PromptRequest, QuotaPool, QuotaStatusRequest, QuotaStatusUpdateNotification,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
@@ -51,6 +51,21 @@ const LIST_WAIT: Duration = Duration::from_secs(5);
 /// The name by which `codex-acp` says what it is. It does not give its model the instructions of
 /// an MCP server that has no tools, as that of ahi is.
 const CODEX: &str = "@agentclientprotocol/codex-acp";
+
+/// The name by which `claude-agent-acp` says what it is.
+const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
+
+/// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi start`, which the
+/// user sees (ADR 0004). Not where it cannot run that command.
+fn without_subagents(name: Option<&str>) -> Option<Meta> {
+    (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
+        let options = serde_json::json!({"disallowedTools": ["Agent", "Workflow"]});
+        Meta::from_iter([(
+            "claudeCode".into(),
+            serde_json::json!({ "options": options }),
+        )])
+    })
+}
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -960,18 +975,22 @@ async fn run(
                 .await?;
             let loads = initialized.agent_capabilities.load_session;
             let session_capabilities = initialized.agent_capabilities.session_capabilities;
+            let name = initialized
+                .agent_info
+                .as_ref()
+                .map(|info| info.name.as_str());
             // Codex gets them here instead, after the developer instructions of its user.
             let system_prompt = (session_capabilities.system_prompt.is_some()
-                && initialized
-                    .agent_info
-                    .is_some_and(|info| info.name == CODEX))
+                && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
+            let meta = without_subagents(name);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
             let (session, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {
                     let request = NewSessionRequest::new(directory)
                         .mcp_servers(servers)
-                        .system_prompt(system_prompt);
+                        .system_prompt(system_prompt)
+                        .meta(meta);
                     let offered = offered.clone();
                     let result = in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
@@ -988,7 +1007,8 @@ async fn run(
                     let id = SessionId::new(id);
                     let request = LoadSessionRequest::new(id.clone(), directory)
                         .mcp_servers(servers)
-                        .system_prompt(system_prompt);
+                        .system_prompt(system_prompt)
+                        .meta(meta);
                     let offered = offered.clone();
                     in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
