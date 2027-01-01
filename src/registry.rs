@@ -168,6 +168,11 @@ pub enum Change {
         /// Where its tab stood, for [`Space::tab_beside`].
         place: u64,
     },
+    /// The text that this window asked of the Terminal.
+    Copied {
+        terminal: TerminalId,
+        text: String,
+    },
     /// What this window asked to list for the Session.
     Conversations {
         session: SessionId,
@@ -429,6 +434,7 @@ impl Registry {
                 }
                 Change::Nothing
             }
+            Message::Copied { terminal, text } => Change::Copied { terminal, text },
             Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {

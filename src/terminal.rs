@@ -9,15 +9,17 @@ use std::thread;
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{self, Rgb};
+use alacritty_terminal::vte::ansi::{self, CursorShape, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use smol::channel::{self, Sender};
 
-use crate::screen::{Color, Row, Screen, Size, Span, style};
+use crate::screen::{
+    Color, Cursor, Modes, Mouse, Place, Report, Row, Screen, Shape, Size, Span, style,
+};
 
 /// What is typed into it and what the emulator answers with, in the order to write them.
 #[derive(Clone)]
@@ -164,6 +166,34 @@ impl Shell {
         true
     }
 
+    /// Moves the view `lines` up into the scrollback, or down when negative.
+    pub fn scroll(&self, lines: i32) {
+        lock(&self.emulator)
+            .term
+            .scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Whether it had been scrolled up.
+    pub fn scroll_to_bottom(&self) -> bool {
+        let mut emulator = lock(&self.emulator);
+        let scrolled = emulator.term.grid().display_offset() != 0;
+        emulator.term.scroll_display(Scroll::Bottom);
+        scrolled
+    }
+
+    /// The text from the cell at `from` to the one at `to`, which may be in either order.
+    pub fn text(&self, from: Place, to: Place) -> String {
+        let emulator = lock(&self.emulator);
+        let grid = emulator.term.grid();
+        let point = |place: Place| {
+            let line = place.line.min(grid.total_lines() - 1) as i32;
+            let col = usize::from(place.col).min(grid.columns() - 1);
+            Point::new(Line(line - grid.history_size() as i32), Column(col))
+        };
+        let (from, to) = (from.min(to), from.max(to));
+        emulator.term.bounds_to_string(point(from), point(to))
+    }
+
     /// What it shows now, and whether the program is still in the middle of drawing it.
     pub fn screen(&self) -> (Screen, bool) {
         self.dirty.store(false, Ordering::Release);
@@ -176,21 +206,50 @@ impl Shell {
         }
         let drawing = parser.sync_timeout().sync_timeout().is_some();
         let grid = term.grid();
+        let offset = grid.display_offset() as i32;
         let rows = (0..self.size.rows)
             .map(|line| {
-                let line = &grid[Line(i32::from(line))];
+                let line = &grid[Line(i32::from(line) - offset)];
                 row((0..usize::from(self.size.cols)).map(|col| &line[Column(col)]))
             })
             .collect();
+        let mode = *term.mode();
         let at = grid.cursor.point;
+        let line = at.line.0 + offset;
+        let shown = mode.contains(TermMode::SHOW_CURSOR) && line < i32::from(self.size.rows);
+        let shape = match term.cursor_style().shape {
+            CursorShape::Underline => Shape::Underline,
+            CursorShape::Beam => Shape::Bar,
+            CursorShape::HollowBlock => Shape::Hollow,
+            CursorShape::Block | CursorShape::Hidden => Shape::Block,
+        };
+        let wide = grid[at.line][at.column].flags.contains(Flags::WIDE_CHAR);
+        let report = [
+            (TermMode::MOUSE_MOTION, Report::Motion),
+            (TermMode::MOUSE_DRAG, Report::Drags),
+            (TermMode::MOUSE_REPORT_CLICK, Report::Clicks),
+        ]
+        .into_iter()
+        .find_map(|(flag, report)| mode.contains(flag).then_some(report));
         let screen = Screen {
             size: self.size,
             rows,
-            cursor: term
-                .mode()
-                .contains(TermMode::SHOW_CURSOR)
-                .then_some((at.line.0 as u16, at.column.0 as u16)),
-            app_cursor: term.mode().contains(TermMode::APP_CURSOR),
+            cursor: shown.then_some(Cursor {
+                row: line as u16,
+                col: at.column.0 as u16,
+                cols: if wide { 2 } else { 1 },
+                shape,
+            }),
+            top: grid.history_size() - grid.display_offset(),
+            modes: Modes {
+                app_cursor: mode.contains(TermMode::APP_CURSOR),
+                bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+                mouse: report.map(|report| Mouse {
+                    report,
+                    sgr: mode.contains(TermMode::SGR_MOUSE),
+                }),
+                wheel_arrows: mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
+            },
         };
         (screen, drawing)
     }

@@ -430,6 +430,11 @@ impl SpacesView {
                     }
                 }
             }
+            Change::Copied { terminal, text } => {
+                if let Some(view) = self.terminals.get(&terminal) {
+                    view.update(cx, |view, _| view.copied(text));
+                }
+            }
             Change::Conversations {
                 session,
                 conversations,

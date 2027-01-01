@@ -13,7 +13,7 @@ use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
 use crate::registry::{SessionId, Terminal, TerminalId};
-use crate::screen::{ScreenUpdate, Size};
+use crate::screen::{Place, ScreenUpdate, Size};
 
 /// That of this program, which each side tells the other.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -58,6 +58,18 @@ pub enum Request {
         terminal: TerminalId,
         text: String,
         size: Size,
+    },
+    /// Moves what every window is shown of the Terminal `lines` up into its scrollback, or down
+    /// when negative. An [`Request::Input`] brings it back to the bottom.
+    Scroll {
+        terminal: TerminalId,
+        lines: i32,
+    },
+    /// Comes back as [`Message::Copied`], with the text from one of these cells to the other.
+    Copy {
+        terminal: TerminalId,
+        from: Place,
+        to: Place,
     },
     /// The window now shows the Terminal at `size`, which it takes unless another window typed
     /// into it last.
@@ -187,6 +199,11 @@ pub enum Message {
     TerminalScreen {
         terminal: TerminalId,
         update: ScreenUpdate,
+    },
+    /// What a [`Request::Copy`] of this window asked for.
+    Copied {
+        terminal: TerminalId,
+        text: String,
     },
     /// Its shell is over.
     TerminalClosed {

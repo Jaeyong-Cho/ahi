@@ -17,7 +17,7 @@ use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::protocol::{PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
-use ahi::screen::{Color, Size, Span};
+use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
 use common::fake;
 
 /// A HOME whose `config.toml` lists the fake Agent, with a notifier that only writes down what it
@@ -2292,6 +2292,124 @@ fn a_window_that_reads_nothing_does_not_multiply_the_screens_of_the_others() {
     }
     // One a frame is about 60.
     assert!(screens < 120, "{screens} screens in a second");
+}
+
+#[test]
+fn a_window_scrolls_back_and_typing_returns_to_the_bottom() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    window.type_in(id, "seq 1 100\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "100"));
+
+    window.client.send(Request::Scroll {
+        terminal: id,
+        lines: 1000,
+    });
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "1"));
+    assert!(
+        window
+            .registry
+            .terminal(id)
+            .unwrap()
+            .screen
+            .cursor
+            .is_none()
+    );
+    // Another window is shown the same.
+    let shown = window.screen(id);
+    assert_eq!(home.window().screen(id), shown);
+
+    window.type_in(id, "\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "100"));
+    assert!(
+        window
+            .registry
+            .terminal(id)
+            .unwrap()
+            .screen
+            .cursor
+            .is_some()
+    );
+}
+
+#[test]
+fn the_text_between_two_cells_is_copied_as_it_was_written() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // A line that wraps once, then one of wide characters, then both scroll out of sight.
+    let long = "x".repeat(100);
+    window.type_in(id, &format!("clear; echo {long}; echo 한글 끝; seq 1 40\r"));
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "40"));
+    window.client.send(Request::Scroll {
+        terminal: id,
+        lines: 1000,
+    });
+    window.until_screen(id, |screen| screen.contains("한글 끝"));
+    let screen = &window.registry.terminal(id).unwrap().screen;
+    let at = |wanted: &str| {
+        let row = screen.rows.iter().position(|row| row.text() == wanted);
+        screen.top + row.unwrap()
+    };
+    let from = Place {
+        line: at(&"x".repeat(80)),
+        col: 0,
+    };
+    // The second column of `글`.
+    let to = Place {
+        line: at("한글 끝"),
+        col: 3,
+    };
+    // Dragged upwards.
+    window.client.send(Request::Copy {
+        terminal: id,
+        from: to,
+        to: from,
+    });
+
+    let copied = loop {
+        if let Change::Copied { text, .. } = window.next() {
+            break text;
+        }
+    };
+
+    assert_eq!(copied, format!("{long}\n한글"));
+}
+
+#[test]
+fn a_window_learns_what_the_program_asked_of_its_cursor_mouse_and_paste() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+
+    // Held on, as the shell asks for its own once it has the terminal again.
+    window.type_in(
+        id,
+        "printf '\\033[?1002h\\033[?1006h\\033[?2004h\\033[?1049h\\033[5 q한\\b\\b'; sleep 30\r",
+    );
+
+    let asked = Modes {
+        app_cursor: false,
+        bracketed_paste: true,
+        mouse: Some(Mouse {
+            report: Report::Drags,
+            sgr: true,
+        }),
+        wheel_arrows: true,
+    };
+    // Over the wide character, as a bar.
+    let cursor = |screen: &Screen| {
+        let cursor = screen.cursor?;
+        Some((cursor.col, cursor.cols, cursor.shape))
+    };
+    loop {
+        let screen = &window.registry.terminal(id).unwrap().screen;
+        if screen.modes == asked && cursor(screen) == Some((0, 2, Shape::Bar)) {
+            break;
+        }
+        window.next();
+    }
 }
 
 /// Opens a Session, has it say the id that its Agent knows it by, and closes it.
