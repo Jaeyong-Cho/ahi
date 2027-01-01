@@ -670,26 +670,43 @@ impl SpacesView {
             .w(px(240.))
             .flex_none()
             .min_h_0()
-            .overflow_y_scroll()
             .border_r_1()
             .border_color(cx.theme().border)
             .p_2()
             .gap_3()
             .children(self.machine_list(cx))
-            .children((!rows.is_empty()).then(|| {
-                v_flex()
-                    .gap_1()
-                    .child(heading(tr("Spaces", "Space")))
-                    .children(rows)
-            }))
             .child(
-                Button::new("add-space")
-                    .ghost()
-                    .small()
-                    .icon(IconName::FolderPlus)
-                    .label(tr("Add Space", "Space 추가"))
-                    .disabled(unattached)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_space(window, cx))),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(heading(tr("Spaces", "Space")))
+                            .child(
+                                Button::new("add-space")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .accessibility_label(tr("Add Space", "Space 추가"))
+                                    .tooltip(tr("Add Space", "Space 추가"))
+                                    .disabled(unattached)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_space(window, cx)
+                                    })),
+                            ),
+                    )
+                    // Only the rows scroll, so that the heading stays in view.
+                    .child(
+                        v_flex()
+                            .id("space-rows")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .children(rows),
+                    ),
             )
     }
 
@@ -751,6 +768,11 @@ impl SpacesView {
             .on_click(cx.listener(move |this, _, _, cx| this.set_machines_open(!open, cx)));
         Some(
             v_flex()
+                .id("machine-list")
+                .flex_none()
+                // Leaves the Spaces their room: a longer list scrolls by itself.
+                .max_h(relative(0.5))
+                .overflow_y_scroll()
                 .gap_1()
                 .child(heading)
                 .when(open, |list| list.children(rows)),
