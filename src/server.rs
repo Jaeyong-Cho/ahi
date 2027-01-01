@@ -336,8 +336,6 @@ impl Server {
             }
             Input::Listed(client, session, listed) => self.listed(client, session, listed),
             Input::Continued(client, command, listed) => self.continued(client, command, listed),
-            // Recorded as the prompt was taken, ahead of anything else in the queue.
-            Input::Agent(_, Event::Prompted(_)) => {}
             Input::Agent(session, Event::ClearRequested { client }) => {
                 self.set_agent_defaults(client, session, false);
             }

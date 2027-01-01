@@ -30,7 +30,9 @@ fn finish(registry: &mut Registry, id: SessionId, events: &Receiver<Event>) {
     }
 }
 
-fn prompt(registry: &Registry, id: SessionId, text: &str) {
+/// As the Server does: the prompt is recorded before anything that comes of it.
+fn prompt(registry: &mut Registry, id: SessionId, text: &str) {
+    registry.apply(id, Event::Prompted(text.into()));
     let session = registry.session(id).unwrap();
     session.connection.as_ref().unwrap().prompt(text.into());
 }
@@ -46,7 +48,7 @@ fn one_session(store: &Path, space: &Path, agent: &Agent) {
     let mut registry = load(store);
     let index = registry.add_space(space.into());
     let (id, events) = registry.open_session(index, agent);
-    prompt(&registry, id, "hi");
+    prompt(&mut registry, id, "hi");
     finish(&mut registry, id, &events);
     assert_eq!(registry.save(), Vec::<String>::new());
 }
@@ -125,7 +127,7 @@ fn a_session_goes_on_after_a_restart_without_repeating_the_replayed_history() {
     let events = registry
         .resume(id, &agent)
         .expect("a Session to go on with");
-    prompt(&registry, id, "again");
+    prompt(&mut registry, id, "again");
     finish(&mut registry, id, &events);
 
     let after = items(&registry);
@@ -158,7 +160,7 @@ fn a_resumed_session_gets_the_mcp_server_under_the_same_name() {
     let id = only(&registry);
 
     let events = registry.resume(id, &agent).unwrap();
-    prompt(&registry, id, "again");
+    prompt(&mut registry, id, "again");
     finish(&mut registry, id, &events);
 
     let items = items(&registry);
@@ -204,7 +206,7 @@ fn a_session_the_agent_no_longer_has_says_so_and_keeps_its_transcript() {
     let id = only(&registry);
 
     let events = registry.resume(id, &agent).unwrap();
-    prompt(&registry, id, "again");
+    prompt(&mut registry, id, "again");
     finish(&mut registry, id, &events);
 
     assert_eq!(items(&registry).len(), 4);

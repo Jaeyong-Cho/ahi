@@ -724,10 +724,9 @@ impl Connection {
         self.prompts.is_closed()
     }
 
-    /// Its Reply, or why there is none, arrives as events.
+    /// Its Reply, or why there is none, arrives as events. Whoever prompts records
+    /// [`Event::Prompted`] before it takes any of them, as an Agent can fail at once.
     pub fn prompt(&self, text: String) {
-        // Sent from here, so that it shows while the Agent is still starting.
-        let _ = self.events.try_send(Event::Prompted(text.clone()));
         while self.stale_cancels.try_recv().is_ok() {}
         let _ = self.prompts.try_send(Operation::Prompt(text));
     }

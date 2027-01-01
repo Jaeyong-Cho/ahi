@@ -29,7 +29,9 @@ fn until(
     }
 }
 
-fn prompt(registry: &Registry, id: SessionId, text: &str) {
+/// As the Server does: the prompt is recorded before anything that comes of it.
+fn prompt(registry: &mut Registry, id: SessionId, text: &str) {
+    registry.apply(id, Event::Prompted(text.into()));
     let session = registry.session(id).unwrap();
     session.connection.as_ref().unwrap().prompt(text.into());
 }
@@ -55,7 +57,7 @@ fn sessions_of_several_spaces_run_at_once_each_in_its_directory() {
     assert!(all(&registry, Status::Idle));
 
     for (id, _) in &sessions {
-        prompt(&registry, *id, "where");
+        prompt(&mut registry, *id, "where");
     }
     until(&mut registry, &sessions, |r| all(r, Status::Working));
     until(&mut registry, &sessions, |r| all(r, Status::Done));
@@ -85,7 +87,7 @@ fn a_session_is_named_after_its_first_prompt() {
     assert_eq!(registry.session(id).unwrap().title(), None);
 
     for text in ["\n  Fix the build  \nPlease.", "and the tests"] {
-        prompt(&registry, id, text);
+        prompt(&mut registry, id, text);
         until(&mut registry, &sessions, |r| all(r, Status::Working));
         until(&mut registry, &sessions, |r| all(r, Status::Done));
     }
