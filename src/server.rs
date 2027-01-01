@@ -409,7 +409,7 @@ impl Server {
                 let Some(directory) = self.directory_named(client, &directory) else {
                     return;
                 };
-                let space = self.registry.add_space(directory);
+                let space = self.registry.find_or_add_space(directory);
                 self.space_added(space, Some(client));
             }
             Request::NewSpace => self.new_space(client),
@@ -1000,25 +1000,21 @@ impl Server {
 
     /// Where a new tab of the Space is to start: where the tab `from` now is, else the one that
     /// choosing the Space shows, else the Space itself. `None` when there is no such Space.
-    fn start_directory(&mut self, space: SpaceId, from: Option<Tab>) -> Option<PathBuf> {
-        let space = self.registry.space(space)?;
+    fn start_directory(&mut self, id: SpaceId, from: Option<Tab>) -> Option<PathBuf> {
+        let space = self.registry.space(id)?;
         // A closed Session is still held, and is no longer a tab to follow.
         let from = from.filter(|&tab| match tab {
             Tab::Session(id) => space.sessions.iter().any(|s| s.id == id && s.open),
             Tab::Terminal(_) => space.holds(tab),
         });
-        let directory = match from.or_else(|| space.shown_tab()) {
-            Some(Tab::Session(id)) => self.registry.session(id)?.directory.clone(),
-            Some(Tab::Terminal(id)) => match space.cover(id) {
-                Some(session) => session.directory.clone(),
-                None => {
-                    // It may have moved without printing anything.
-                    self.locate(id);
-                    self.registry.terminal(id)?.directory.clone()
-                }
-            },
-            None => space.directory.clone(),
-        };
+        let tab = from.or_else(|| space.shown_tab());
+        if let Some(Tab::Terminal(id)) = tab {
+            // It may have moved without printing anything.
+            self.locate(id);
+        }
+        let space = self.registry.space(id)?;
+        let directory = tab.and_then(|tab| space.directory_of(tab));
+        let directory = directory.unwrap_or(&space.directory).to_owned();
         Some(or_home(directory))
     }
 
