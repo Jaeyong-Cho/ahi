@@ -49,6 +49,15 @@ give it to the shell or the prompt.
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
 
+In a conversation, `Ctrl+C` (Ctrl on macOS too) does the first of these that applies:
+
+1. On Linux and Windows, copies the selected text.
+2. Clears what is typed in the prompt.
+3. Cancels the turn of the Agent, as Esc does.
+4. Closes the conversation, as `/exit` does, when pressed twice within two seconds.
+
+In a terminal it goes to the shell.
+
 Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
 that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
 Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
