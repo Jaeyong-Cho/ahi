@@ -1337,7 +1337,8 @@ impl Server {
             return;
         };
         let parent = session.parent.and_then(|id| self.registry.session(id));
-        if !parent.is_some_and(|parent| parent.open) {
+        // A Parent that is only being reopened is still closed.
+        if !parent.is_some_and(|parent| parent.open && !self.starting.contains_key(&parent.id)) {
             let why = tr(
                 format!("The Session {to} is closed."),
                 format!("{to} Session은 닫혔습니다."),
