@@ -465,6 +465,19 @@ pub struct Awaited {
     pub status: Status,
     /// Its last one, as far as it is written.
     pub reply: Option<String>,
+    /// How its latest turn ended. `None` while one is open, and before the first.
+    pub outcome: Option<TurnOutcome>,
+    /// Why it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Cancelled,
 }
 
 /// How `ahi` names a [`Status`].

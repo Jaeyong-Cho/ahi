@@ -107,7 +107,8 @@ so an Agent there cannot ask you Questions with `ahi ask`.
 - `ahi start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role
   that it chooses.
 - `ahi send`: says something to another Session.
-- `ahi wait`: waits for the Sessions it started.
+- `ahi wait`: waits for the Sessions it started, and says whether each one's turn failed or was
+  cancelled.
 
 When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
