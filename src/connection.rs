@@ -56,10 +56,17 @@ const CODEX: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 
 /// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi start`, which the
-/// user sees (ADR 0004). Not where it cannot run that command.
-fn without_subagents(name: Option<&str>) -> Option<Meta> {
+/// user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Not where
+/// it cannot run that command.
+fn child_sessions_only(name: Option<&str>) -> Option<Meta> {
     (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
-        let options = serde_json::json!({"disallowedTools": ["Agent", "Workflow"]});
+        let options = serde_json::json!({
+            "disallowedTools": ["Agent", "Workflow"],
+            "settings": {"autoMode": {"allow": ["$defaults",
+                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                 this Session in ahi, which shows them every Child Session, to read and type into."
+            ]}},
+        });
         Meta::from_iter([(
             "claudeCode".into(),
             serde_json::json!({ "options": options }),
@@ -983,7 +990,7 @@ async fn run(
             let system_prompt = (session_capabilities.system_prompt.is_some()
                 && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let meta = without_subagents(name);
+            let meta = child_sessions_only(name);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
             let (session, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {

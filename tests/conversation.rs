@@ -892,10 +892,16 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 }
 
 #[test]
-fn claude_code_gets_no_subagent_tools_where_it_can_run_ahi_start() {
+fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
     // Without a Unix socket it cannot, so it keeps them.
     let meta = if cfg!(unix) {
-        serde_json::json!({"claudeCode": {"options": {"disallowedTools": ["Agent", "Workflow"]}}})
+        serde_json::json!({"claudeCode": {"options": {
+            "disallowedTools": ["Agent", "Workflow"],
+            "settings": {"autoMode": {"allow": ["$defaults",
+                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                 this Session in ahi, which shows them every Child Session, to read and type into."
+            ]}},
+        }}})
     } else {
         serde_json::Value::Null
     };
