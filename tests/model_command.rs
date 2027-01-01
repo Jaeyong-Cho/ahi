@@ -31,7 +31,7 @@ fn offered() -> Vec<Setting> {
 }
 
 fn asked(text: &str) -> ModelCommand {
-    interpret(text, Some(&offered()))
+    interpret(text, Some(&offered()), false)
 }
 
 fn apply(id: &str, value: &str) -> ModelCommand {
@@ -94,17 +94,36 @@ fn anything_else_passes_to_the_agent() {
 fn the_command_of_a_setting_the_agent_does_not_offer_passes_to_it() {
     let model_only = &offered()[..1];
     assert_eq!(
-        interpret("/effort high", Some(model_only)),
+        interpret("/effort high", Some(model_only), false),
         ModelCommand::Pass
     );
-    assert_eq!(interpret("/model", Some(&[])), ModelCommand::Pass);
+    assert_eq!(interpret("/model", Some(&[]), false), ModelCommand::Pass);
+}
+
+#[test]
+fn a_command_waits_while_an_apply_may_yet_offer_its_setting() {
+    // The apply can be of a model that has an effort, where the one in use has none.
+    let model_only = &offered()[..1];
+    assert_eq!(
+        interpret("/effort high", Some(model_only), true),
+        ModelCommand::Wait
+    );
+    // What is offered applies behind the pending one.
+    assert_eq!(
+        interpret("/model atlas", Some(model_only), true),
+        apply("model", "a")
+    );
+    assert_eq!(
+        interpret("hello", Some(model_only), true),
+        ModelCommand::Pass
+    );
 }
 
 #[test]
 fn a_command_waits_until_the_agent_has_told_its_settings() {
-    assert_eq!(interpret("/model", None), ModelCommand::Wait);
-    assert_eq!(interpret("/effort high", None), ModelCommand::Wait);
-    assert_eq!(interpret("hello", None), ModelCommand::Pass);
+    assert_eq!(interpret("/model", None, false), ModelCommand::Wait);
+    assert_eq!(interpret("/effort high", None, false), ModelCommand::Wait);
+    assert_eq!(interpret("hello", None, false), ModelCommand::Pass);
 }
 
 #[test]
