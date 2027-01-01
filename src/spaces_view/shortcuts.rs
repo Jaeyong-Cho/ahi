@@ -289,6 +289,20 @@ impl SpacesView {
         cx.notify();
     }
 
+    /// A click elsewhere is done with the overlay. What was clicked keeps the focus it takes.
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = window.focused(cx);
+        self.shortcuts.overlay = None;
+        // The click has yet to move the focus, and on a spot that takes none it never does.
+        cx.defer_in(window, move |this, window, cx| {
+            let now = window.focused(cx);
+            if now.is_none() || now == held {
+                this.focus_back(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
     fn overlay_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.shortcuts.overlay {
             Some(Overlay::List { rows, selected, .. }) => {
@@ -366,6 +380,9 @@ impl SpacesView {
                     .id("shortcut-overlay")
                     .overflow_y_scroll()
                     .occlude()
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.dismiss_overlay(window, cx)),
+                    )
                     .p_2()
                     .rounded(cx.theme().radius)
                     .border_1()
