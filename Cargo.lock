@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "ahi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-client-protocol",
  "dirs 6.0.0",
