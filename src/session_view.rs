@@ -441,6 +441,7 @@ impl SessionView {
         let prompt = session.read_only.is_none() && !self.composer.read(cx).is_empty(cx);
         let press = CtrlC {
             mac: cfg!(target_os = "macos"),
+            linux: cfg!(target_os = "linux"),
             selection: !TextSelection::selected_text(window, cx).trim().is_empty(),
             prompt,
             turn_open,
@@ -1095,6 +1096,12 @@ impl Render for SessionView {
                 this.track_focus(&self.read_only_focus)
             })
             .on_key_down(cx.listener(Self::ctrl_c))
+            // Whatever the modifiers: Ctrl may come up first.
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "c" {
+                    this.interrupt.release();
+                }
+            }))
             .capture_action(
                 cx.listener(|this, _: &IndentInline, window, cx| this.focus_permission(window, cx)),
             )

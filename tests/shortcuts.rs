@@ -255,6 +255,20 @@ fn a_held_ctrl_c_counts_once() {
 }
 
 #[test]
+fn a_ctrl_c_held_on_linux_counts_once_until_the_key_is_released() {
+    // Linux does not say that a press is a repeat.
+    let linux = CtrlC {
+        linux: true,
+        ..idle()
+    };
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    assert_eq!(interrupt.press(linux, now), Interrupted::Hint);
+    assert_eq!(interrupt.press(linux, now), Interrupted::Ignore);
+    interrupt.release();
+    assert_eq!(interrupt.press(linux, now), Interrupted::Close);
+}
+
+#[test]
 fn clearing_the_prompt_takes_back_the_first_closing_press() {
     let typing = CtrlC {
         prompt: true,

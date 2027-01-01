@@ -157,6 +157,8 @@ pub const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CtrlC {
     pub mac: bool,
+    /// Linux does not mark the repeat of a held key, so the key is down until its release.
+    pub linux: bool,
     /// Text of the window is selected.
     pub selection: bool,
     /// The prompt has text.
@@ -182,6 +184,8 @@ pub enum Interrupted {
 pub struct Interrupt {
     /// When the first closing press was.
     first: Option<Instant>,
+    /// `c` is down since a press on Linux.
+    down: bool,
 }
 
 impl Interrupt {
@@ -189,10 +193,16 @@ impl Interrupt {
         self.first = None;
     }
 
+    /// The `c` key came up.
+    pub fn release(&mut self) {
+        self.down = false;
+    }
+
     pub fn press(&mut self, key: CtrlC, now: Instant) -> Interrupted {
-        if key.held {
+        if key.held || self.down {
             return Interrupted::Ignore;
         }
+        self.down = key.linux;
         if key.selection && !key.mac {
             return Interrupted::Copy;
         }
