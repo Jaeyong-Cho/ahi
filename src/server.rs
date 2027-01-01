@@ -533,6 +533,7 @@ impl Server {
                 session,
                 conversation,
             } => self.open_conversation(client, session, &conversation),
+            Request::Clear { session } => self.clear(client, session),
             Request::Seen { session } => {
                 let shown = self.registry.session(session);
                 // A turn that is open now is yet to be seen.
@@ -703,6 +704,42 @@ impl Server {
         if self.registry.session(id).is_some_and(Session::unread) {
             self.resume(client, id);
         }
+        self.opened(client, id);
+        self.closed(closed);
+        self.prompt_for_command(client, id, prompt);
+    }
+
+    /// Has a new Session of the Agent of `current` open in place of that.
+    fn clear(&mut self, client: ClientId, current: SessionId) {
+        let Some(session) = self.registry.session(current).filter(|s| s.open) else {
+            return;
+        };
+        // Its Parent knows it by its id.
+        if session.parent.is_some() {
+            let why = tr(
+                "A Child Session cannot be cleared.",
+                "Child Session은 clear할 수 없습니다.",
+            );
+            return self.tell(client, Message::Problem(why.to_owned()));
+        }
+        let (name, terminal) = (session.agent.clone(), session.terminal);
+        // Before anything is closed for it.
+        if !session.directory.is_dir() {
+            let why = not_a_directory(&session.directory);
+            return self.tell(client, Message::Problem(why));
+        }
+        let Some(agent) = self.agent(client, &name) else {
+            return;
+        };
+        let held = self.held.remove(&current);
+        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
+        // Told last, so that no window has nothing selected in between.
+        let closed = self.registry.close(current);
+        let (id, events) = self.registry.open_like(current, &agent, model);
+        if let Some(terminal) = terminal {
+            self.registry.take_over(id, terminal);
+        }
+        self.forward(id, events);
         self.opened(client, id);
         self.closed(closed);
         self.prompt_for_command(client, id, prompt);

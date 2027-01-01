@@ -4199,3 +4199,191 @@ fn a_window_learns_the_model_settings_once_the_agent_has_started_even_when_it_ha
         s.conversation.offered_settings() == Some(&[][..])
     });
 }
+
+/// Clears the Session, and returns the one that the window is to show in its place.
+fn clear_in_place(window: &mut Window, session: SessionId) -> SessionId {
+    window.client.send(Request::Clear { session });
+    let mut opened = None;
+    loop {
+        if let Change::SessionOpened {
+            session: new,
+            yours: true,
+        } = window.next()
+        {
+            opened = Some(new);
+        }
+        if let Some(new) = opened
+            && window.registry.session(session).is_none()
+        {
+            return new;
+        }
+    }
+}
+
+/// The problem that the Server tells of next.
+fn problem(window: &mut Window) -> String {
+    loop {
+        if let Change::Problem(problem) = window.next() {
+            return problem;
+        }
+    }
+}
+
+#[test]
+fn clear_opens_an_empty_session_with_the_same_settings_in_the_tab_of_the_current_one() {
+    let home = home_with_defaults(
+        r#"["status",{"load_session":[]},"model_settings"]"#,
+        r#"[["model","a"]]"#,
+    );
+    let mut window = home.window();
+    let before = window.open_terminal(&home);
+    let current = window.open_session(&home);
+    let after = window.open_terminal(&home);
+    turn(&mut window, current, "work");
+    apply(&mut window, current, &[("model", "b"), ("effort", "High")]);
+    window.client.send(Request::Rename {
+        tab: Tab::Session(current),
+        name: "Old work".into(),
+    });
+    // Those that another Session saved since.
+    let other = window.open_session(&home);
+    window.until(other, |s| !s.conversation.settings.is_empty());
+    apply(&mut window, other, &[("model", "a"), ("effort", "Medium")]);
+    window.close(other);
+    let file = home.directory().join("agent-model-defaults.json");
+    let saved = std::fs::read(&file).unwrap();
+    let directory = window.session(current).directory.clone();
+    let mut second = home.window();
+
+    let cleared = clear_in_place(&mut window, current);
+
+    let tabs = [
+        Tab::Terminal(before),
+        Tab::Session(cleared),
+        Tab::Terminal(after),
+    ];
+    assert_eq!(window.tabs(), tabs);
+    while second.registry.session(current).is_some() {
+        second.next();
+    }
+    assert_eq!(second.tabs(), tabs);
+    assert_eq!(window.items(cleared), []);
+    assert_eq!(window.session(cleared).title(), None);
+    assert_eq!(window.session(cleared).directory, directory);
+    assert_eq!(replied(&turn(&mut window, cleared, "next")), "b/High/32K");
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    let listed = conversations(&mut window, cleared);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(!listed[0].open);
+    assert_eq!(listed[0].title.as_deref(), Some("Old work"));
+    let resumed = resume_in_place(&mut window, cleared, &listed[0].id);
+    assert_eq!(window.items(resumed)[0], user("work"));
+}
+
+#[test]
+fn clear_closes_the_children_of_the_session() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let [(parent, _), (child, _)] = parent_and_child(&mut window, &home);
+
+    let cleared = clear_in_place(&mut window, parent);
+
+    while window.registry.session(child).is_some() {
+        window.next();
+    }
+    assert_eq!(window.tabs(), [Tab::Session(cleared)]);
+}
+
+#[test]
+fn a_child_session_is_not_cleared() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let [_, (child, _)] = parent_and_child(&mut window, &home);
+
+    window.client.send(Request::Clear { session: child });
+
+    assert!(problem(&mut window).contains("Child Session"));
+    assert_eq!(window.sessions().count(), 2);
+}
+
+#[test]
+fn a_session_stays_open_when_no_new_one_can_be_opened() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let space = home.0.path().join("project");
+    std::fs::create_dir(&space).unwrap();
+    let space = window.space(&space);
+    window.client.send(Request::OpenSession {
+        space,
+        agent: "Fake".into(),
+    });
+    let session = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+
+    std::fs::remove_dir(home.0.path().join("project")).unwrap();
+    window.client.send(Request::Clear { session });
+    assert!(problem(&mut window).contains("project"));
+
+    std::fs::write(home.directory().join("config.toml"), "").unwrap();
+    window.client.send(Request::Clear { session });
+    assert!(problem(&mut window).contains("Fake"));
+
+    assert_eq!(window.sessions().count(), 1);
+    assert!(window.registry.session(session).is_some());
+}
+
+#[test]
+fn a_cleared_session_of_a_command_returns_to_its_shell() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    window.type_in(
+        terminal,
+        "mkdir sub && cd sub && claude session; echo back\r",
+    );
+    let current = window.opened_by_command();
+    answered(&mut window, current, "session");
+
+    let cleared = clear_in_place(&mut window, current);
+
+    assert_eq!(window.tabs(), [Tab::Session(cleared)]);
+    assert_eq!(window.session(cleared).directory, home.0.path().join("sub"));
+    assert!(!window.screen(terminal).lines().any(|line| line == "back"));
+    window.close(cleared);
+    window.until_line(terminal, "back");
+}
+
+#[test]
+fn a_cleared_session_keeps_its_role() {
+    let home = Home::new(&with_role(r#""--role","reviewer""#));
+    let mut window = home.window();
+    let child = child_started_with(&home, &mut window);
+    let parent = window.sessions().find(|s| s.parent.is_none()).unwrap().id;
+    // One that is resumed is no Child.
+    window.close(child);
+    window
+        .client
+        .send(Request::Conversations { session: parent });
+    let acp = loop {
+        if let Change::Conversations { conversations, .. } = window.next() {
+            break conversations[0].id.clone();
+        }
+    };
+    window.client.send(Request::Resume {
+        session: parent,
+        conversation: acp,
+    });
+    while window.registry.session(parent).is_some() {
+        window.next();
+    }
+
+    let cleared = clear_in_place(&mut window, child);
+
+    assert_eq!(
+        replied(&turn(&mut window, cleared, "again")),
+        "reviewer/ba/Medium/32K"
+    );
+}
