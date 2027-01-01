@@ -177,6 +177,13 @@ pub enum Status {
 pub struct Conversation {
     items: Vec<Item>,
     commands: Vec<Command>,
+    pub settings: Vec<crate::connection::Setting>,
+    pub setting_error: Option<String>,
+    pub context: Option<(u64, u64)>,
+    pub tokens: Option<crate::connection::Tokens>,
+    cumulative: bool,
+    pub cost: Option<String>,
+    pub quota: Vec<crate::connection::Meter>,
     /// A turn is open from its prompt until its end or failure.
     working: bool,
 }
@@ -251,6 +258,30 @@ impl Conversation {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Settings(settings) => {
+                self.settings = settings;
+                self.setting_error = None;
+            }
+            Event::SettingFailed(error) => self.setting_error = Some(error),
+            Event::Usage { context, cost } => {
+                self.context = context;
+                self.cost = cost;
+            }
+            Event::Tokens(t) => {
+                self.cumulative = t.is_some();
+                self.tokens = t;
+            }
+            Event::CallTokens(t) if !self.cumulative => {
+                if let Some(sum) = &mut self.tokens {
+                    sum.total = sum.total.saturating_add(t.total);
+                    sum.input = sum.input.zip(t.input).map(|(a, b)| a.saturating_add(b));
+                    sum.output = sum.output.zip(t.output).map(|(a, b)| a.saturating_add(b));
+                } else {
+                    self.tokens = Some(t);
+                }
+            }
+            Event::CallTokens(_) => {}
+            Event::Quota(q) => self.quota = q,
             Event::Commands(commands) => self.commands = commands,
             // The Registry's to keep.
             Event::Started(_) => {}

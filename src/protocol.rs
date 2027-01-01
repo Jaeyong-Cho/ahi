@@ -20,6 +20,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
+    Inspect {
+        session: SessionId,
+    },
+    Select {
+        session: SessionId,
+        id: String,
+        value: String,
+    },
     Hello {
         version: String,
     },

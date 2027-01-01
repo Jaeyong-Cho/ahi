@@ -15,6 +15,7 @@ use serde::Deserialize;
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
+    Status,
     /// A chunk of the Reply.
     Reply(String),
     /// A call of a tool, as ACP writes its `tool_call`.
@@ -68,6 +69,23 @@ enum Step {
     LoadSession(Vec<Step>),
 }
 
+fn models(current: &str) -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption::new(
+            "model",
+            "Model",
+            SessionConfigKind::Select(SessionConfigSelect::new(
+                current.to_owned(),
+                vec![
+                    SessionConfigSelectOption::new("a", "Atlas"),
+                    SessionConfigSelectOption::new("b", "Birch"),
+                ],
+            )),
+        )
+        .category(SessionConfigOptionCategory::Model),
+    ]
+}
+
 fn main() -> Result<()> {
     let file = std::env::args().nth(1).expect("the scenario file");
     let text = std::fs::read_to_string(&file).expect("a readable scenario file");
@@ -75,6 +93,7 @@ fn main() -> Result<()> {
 
     let directory = Arc::new(Mutex::new(PathBuf::new()));
     let servers = Arc::new(Mutex::new(String::new()));
+    let status = steps.iter().any(|s| matches!(s, Step::Status));
     let commands: Vec<AvailableCommand> = steps
         .iter()
         .filter_map(|step| match step {
@@ -104,6 +123,15 @@ fn main() -> Result<()> {
     smol::block_on(
         Agent
             .v1()
+            .on_receive_request(
+                async move |r: SetSessionConfigOptionRequest, responder, _| {
+                    let SessionConfigOptionValue::ValueId { value } = r.value else {
+                        unreachable!()
+                    };
+                    responder.respond(SetSessionConfigOptionResponse::new(models(&value.0)))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .name("fake")
             .on_receive_request(
                 async move |request: InitializeRequest, responder, _| {
@@ -132,7 +160,11 @@ fn main() -> Result<()> {
                         *system_prompt.lock().unwrap() =
                             serde_json::to_string(&request.system_prompt)?;
                         let session = format!("session-{}", std::process::id());
-                        responder.respond(NewSessionResponse::new(session.clone()))?;
+                        let mut response = NewSessionResponse::new(session.clone());
+                        if status {
+                            response = response.config_options(models("a"));
+                        }
+                        responder.respond(response)?;
                         announce(&cx, session, &commands, commands_after)
                     }
                 },
@@ -207,6 +239,24 @@ fn main() -> Result<()> {
                         });
                         for step in steps {
                             match step {
+                                Step::Status => {
+                                    update(SessionUpdate::TokenUsage(TokenUsage::new(
+                                        Usage::new(100).input_tokens(80).output_tokens(20),
+                                    )))?;
+                                    update(SessionUpdate::UsageUpdate(
+                                        UsageUpdate::new(4200, 10000).cost(Cost::new(0.03, "USD")),
+                                    ))?;
+                                    connection.send_notification(
+                                        QuotaStatusUpdateNotification::new(vec![QuotaPool::new(
+                                            "account",
+                                            vec![
+                                                QuotaMeter::new("weekly")
+                                                    .label("Weekly")
+                                                    .used_percent(61.),
+                                            ],
+                                        )]),
+                                    )?;
+                                }
                                 Step::Reply(text) => reply(text)?,
                                 Step::Tool(call) => update(SessionUpdate::ToolCall(call))?,
                                 Step::ToolUpdate(change) => {

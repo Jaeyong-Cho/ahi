@@ -193,7 +193,11 @@ impl Registry {
             registry.spaces[space].sessions.push(Session {
                 id: SessionId(registry.opened),
                 agent: record.agent,
-                conversation: Conversation::restored(session.items),
+                conversation: {
+                    let mut c = Conversation::restored(session.items);
+                    c.tokens = record.tokens;
+                    c
+                },
                 directory,
                 parent: None,
                 parent_key: record.parent,
@@ -350,6 +354,7 @@ impl Registry {
                     continue;
                 }
                 let record = Record {
+                    tokens: session.conversation.tokens.clone(),
                     directory: space.directory.clone(),
                     working_directory: Some(session.directory.clone()),
                     parent: session.parent_key.clone(),
@@ -525,7 +530,11 @@ impl Registry {
                 session.unsaved = true;
             }
             // Not stored.
-            Event::Commands(_) => {}
+            Event::Commands(_)
+            | Event::Settings(_)
+            | Event::SettingFailed(_)
+            | Event::Usage { .. }
+            | Event::Quota(_) => {}
             // That of a failed Agent is dropped, for the next prompt to start another.
             Event::Failed(_)
                 if session

@@ -887,3 +887,35 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
         assert_eq!(prompt, serde_json::Value::Null, "resumed: {resumed}");
     }
 }
+
+#[test]
+fn model_selection_and_usage_belong_to_one_session() {
+    let mut s = Session::start(r#"["status",{"reply":"ok"}]"#);
+    s.until(|c| !c.settings.is_empty());
+    assert_eq!(s.conversation.settings[0].current, "a");
+    s.connection.select("model".into(), "b".into());
+    s.until(|c| c.settings[0].current == "b");
+    for _ in 0..2 {
+        s.prompt_and_finish("hi");
+    }
+    assert_eq!(s.conversation.context, Some((4200, 10000)));
+    assert_eq!(s.conversation.tokens.unwrap().total, 200);
+    assert_eq!(s.conversation.quota[0].percent, Some(61.));
+    assert_eq!(s.conversation.cost.as_deref(), Some("0.03 USD"));
+}
+
+#[test]
+fn cumulative_usage_replaces_call_totals_and_can_be_cleared() {
+    let tokens = |total| connection::Tokens {
+        total,
+        input: None,
+        output: None,
+    };
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::CallTokens(tokens(10)));
+    conversation.apply(Event::Tokens(Some(tokens(42))));
+    conversation.apply(Event::CallTokens(tokens(20)));
+    assert_eq!(conversation.tokens.as_ref().unwrap().total, 42);
+    conversation.apply(Event::Tokens(None));
+    assert!(conversation.tokens.is_none());
+}
