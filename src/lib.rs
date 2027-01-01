@@ -10,6 +10,8 @@ pub mod guidance;
 pub mod language;
 pub mod machines;
 pub mod mcp;
+pub mod model_command;
+pub mod picks;
 pub mod protocol;
 pub mod question;
 pub mod registry;
@@ -17,6 +19,7 @@ pub mod search_path;
 pub mod server;
 pub mod store;
 pub mod update;
+pub mod usage;
 
 /// For a program that is run on Windows: no console flashes up.
 #[cfg(windows)]

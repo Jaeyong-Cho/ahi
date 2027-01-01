@@ -235,8 +235,19 @@ impl Server {
             }
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
-            Input::Agent(session, Event::DefaultsRequested { client, save }) => {
-                self.set_agent_defaults(client, session, save);
+            Input::Agent(session, Event::ClearRequested { client }) => {
+                self.set_agent_defaults(client, session, false);
+            }
+            Input::Agent(
+                session,
+                Event::Applied {
+                    client,
+                    mut failures,
+                },
+            ) => {
+                // Saved first, so that whoever sees the apply as over finds the defaults there.
+                failures.extend(self.set_agent_defaults(client, session, true));
+                self.record(session, Event::Applied { client, failures });
             }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
@@ -309,12 +320,12 @@ impl Server {
                 timeout,
             } => self.wait(client, &from, &sessions, all, Duration::from_secs(timeout)),
             Request::Inspect { session } => self.resume(client, session),
-            Request::Select { session, id, value } => {
+            Request::Apply { session, settings } => {
                 let Some(s) = self.registry.session(session) else {
                     return;
                 };
                 if let Some(connection) = &s.connection {
-                    connection.select(id, value);
+                    connection.apply(client, settings);
                 } else {
                     let why = tr(
                         "This setting is no longer available.",
@@ -323,12 +334,7 @@ impl Server {
                     self.record(session, Event::SettingFailed(why.into()));
                 }
             }
-            Request::SaveAgentDefaults { session } => {
-                self.change_agent_defaults(client, session, true)
-            }
-            Request::ClearAgentDefaults { session } => {
-                self.change_agent_defaults(client, session, false)
-            }
+            Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
@@ -368,21 +374,29 @@ impl Server {
         }
     }
 
-    /// Behind the selections that its Agent has yet to confirm, if it runs one.
-    fn change_agent_defaults(&mut self, client: ClientId, session: SessionId, save: bool) {
+    /// Behind the applies that its Agent has yet to go through, if it runs one.
+    fn clear_agent_defaults(&mut self, client: ClientId, session: SessionId) {
         let open = self.registry.session(session);
         match open.and_then(|open| open.connection.as_ref()) {
-            Some(connection) => connection.change_defaults(client, save),
-            None => self.set_agent_defaults(client, session, save),
+            Some(connection) => connection.clear_defaults(client),
+            None => {
+                self.set_agent_defaults(client, session, false);
+            }
         }
     }
 
-    fn set_agent_defaults(&mut self, client: ClientId, session: SessionId, save: bool) {
-        let Some(open) = self.registry.session(session) else {
-            return;
-        };
+    /// Saves the confirmed settings of `session` as Agent Model Defaults, or clears those, and
+    /// tells `client`. Returns what kept it from saving or clearing.
+    fn set_agent_defaults(
+        &mut self,
+        client: ClientId,
+        session: SessionId,
+        save: bool,
+    ) -> Option<String> {
+        let open = self.registry.session(session)?;
         let agent = open.agent.clone();
         let confirmed = &open.conversation.settings;
+        let mut failure = None;
         let message = if save && confirmed.is_empty() {
             tr(
                 "No confirmed model settings to save.",
@@ -391,7 +405,9 @@ impl Server {
             .to_owned()
         } else {
             let settings = save.then(|| connection::values(confirmed));
-            match self.registry.set_agent_defaults(&agent, settings) {
+            let written = self.registry.set_agent_defaults(&agent, settings);
+            let failed = written.is_err();
+            let message = match written {
                 Ok(()) if save => tr(
                     format!("Agent Model Defaults saved for {agent}."),
                     format!("{agent}의 Agent Model Defaults를 저장했습니다."),
@@ -408,7 +424,9 @@ impl Server {
                     format!("Could not clear Agent Model Defaults for {agent}. {error}"),
                     format!("{agent}의 Agent Model Defaults를 해제하지 못했습니다. {error}"),
                 ),
-            }
+            };
+            failure = failed.then(|| message.clone());
+            message
         };
         self.tell(
             client,
@@ -417,6 +435,7 @@ impl Server {
                 event: Event::DefaultsFeedback(message),
             },
         );
+        failure
     }
 
     /// Tells the windows of the new Session of `id`, which `client` asked for.

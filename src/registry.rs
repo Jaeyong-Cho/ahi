@@ -551,6 +551,12 @@ impl Registry {
         self.session(id).map(|session| session.key.as_str())
     }
 
+    pub fn take_defaults_feedback(&mut self, id: SessionId) -> Option<String> {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        let session = sessions.find(|session| session.id == id)?;
+        session.conversation.defaults_feedback.take()
+    }
+
     /// Whether the Session came to need the user with this event.
     pub fn apply(&mut self, id: SessionId, event: Event) -> bool {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
@@ -572,7 +578,10 @@ impl Registry {
             }
             // Not stored.
             Event::Commands(_)
-            | Event::DefaultsRequested { .. }
+            | Event::ClearRequested { .. }
+            | Event::Ready
+            | Event::Applying
+            | Event::Applied { .. }
             | Event::SettingFailed(_)
             | Event::DefaultsFeedback(_)
             | Event::DefaultsFailed(_)

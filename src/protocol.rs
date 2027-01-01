@@ -14,6 +14,7 @@ use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
 use crate::registry::SessionId;
+use crate::store::ModelDefaults;
 
 /// That of this program, which each side tells the other.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,13 +25,11 @@ pub enum Request {
     Inspect {
         session: SessionId,
     },
-    Select {
+    /// Brings the Session to these model settings, each an id and a value, and saves what its
+    /// Agent confirmed as Agent Model Defaults.
+    Apply {
         session: SessionId,
-        id: String,
-        value: String,
-    },
-    SaveAgentDefaults {
-        session: SessionId,
+        settings: ModelDefaults,
     },
     ClearAgentDefaults {
         session: SessionId,

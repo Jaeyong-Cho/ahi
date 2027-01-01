@@ -4,6 +4,7 @@
 mod agent_icon;
 mod composer;
 mod diagram_view;
+mod model_picker;
 mod permission_view;
 mod question_view;
 mod session_view;
@@ -221,6 +222,7 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             theme::init(cx);
             permission_view::init(cx);
+            model_picker::init(cx);
             let quit = if cfg!(target_os = "macos") {
                 "cmd-q"
             } else {
