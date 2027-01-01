@@ -72,7 +72,7 @@ once in a clone to turn the hooks on. Tickets follow the global ticket gate.
 | Every commit names its started ticket in a `Ticket: <uuid>` trailer. | `.githooks/commit-msg`. CI runs `scripts/ticket-gate.sh history`. |
 | Build in the worktree's own `target`, with `--release`. It starts with the compiled dependencies of the main checkout. Never share a target directory between checkouts: they get the binary of each other. | `.githooks/post-checkout` copies them. |
 | Merge the work branch into `develop` from the main checkout, after `scripts/test.sh` passes in its worktree. Do not run `cargo test` for the merge yourself. | `scripts/test.sh` skips the build and the tests when the branch changed only files that they do not read, such as documents. |
-| Its worktree and branch go once merged. | `.githooks/post-merge` removes a clean, merged one. |
+| Its worktree and branch go once merged. | `.githooks/post-merge` removes those of the branch just merged, when clean. It leaves every other worktree. |
 
 ### Release
 
