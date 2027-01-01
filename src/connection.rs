@@ -32,6 +32,7 @@ use crate::conversation::{
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
 use crate::mcp;
+use crate::protocol::Letter;
 use crate::question::Question;
 use crate::store::AcpSession;
 
@@ -422,7 +423,8 @@ async fn run(
                     return Ok(());
                 };
                 // The first prompt may be here before the commands it names one of.
-                if std::mem::take(&mut first) && text.starts_with('/') && lists.is_empty() {
+                let names_command = Letter::split(&text).1.starts_with('/');
+                if std::mem::take(&mut first) && names_command && lists.is_empty() {
                     let list = async { lists.recv().await.ok() };
                     let late = async {
                         smol::Timer::after(LIST_WAIT).await;
@@ -493,14 +495,16 @@ fn name_skills(commands: &mut [Command]) -> HashMap<String, String> {
     skills
 }
 
-/// The prompt `text` as the Agent takes it: one that runs a skill starts with its own name.
+/// The prompt `text` as the Agent takes it: one that runs a skill, or delivers a letter that
+/// does, names it by its own name.
 fn as_sent(text: String, skills: &HashMap<String, String>) -> String {
-    let Some(rest) = text.strip_prefix('/') else {
+    let (head, body, tail) = Letter::split(&text);
+    let Some(rest) = body.strip_prefix('/') else {
         return text;
     };
     let (name, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
     match skills.get(name) {
-        Some(sent) => format!("{sent}{rest}"),
+        Some(sent) => format!("{head}{sent}{rest}{tail}"),
         None => text,
     }
 }

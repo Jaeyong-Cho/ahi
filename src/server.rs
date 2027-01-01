@@ -560,16 +560,11 @@ impl Server {
         self.record(session, Event::QuestionClosed { id, outcome });
     }
 
-    /// The prompt that delivers `letter`, which tells the Agent who says it.
+    /// The prompt that delivers `letter`.
     fn wrapped(&self, letter: &Letter) -> String {
-        let Letter { from, text } = letter;
-        let sender = self.registry.keyed(from);
+        let sender = self.registry.keyed(&letter.from);
         let title = sender.and_then(|session| session.title()).unwrap_or("");
-        // Neither may end the attribute or the element early.
-        let inside = |part: &str| part.replace("</ahi", "<\\/ahi");
-        let title = inside(&title.replace('"', "'").replace(['\n', '\r'], " "));
-        let text = inside(text);
-        format!("<ahi from=\"{from} {title}\">{text}</ahi>")
+        letter.wrapped(title)
     }
 
     /// Starts a turn of `id` with the oldest letter for it.

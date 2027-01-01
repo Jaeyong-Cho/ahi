@@ -793,6 +793,22 @@ fn a_first_prompt_sent_before_the_commands_still_runs_its_skill() {
 }
 
 #[test]
+fn a_first_prompt_from_another_session_sent_before_the_commands_still_runs_its_skill() {
+    let scenario = format!(r#"[{CODEX_COMMANDS}, {{"commands_after": 300}}, "prompt"]"#);
+    let mut session = Session::start(&scenario);
+
+    session.prompt_and_finish(r#"<ahi from="7 one">/commit</ahi>"#);
+
+    assert_eq!(
+        session.conversation.items(),
+        [
+            user(r#"<ahi from="7 one">/commit</ahi>"#),
+            reply(r#"<ahi from="7 one">$commit</ahi>"#, true),
+        ]
+    );
+}
+
+#[test]
 fn a_resumed_session_runs_a_skill_of_its_first_prompt() {
     for delay in [0, 300] {
         let dir = tempfile::tempdir().unwrap();
