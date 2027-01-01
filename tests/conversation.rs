@@ -285,6 +285,7 @@ fn a_command_that_does_not_exist_is_an_error() {
         args: Vec::new(),
         setup: None,
         login: None,
+        icon: Default::default(),
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -383,6 +384,7 @@ fn an_agent_that_does_not_start_says_how_to_set_it_up() {
         args: Vec::new(),
         setup: Some(Hint::Same("install it".into())),
         login: None,
+        icon: Default::default(),
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -400,6 +402,7 @@ fn an_agent_without_hints_is_guided_by_its_name_and_command() {
         args: Vec::new(),
         setup: None,
         login: None,
+        icon: Default::default(),
     };
     let text = |need| {
         Guidance {
@@ -466,6 +469,7 @@ mod process {
             args: vec!["-c".into(), "echo no such package >&2; exit 2".into()],
             setup: None,
             login: None,
+            icon: Default::default(),
         };
         let mut session = Session::of(agent, tempfile::tempdir().unwrap());
 
@@ -926,15 +930,18 @@ fn changing_model_refreshes_dependent_choices_before_the_next_prompt() {
     let mut s = Session::start(r#"["status","model"]"#);
     s.until(|c| !c.settings.is_empty());
     assert_eq!(s.conversation.settings.len(), 1);
-    s.connection.select("model".into(), "b".into());
+    s.connection.apply(0, vec![("model".into(), "b".into())]);
     s.prompt_and_finish("hi");
     assert!(s.conversation.items().contains(&reply("b", true)));
     let settings = &s.conversation.settings;
     assert_eq!(settings[1].current, "Medium");
+    let efforts = settings.iter().filter(|o| o.effort).map(|o| &o.id);
+    assert_eq!(efforts.collect::<Vec<_>>(), ["effort"]);
     assert!(settings.iter().any(|o| o.id == "context_window_size"
         && o.current == "32K"
         && o.choices.iter().any(|(v, _)| v == "64K")));
-    s.connection.select("effort".into(), "High".into());
+    s.connection
+        .apply(0, vec![("effort".into(), "High".into())]);
     s.until(|c| c.setting_error.is_some());
     assert_eq!(s.conversation.settings[1].current, "Medium");
 }
@@ -968,7 +975,7 @@ fn model_selection_and_usage_belong_to_one_session() {
     let mut s = Session::start(r#"["status",{"reply":"ok"}]"#);
     s.until(|c| !c.settings.is_empty());
     assert_eq!(s.conversation.settings[0].current, "a");
-    s.connection.select("model".into(), "b".into());
+    s.connection.apply(0, vec![("model".into(), "b".into())]);
     s.until(|c| c.settings[0].current == "b");
     for _ in 0..2 {
         s.prompt_and_finish("hi");
