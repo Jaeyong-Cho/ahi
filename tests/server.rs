@@ -2830,7 +2830,7 @@ fn a_child_whose_agent_cannot_start_again_stays_closed_and_ahi_send_says_why() {
 
 #[test]
 fn closing_the_parent_of_a_child_that_is_reopening_refuses_what_was_sent() {
-    let (home, mut window, [(parent, from), (_, to)]) = closed_child();
+    let (home, window, [(parent, from), (_, to)]) = closed_child();
     home.play(SLOW_LOAD);
     let sent = home.sending(&from, &to, "more");
 
@@ -2846,10 +2846,11 @@ fn closing_the_parent_of_a_child_that_is_reopening_refuses_what_was_sent() {
 fn a_child_that_was_reopening_as_the_server_stopped_stays_closed() {
     let (home, _window, [(_, from), (_, to)]) = closed_child();
     home.play(SLOW_LOAD);
-    let _sent = home.sending(&from, &to, "more");
+    let sent = home.sending(&from, &to, "more");
 
     home.stop();
 
+    assert!(!over(sent).status.success());
     assert_eq!(home.window().sessions().count(), 1);
 }
 
