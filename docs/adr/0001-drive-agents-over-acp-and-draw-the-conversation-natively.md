@@ -7,7 +7,7 @@ Reading an agent's long text answers in a terminal is tiring, and showing visual
 - **A window beside the terminal** that agents send visuals to over MCP: no change to how agents run, but the same answer would appear twice, once in the TUI and once in the window.
 - **A terminal emulator that inserts visuals into the TUI's output**: the TUI redraws its screen, so inserted visuals break.
 - **The Claude Agent SDK directly**: the most control over Claude Code, but it works only for Claude and needs a TypeScript or Python sidecar. ACP covers Claude Code, Codex, Gemini CLI, OpenCode and others.
-- **Plain terminal panes as in herdr-desktop**: left out of the first version. Shell work stays in the user's terminal.
+- **Plain terminal panes as in herdr-desktop**: left out of the first version. Shell work stays in the user's terminal. Replaced by [ADR 0006](0006-a-command-in-a-terminal-opens-a-session.md).
 
 ## Consequences
 

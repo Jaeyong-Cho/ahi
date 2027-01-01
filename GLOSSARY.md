@@ -16,12 +16,16 @@ _Avoid_: daemon, backend
 A project directory on the computer of its **Server**, taken together with its **Sessions**.
 _Avoid_: Workspace, project, folder
 
+**Terminal**:
+A shell in a **Space** that the **Server** runs and the window shows as a tab. A **Session** that the user starts by a command in it takes its place until the **Session** is closed.
+_Avoid_: Pane, console
+
 **Machine**:
 A computer whose Server the window can attach to: this computer, or one reached over SSH.
 _Avoid_: Host, remote
 
 **Session**:
-One conversation with one **Agent** in a **Space**.
+One conversation with one **Agent** in a **Space**. It is open until the user closes it, and a closed one can be resumed.
 _Avoid_: Chat, thread, pane, tab
 
 **Session Model**:
@@ -51,7 +55,7 @@ What an **Agent** lists as runnable by a prompt that starts with `/` and its nam
 _Avoid_: slash command, action
 
 **Status**:
-Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), or done (the **Agent** finished its turn).
+Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), done (the **Agent** finished its turn and the user has not seen it), or idle (the user has).
 _Avoid_: State, activity
 
 **Reply**:
