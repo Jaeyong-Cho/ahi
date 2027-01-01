@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ahi::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
-use ahi::block::mockup::{self, Button, Item, Mockup, Node as Part, Tone};
+use ahi::block::mockup::{self, Button, Item, Mockup, Node as Part, Tab, Tone};
 use ahi::block::{Block, blocks, unreadable_mockups};
 
 /// Every character is a fixed share of the size wide, Hangul twice that of the rest.
@@ -593,6 +593,87 @@ fn a_mockup_has_the_nodes_of_its_json() {
             ],
         }
     );
+}
+
+#[test]
+fn a_mockup_has_windows_tabs_and_controls() {
+    let mockup = read(
+        r#"{"type": "window", "title": "Settings", "width": 420, "children": [
+            {"type": "tabs", "children": [
+                {"label": "General", "children": [{"type": "separator"}]},
+                {"label": "Agents", "active": true, "children": [
+                    {"type": "input", "label": "Name", "value": "ahi", "placeholder": "a name"},
+                    {"type": "select", "label": "Theme", "value": "Dark"},
+                    {"type": "checkbox", "label": "Sound", "checked": true},
+                    {"type": "radio", "label": "Never"},
+                    {"type": "switch", "label": "Update", "checked": true}
+                ]}
+            ]}
+        ]}"#,
+    );
+    let controls = vec![
+        Part::Input {
+            label: "Name".into(),
+            value: "ahi".into(),
+            placeholder: "a name".into(),
+        },
+        Part::Select {
+            label: "Theme".into(),
+            value: "Dark".into(),
+        },
+        Part::Checkbox {
+            label: "Sound".into(),
+            checked: true,
+        },
+        Part::Radio {
+            label: "Never".into(),
+            checked: false,
+        },
+        Part::Switch {
+            label: "Update".into(),
+            checked: true,
+        },
+    ];
+    assert_eq!(
+        mockup,
+        Part::Window {
+            title: "Settings".into(),
+            width: Some(420.),
+            children: vec![Part::Tabs {
+                selected: 1,
+                tabs: vec![
+                    Tab {
+                        label: "General".into(),
+                        children: vec![Part::Separator],
+                    },
+                    Tab {
+                        label: "Agents".into(),
+                        children: controls,
+                    },
+                ],
+            }],
+        }
+    );
+}
+
+#[test]
+fn the_first_tab_is_selected_unless_another_is_active() {
+    for (json, expected) in [
+        (r#"[{"label": "a"}, {"label": "b"}]"#, 0),
+        (r#"[{"label": "a"}, {"label": "b", "active": "yes"}]"#, 0),
+        (
+            r#"[{"label": "a"}, {"label": "b", "active": true}, {"active": true}]"#,
+            1,
+        ),
+        ("[]", 0),
+    ] {
+        let Part::Tabs { selected, .. } =
+            read(&format!(r#"{{"type": "tabs", "children": {json}}}"#))
+        else {
+            panic!("no tabs: {json}");
+        };
+        assert_eq!(selected, expected, "{json}");
+    }
 }
 
 #[test]

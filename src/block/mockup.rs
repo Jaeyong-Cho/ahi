@@ -22,9 +22,41 @@ pub enum Node {
         width: Option<f32>,
         children: Vec<Node>,
     },
+    Window {
+        title: String,
+        width: Option<f32>,
+        children: Vec<Node>,
+    },
+    Tabs {
+        tabs: Vec<Tab>,
+        /// The tab that shows: the first `active` one, or else the first.
+        selected: usize,
+    },
     Separator,
     Tree(Vec<Item>),
     Button(Button),
+    Input {
+        label: String,
+        value: String,
+        /// Shows while there is no value.
+        placeholder: String,
+    },
+    Select {
+        label: String,
+        value: String,
+    },
+    Checkbox {
+        label: String,
+        checked: bool,
+    },
+    Radio {
+        label: String,
+        checked: bool,
+    },
+    Switch {
+        label: String,
+        checked: bool,
+    },
     Text {
         text: String,
         tone: Option<Tone>,
@@ -62,6 +94,12 @@ pub struct Item {
     pub children: Vec<Item>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub label: String,
+    pub children: Vec<Node>,
+}
+
 /// A color, named by what it means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -93,6 +131,7 @@ fn node(object: &Map<String, Value>) -> Node {
     let children = || each(object, "children", node);
     let text = |key| string(object, key).unwrap_or_default();
     let tone = tone(object);
+    let checked = flag(object, "checked").unwrap_or(false);
     match object.get("type").and_then(Value::as_str) {
         Some("row") => Node::Row {
             width,
@@ -106,9 +145,49 @@ fn node(object: &Map<String, Value>) -> Node {
             width,
             children: children(),
         },
+        Some("window") => Node::Window {
+            title: text("title"),
+            width,
+            children: children(),
+        },
+        Some("tabs") => {
+            let tabs = each(object, "children", |tab| {
+                let active = flag(tab, "active").unwrap_or(false);
+                let tab = Tab {
+                    label: string(tab, "label").unwrap_or_default(),
+                    children: each(tab, "children", node),
+                };
+                (active, tab)
+            });
+            Node::Tabs {
+                selected: tabs.iter().position(|(active, _)| *active).unwrap_or(0),
+                tabs: tabs.into_iter().map(|(_, tab)| tab).collect(),
+            }
+        }
         Some("separator") => Node::Separator,
         Some("tree") => Node::Tree(each(object, "children", item)),
         Some("button") => Node::Button(button(object)),
+        Some("input") => Node::Input {
+            label: text("label"),
+            value: text("value"),
+            placeholder: text("placeholder"),
+        },
+        Some("select") => Node::Select {
+            label: text("label"),
+            value: text("value"),
+        },
+        Some("checkbox") => Node::Checkbox {
+            label: text("label"),
+            checked,
+        },
+        Some("radio") => Node::Radio {
+            label: text("label"),
+            checked,
+        },
+        Some("switch") => Node::Switch {
+            label: text("label"),
+            checked,
+        },
         Some("text") => Node::Text {
             text: text("text"),
             tone,
@@ -140,7 +219,7 @@ fn item(object: &Map<String, Value>) -> Item {
         status: string(object, "status"),
         tone: tone(object),
         actions: each(object, "actions", button),
-        open: object.get("open").and_then(Value::as_bool).unwrap_or(true),
+        open: flag(object, "open").unwrap_or(true),
         children: each(object, "children", item),
     }
 }
@@ -158,6 +237,10 @@ fn each<T>(object: &Map<String, Value>, key: &str, read: fn(&Map<String, Value>)
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
     object.get(key)?.as_str().map(str::to_string)
+}
+
+fn flag(object: &Map<String, Value>, key: &str) -> Option<bool> {
+    object.get(key)?.as_bool()
 }
 
 fn tone(object: &Map<String, Value>) -> Option<Tone> {

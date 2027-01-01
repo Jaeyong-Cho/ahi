@@ -1,6 +1,6 @@
 //! The Mockups of a Reply on screen: a placeholder while one is written, then the nodes of
 //! `ahi::block::mockup` with the components of ahi, or the source with a warning. Only its trees
-//! can be used.
+//! can be used: the other controls are their looks alone.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +11,13 @@ use ahi::block::mockup::{self, Button as Look, Item, Mockup, Node, Tone};
 use ahi::language::tr;
 use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
+    radio::Radio,
+    switch::Switch,
+    tab::Tab,
     text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast},
     v_flex,
 };
@@ -155,7 +159,10 @@ impl Drawn<'_> {
     /// sideways.
     fn whole(&self, root: &Node) -> impl IntoElement {
         let width = match root {
-            Node::Row { width, .. } | Node::Col { width, .. } | Node::Box { width, .. } => *width,
+            Node::Row { width, .. }
+            | Node::Col { width, .. }
+            | Node::Box { width, .. }
+            | Node::Window { width, .. } => *width,
             _ => None,
         };
         let mut scroll = div()
@@ -211,6 +218,96 @@ impl Drawn<'_> {
             Node::Tree(items) => sized(v_flex(), None, in_row, false)
                 .children(self.items(items, path))
                 .into_any_element(),
+            Node::Window {
+                title,
+                width,
+                children,
+            } => sized(v_flex(), *width, in_row, wraps(node))
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .children(self.children(children, path, false)),
+                )
+                .into_any_element(),
+            Node::Tabs { tabs, selected } => {
+                let bar = h_flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(tabs.iter().enumerate().map(|(index, tab)| {
+                        let look = Tab::new()
+                            .label(tab.label.clone())
+                            .underline()
+                            .selected(index == *selected);
+                        // Tabs of one id would share their state.
+                        div()
+                            .id(SharedString::from(format!("{}-{index}", self.id(path))))
+                            .child(inert(look))
+                    }));
+                path.push(*selected);
+                let shown = tabs.get(*selected).map(|tab| {
+                    self.children(&tab.children, path, false)
+                        .collect::<Vec<_>>()
+                });
+                path.pop();
+                sized(v_flex().gap_2(), None, in_row, wraps(node))
+                    .child(bar)
+                    .children(shown.into_iter().flatten())
+                    .into_any_element()
+            }
+            Node::Input {
+                label,
+                value,
+                placeholder,
+            } => {
+                let text = match value.is_empty() {
+                    true => div()
+                        .text_color(theme.muted_foreground)
+                        .child(placeholder.clone()),
+                    false => div().child(value.clone()),
+                };
+                self.field(label, text, None, in_row)
+            }
+            Node::Select { label, value } => {
+                let chevron = Icon::new(IconName::ChevronDown).text_color(theme.muted_foreground);
+                self.field(label, div().child(value.clone()), Some(chevron), in_row)
+            }
+            Node::Checkbox { label, checked } => {
+                let look = Checkbox::new(SharedString::from(self.id(path)))
+                    .label(label.clone())
+                    .checked(*checked)
+                    .tab_stop(false);
+                worded(inert(look), label, in_row)
+            }
+            Node::Radio { label, checked } => {
+                let look = Radio::new(SharedString::from(self.id(path)))
+                    .label(label.clone())
+                    .checked(*checked)
+                    .tab_stop(false);
+                worded(inert(look), label, in_row)
+            }
+            Node::Switch { label, checked } => {
+                let look = Switch::new(SharedString::from(self.id(path)))
+                    .label(label.clone())
+                    .checked(*checked)
+                    .tab_stop(false);
+                worded(inert(look), label, in_row)
+            }
             Node::Separator => div()
                 .flex_none()
                 .bg(theme.border)
@@ -221,21 +318,10 @@ impl Drawn<'_> {
                 .into_any_element(),
             Node::Button(look) => leaf(self.button(look, self.id(path)).small()),
             Node::Text { text, tone } => {
-                // Alone in its line of a column a text can always wrap. A short one beside
-                // others keeps its width.
-                let shrinks = !in_row || is_long(text);
-                h_flex()
-                    .when(in_row, |this| match shrinks {
-                        true => this.min_w_0(),
-                        false => this.flex_none(),
-                    })
-                    .child(
-                        div()
-                            .when(shrinks, |this| this.min_w_0())
-                            .when_some(self.color(*tone), |this, color| this.text_color(color))
-                            .child(text.clone()),
-                    )
-                    .into_any_element()
+                let look = div()
+                    .when_some(self.color(*tone), |this, color| this.text_color(color))
+                    .child(text.clone());
+                worded(look, text, in_row)
             }
             Node::Badge { label, tone } => {
                 let color = self.color(*tone);
@@ -379,6 +465,29 @@ impl Drawn<'_> {
             .into_any_element()
     }
 
+    /// The look of a text field or a select: a `label` over a box that holds `text`.
+    fn field(&self, label: &str, text: Div, end: Option<Icon>, in_row: bool) -> AnyElement {
+        let theme = self.cx.theme();
+        let field = h_flex()
+            .h_8()
+            .px_3()
+            .gap_2()
+            .justify_between()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.input_background())
+            .text_sm()
+            .child(text.min_w_0().truncate())
+            .children(end);
+        sized(v_flex().gap_1(), None, in_row, true)
+            .when(!label.is_empty(), |this| {
+                this.child(div().text_sm().child(label.to_string()))
+            })
+            .child(field)
+            .into_any_element()
+    }
+
     /// The look of a button: nothing happens on a click.
     fn button(&self, look: &Look, id: String) -> Button {
         let button = Button::new(SharedString::from(id));
@@ -415,7 +524,13 @@ impl Drawn<'_> {
 fn is_area(node: &Node) -> bool {
     matches!(
         node,
-        Node::Row { .. } | Node::Col { .. } | Node::Box { .. } | Node::Tree(_) | Node::Unknown(_)
+        Node::Row { .. }
+            | Node::Col { .. }
+            | Node::Box { .. }
+            | Node::Window { .. }
+            | Node::Tabs { .. }
+            | Node::Tree(_)
+            | Node::Unknown(_)
     )
 }
 
@@ -423,10 +538,25 @@ fn is_long(text: &str) -> bool {
     text.chars().count() > SHORT
 }
 
-/// Whether `node` holds a long text, and so may be narrower than what it shows.
+/// Whether `node` holds a long text, in a field too, and so may be narrower than what it shows.
 fn wraps(node: &Node) -> bool {
     match node {
-        Node::Text { text, .. } => is_long(text),
+        Node::Text { text, .. }
+        | Node::Checkbox { label: text, .. }
+        | Node::Radio { label: text, .. }
+        | Node::Switch { label: text, .. } => is_long(text),
+        Node::Input {
+            label,
+            value,
+            placeholder,
+        } => [label, value, placeholder].iter().any(|text| is_long(text)),
+        Node::Select { label, value } => is_long(label) || is_long(value),
+        Node::Window {
+            title, children, ..
+        } => is_long(title) || children.iter().any(wraps),
+        Node::Tabs { tabs, selected } => tabs
+            .get(*selected)
+            .is_some_and(|tab| tab.children.iter().any(wraps)),
         Node::Row { children, .. }
         | Node::Col { children, .. }
         | Node::Box { children, .. }
@@ -444,6 +574,28 @@ fn sized(area: Div, width: Option<f32>, in_row: bool, wraps: bool) -> Div {
             this.flex_1().when(wraps, |this| this.min_w(px(120.)))
         }),
     }
+}
+
+/// A `look` with the words `text`. Alone in its line of a column it can always wrap. A short one
+/// beside others keeps its width.
+fn worded(look: impl IntoElement, text: &str, in_row: bool) -> AnyElement {
+    let shrinks = !in_row || is_long(text);
+    h_flex()
+        .when(in_row, |this| match shrinks {
+            true => this.min_w_0(),
+            false => this.flex_none(),
+        })
+        .child(div().when(shrinks, |this| this.min_w_0()).child(look))
+        .into_any_element()
+}
+
+/// A control that the mouse cannot reach, so that it neither changes nor takes the focus. The
+/// wheel goes through it.
+fn inert(look: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .child(look)
+        .child(div().absolute().inset_0().block_mouse_except_scroll())
 }
 
 /// A node that is as wide as what it shows, in a column too.
