@@ -928,7 +928,7 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
     let home = Home::new(
         r#"[
             {"when": ["go", [{"ahi": ["start", "count\nthe files"]}]]},
-            {"when": ["count\nthe files", ["cwd"]]},
+            {"when": ["count\nthe files", [{"await_file": "shown"}, "cwd"]]},
             {"when": ["more", [{"reply": "yes"}]]}
         ]"#,
     );
@@ -942,7 +942,7 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
     window.prompt(parent, "go");
 
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
 
@@ -1007,7 +1007,7 @@ fn children_of_children_are_restored_as_the_same_tree() {
             {"load_session": []},
             {"when": ["go", [{"ahi": ["start", "child", "--title", "Child", "--directory", "work"]}]]},
             {"when": ["child", ["cwd", {"ahi": ["start", "grandchild"]}]]},
-            {"when": ["grandchild", ["cwd"]]},
+            {"when": ["grandchild", [{"await_file": "shown"}, "cwd"]]},
             {"when": ["other", []]}
         ]"#,
     );
@@ -1023,7 +1023,7 @@ fn children_of_children_are_restored_as_the_same_tree() {
     window.prompt(other, "other");
     let grandchild = window.child();
     // Which keeps the Child above it open too.
-    window.show(Some(grandchild));
+    window.hold_open(&home, grandchild);
     window.until(grandchild, |s| s.conversation.items().len() == 2 && done(s));
 
     let shown = [(0, "go"), (1, "Child"), (2, "grandchild"), (0, "other")];
@@ -1128,7 +1128,7 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     let home = home_with_defaults(
         r#"["status",{"load_session":[]},
             {"when":["go",[{"ahi":["start","task","--model","b","--effort","High"]}]]},
-            "model_settings"]"#,
+            {"await_file": "shown"}, "model_settings"]"#,
         defaults,
     );
     let file = home.directory().join("agent-model-defaults.json");
@@ -1138,7 +1138,7 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     window.prompt(parent, "go");
 
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     window.until(child, |s| done(s) && s.conversation.items().len() == 2);
 
     assert_eq!(window.reply_of(child), "b/High/128K");
@@ -1253,7 +1253,7 @@ fn child_started_with(home: &Home, window: &mut Window) -> SessionId {
     let parent = window.open_session(home);
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(home, child);
     window.until(child, |s| done(s) && s.conversation.items().len() == 2);
     window.until(parent, done);
     child
@@ -1275,7 +1275,7 @@ fn with_role(options: &str) -> String {
     format!(
         r#"["status","roles",{{"load_session":[]}},
             {{"when":["go",[{{"ahi":["start","task",{options}]}}]]}},
-            "role","model_settings"]"#
+            {{"await_file": "shown"}},"role","model_settings"]"#
     )
 }
 
@@ -1512,7 +1512,7 @@ fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2
     let parent = window.open_session(home);
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     window.until(child, |s| !s.conversation.items().is_empty() && done(s));
     let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
@@ -1523,12 +1523,16 @@ fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2
     [(parent, parent_key.clone()), (child, child_key)]
 }
 
-/// Starts the Child of [`parent_and_child`].
-const START: &str = r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}"#;
+/// Starts the Child of [`parent_and_child`], whose turn is [`HELD`].
+const START: &str =
+    r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}, {"await_file": "shown"}"#;
+
+/// Keeps a turn from ending, and so a Child from closing, until [`Window::hold_open`].
+const HELD: &str = r#"{"await_file": "shown"}"#;
 
 #[test]
 fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
-    let home = Home::new(&format!("[{START}]"));
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}]"#);
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "hello");
@@ -1610,7 +1614,7 @@ fn ahi_send_to_a_busy_session_is_queued_for_the_turns_after() {
 
 #[test]
 fn a_skill_sent_by_ahi_send_reaches_the_agent_by_its_own_name() {
-    let home = Home::new(&format!("[{START}]"));
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}]"#);
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "hello");
@@ -1619,11 +1623,11 @@ fn a_skill_sent_by_ahi_send_reaches_the_agent_by_its_own_name() {
     home.play(
         r#"[{"commands": [["$commit", "Commit"]]},
             {"when": ["busy", [{"wait": 1000}]]},
-            "prompt"]"#,
+            {"await_file": "shown"}, "prompt"]"#,
     );
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
     let printed: serde_json::Value = match &window.items(parent)[2] {
@@ -1680,7 +1684,7 @@ fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
 #[test]
 fn a_title_or_text_does_not_break_the_wrapper_of_what_is_sent() {
     let home = Home::new(
-        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}]"#,
+        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}, {"await_file": "shown"}]"#,
     );
     let mut window = home.window();
     let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
@@ -1746,14 +1750,14 @@ fn ahi_wait_tells_no_reply_of_an_earlier_turn() {
         r#"[
             {"when": ["go", [{"ahi": ["start", "fast"]}, {"ahi": ["wait"]}]]},
             {"when": ["again", [{"ahi": ["wait"]}]]},
-            {"when": ["fast", [{"reply": "quick"}]]}
+            {"when": ["fast", [{"await_file": "shown"}, {"reply": "quick"}]]}
         ]"#,
     );
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     // A turn that says nothing.
     window.prompt(child, "silent");
@@ -1898,13 +1902,14 @@ fn a_child_closes_once_its_turn_is_over_however_it_ends_and_can_be_resumed() {
 
 #[test]
 fn a_child_that_any_window_shows_stays_open_until_none_does() {
-    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "work"]}]]}]"#);
+    let home =
+        Home::new(r#"[{"when": ["go", [{"ahi": ["start", "work"]}]]}, {"await_file": "shown"}]"#);
     let mut window = home.window();
     let mut second = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     assert_eq!(second.child(), parent);
     assert_eq!(second.child(), child);
     second.show(Some(child));
@@ -2183,7 +2188,7 @@ fn a_child_with_a_shell_in_the_background_takes_a_prompt_and_what_is_sent_at_onc
 #[test]
 fn the_background_work_of_a_child_ends_with_its_agent() {
     let home = Home::new(&claude_with_a_shell_in_the_background(
-        r#"{"wait": 1000}, {"exit": 0}"#,
+        r#"{"await_file": "shown"}, {"wait": 1000}, {"exit": 0}"#,
     ));
     let mut window = home.window();
     let [_, (child, _)] = parent_and_child(&mut window, &home);
@@ -3220,10 +3225,12 @@ fn ahi_send_opens_a_closed_child_again_under_its_parent() {
     window.prompt(parent, "hello");
     window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
     // Of the Agents that start from now on: the Child.
-    home.play(r#"["status","roles",{"load_session":[]},"role","model_settings"]"#);
+    home.play(
+        r#"["status","roles",{"load_session":[]},{"await_file": "shown"},"role","model_settings"]"#,
+    );
     window.prompt(parent, "go");
     let child = window.child();
-    window.show(Some(child));
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
     let printed: serde_json::Value = match &window.items(parent)[2] {
@@ -3380,7 +3387,8 @@ fn ahi_send_to_the_closed_child_of_a_child_that_is_only_reopening_is_refused() {
     let home = Home::new(
         r#"[{"load_session": []},
             {"when": ["go", [{"ahi": ["start", "child"]}]]},
-            {"when": ["child", [{"ahi": ["start", "grand"]}]]}]"#,
+            {"when": ["child", [{"ahi": ["start", "grand"]}]]},
+            {"await_file": "shown"}]"#,
     );
     let mut window = home.window();
     let parent = window.open_session(&home);
@@ -3388,7 +3396,7 @@ fn ahi_send_to_the_closed_child_of_a_child_that_is_only_reopening_is_refused() {
     let child = window.child();
     let grand = window.child();
     // Which keeps the Child above it open too.
-    window.show(Some(grand));
+    window.hold_open(&home, grand);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
     window.until(grand, |s| !s.conversation.items().is_empty() && done(s));
@@ -3781,6 +3789,13 @@ impl Window {
     /// what was handled before.
     fn settled(&mut self, home: &Home) {
         self.space(home.0.path());
+    }
+
+    /// Shows the Child, which so stays open, and then lets its turn go on past [`HELD`].
+    fn hold_open(&mut self, home: &Home, child: SessionId) {
+        self.show(Some(child));
+        self.settled(home);
+        std::fs::write(home.0.path().join("shown"), "").unwrap();
     }
 
     /// Waits until the Session is closed, as a window no longer holds it then.

@@ -52,6 +52,8 @@ enum Step {
     Prompt,
     /// Milliseconds.
     Wait(u64),
+    /// Waits until the file is there in the home directory, which the test writes.
+    AwaitFile(String),
     /// The process dies with this status. What it has not flushed by then is lost.
     Exit(i32),
     /// The turn fails with this message, and the Agent lives on.
@@ -605,6 +607,13 @@ fn main() -> Result<()> {
                                     if smol::future::or(wait, cancel).await {
                                         reply("cancelled".into())?;
                                         return answer(responder, StopReason::Cancelled);
+                                    }
+                                }
+                                Step::AwaitFile(name) => {
+                                    let home = std::env::var_os("HOME").unwrap_or_default();
+                                    let file = PathBuf::from(home).join(name);
+                                    while !file.exists() {
+                                        smol::Timer::after(Duration::from_millis(10)).await;
                                     }
                                 }
                                 Step::AwaitCancel => {
