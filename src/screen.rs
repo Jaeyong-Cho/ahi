@@ -64,22 +64,82 @@ impl Row {
     }
 }
 
+/// Where and how the cursor shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    /// Two over a wide character.
+    pub cols: u16,
+    pub shape: Shape,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+    Hollow,
+}
+
+/// Which of what the pointer does the program asked to be told of, each with those before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Report {
+    /// Presses, releases and the wheel.
+    Clicks,
+    /// Moves with a button held.
+    Drags,
+    /// Every move.
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mouse {
+    pub report: Report,
+    /// Whether it takes the SGR form, which has no limit on the column.
+    pub sgr: bool,
+}
+
+/// What the program asked of how the window sends its input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modes {
+    /// Whether the arrow keys are to be sent as the program asked for them.
+    pub app_cursor: bool,
+    /// Whether a paste is to be marked as one.
+    pub bracketed_paste: bool,
+    /// `None` while the pointer is the window's, to select with.
+    pub mouse: Option<Mouse>,
+    /// Whether the wheel sends arrow keys: a full screen program has no scrollback.
+    pub wheel_arrows: bool,
+}
+
+/// A cell of a Terminal, its line counted from the first one that the Terminal printed, so that
+/// it stays the same as the scrollback drops the older ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Place {
+    pub line: usize,
+    pub col: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     pub size: Size,
     pub rows: Vec<Row>,
-    /// Its row and column. `None` while it is hidden.
-    pub cursor: Option<(u16, u16)>,
-    /// Whether the arrow keys are to be sent as the program asked for them.
-    pub app_cursor: bool,
+    /// `None` while it is hidden or scrolled out of sight.
+    pub cursor: Option<Cursor>,
+    /// The line of its first row, as in [`Place`].
+    pub top: usize,
+    pub modes: Modes,
 }
 
 /// What of a [`Screen`] changed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScreenUpdate {
     pub size: Size,
-    pub cursor: Option<(u16, u16)>,
-    pub app_cursor: bool,
+    pub cursor: Option<Cursor>,
+    pub top: usize,
+    pub modes: Modes,
     /// By their place.
     pub rows: Vec<(u16, Row)>,
 }
@@ -96,7 +156,8 @@ impl Screen {
         ScreenUpdate {
             size: self.size,
             cursor: self.cursor,
-            app_cursor: self.app_cursor,
+            top: self.top,
+            modes: self.modes,
             rows: (0..).zip(self.rows.iter().cloned()).collect(),
         }
     }
@@ -117,7 +178,8 @@ impl Screen {
     pub fn apply(&mut self, update: ScreenUpdate) {
         self.size = update.size;
         self.cursor = update.cursor;
-        self.app_cursor = update.app_cursor;
+        self.top = update.top;
+        self.modes = update.modes;
         self.rows
             .resize_with(usize::from(update.size.rows), Row::default);
         for (at, row) in update.rows {

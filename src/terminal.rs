@@ -9,15 +9,17 @@ use std::thread;
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{self, Rgb};
+use alacritty_terminal::vte::ansi::{self, CursorShape, Rgb};
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use smol::channel::{self, Sender};
 
-use crate::screen::{Color, Row, Screen, Size, Span, style};
+use crate::screen::{
+    Color, Cursor, Modes, Mouse, Place, Report, Row, Screen, Shape, Size, Span, style,
+};
 
 /// What is typed into it and what the emulator answers with, in the order to write them.
 #[derive(Clone)]
@@ -47,9 +49,37 @@ impl EventListener for Input {
     }
 }
 
+/// The lines of scrollback that a Terminal keeps.
+const SCROLLBACK: usize = 10_000;
+
+/// The lines that one [`Emulator::trim`] may find past [`SCROLLBACK`]. The emulator drops what is
+/// past them without a count. One read of the pty scrolls fewer as plain lines, though a long
+/// synchronized update may not: a [`Place`] from before one then points lower than it did.
+const UNTRIMMED: usize = 10_000;
+
 struct Emulator {
     term: Term<Input>,
     parser: ansi::Processor,
+    /// The lines dropped from the scrollback so far.
+    dropped: usize,
+}
+
+impl Emulator {
+    /// Drops the lines past [`SCROLLBACK`] and counts them, so that a [`Place`] keeps its line.
+    /// To be called after whatever may have scrolled.
+    fn trim(&mut self) {
+        // The alternate screen has no scrollback.
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let grid = self.term.grid_mut();
+        let over = grid.history_size().saturating_sub(SCROLLBACK);
+        if over > 0 {
+            grid.update_history(SCROLLBACK);
+            grid.update_history(SCROLLBACK + UNTRIMMED);
+            self.dropped += over;
+        }
+    }
 }
 
 /// Dropping it hangs the shell up.
@@ -122,8 +152,16 @@ impl Shell {
             }
         });
         let emulator = Arc::new(Mutex::new(Emulator {
-            term: Term::new(Config::default(), &Cells(size), input.clone()),
+            term: Term::new(
+                Config {
+                    scrolling_history: SCROLLBACK + UNTRIMMED,
+                    ..Config::default()
+                },
+                &Cells(size),
+                input.clone(),
+            ),
             parser: ansi::Processor::new(),
+            dropped: 0,
         }));
         let dirty = Arc::new(AtomicBool::new(false));
         // Emulated as it is read, so that a flood of it waits in the pty and nowhere else.
@@ -132,8 +170,9 @@ impl Shell {
             let mut bytes = [0; 4096];
             while let Ok(read @ 1..) = reader.read(&mut bytes) {
                 let mut emulator = lock(&read_into);
-                let Emulator { term, parser } = &mut *emulator;
+                let Emulator { term, parser, .. } = &mut *emulator;
                 parser.advance(term, &bytes[..read]);
+                emulator.trim();
                 drop(emulator);
                 if !marked.swap(true, Ordering::AcqRel) {
                     printed();
@@ -168,40 +207,114 @@ impl Shell {
             return false;
         }
         self.size = size;
-        lock(&self.emulator).term.resize(Cells(size));
+        let mut emulator = lock(&self.emulator);
+        emulator.term.resize(Cells(size));
+        emulator.trim();
+        drop(emulator);
         if let Err(error) = self.master.resize(pty_size(size)) {
             eprintln!("could not resize a pty: {error}");
         }
         true
     }
 
+    /// Moves the view `lines` up into the scrollback, or down when negative.
+    pub fn scroll(&self, lines: i32) {
+        lock(&self.emulator)
+            .term
+            .scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Whether it had been scrolled up.
+    pub fn scroll_to_bottom(&self) -> bool {
+        let mut emulator = lock(&self.emulator);
+        let scrolled = emulator.term.grid().display_offset() != 0;
+        emulator.term.scroll_display(Scroll::Bottom);
+        scrolled
+    }
+
+    /// The text from the cell at `from` to the one at `to`, which may be in either order, without
+    /// what of it has been dropped from the scrollback.
+    pub fn text(&self, from: Place, to: Place) -> String {
+        let emulator = lock(&self.emulator);
+        let grid = emulator.term.grid();
+        let (mut from, to) = (from.min(to), from.max(to));
+        if to.line < emulator.dropped {
+            return String::new();
+        }
+        from = from.max(Place {
+            line: emulator.dropped,
+            col: 0,
+        });
+        let point = |place: Place| {
+            let line = (place.line - emulator.dropped).min(grid.total_lines() - 1) as i32;
+            let col = usize::from(place.col).min(grid.columns() - 1);
+            Point::new(Line(line - grid.history_size() as i32), Column(col))
+        };
+        emulator.term.bounds_to_string(point(from), point(to))
+    }
+
     /// What it shows now, and whether the program is still in the middle of drawing it.
     pub fn screen(&self) -> (Screen, bool) {
         self.dirty.store(false, Ordering::Release);
         let mut emulator = lock(&self.emulator);
-        let Emulator { term, parser } = &mut *emulator;
+        let Emulator { term, parser, .. } = &mut *emulator;
         // A synchronized update that never ended.
         let deadline = parser.sync_timeout().sync_timeout();
         if deadline.is_some_and(|at| at <= Instant::now()) {
             parser.stop_sync(term);
+            emulator.trim();
         }
+        let Emulator {
+            term,
+            parser,
+            dropped,
+        } = &mut *emulator;
         let drawing = parser.sync_timeout().sync_timeout().is_some();
         let grid = term.grid();
+        let offset = grid.display_offset() as i32;
         let rows = (0..self.size.rows)
             .map(|line| {
-                let line = &grid[Line(i32::from(line))];
+                let line = &grid[Line(i32::from(line) - offset)];
                 row((0..usize::from(self.size.cols)).map(|col| &line[Column(col)]))
             })
             .collect();
+        let mode = *term.mode();
         let at = grid.cursor.point;
+        let line = at.line.0 + offset;
+        let shown = mode.contains(TermMode::SHOW_CURSOR) && line < i32::from(self.size.rows);
+        let shape = match term.cursor_style().shape {
+            CursorShape::Underline => Shape::Underline,
+            CursorShape::Beam => Shape::Bar,
+            CursorShape::HollowBlock => Shape::Hollow,
+            CursorShape::Block | CursorShape::Hidden => Shape::Block,
+        };
+        let wide = grid[at.line][at.column].flags.contains(Flags::WIDE_CHAR);
+        let report = [
+            (TermMode::MOUSE_MOTION, Report::Motion),
+            (TermMode::MOUSE_DRAG, Report::Drags),
+            (TermMode::MOUSE_REPORT_CLICK, Report::Clicks),
+        ]
+        .into_iter()
+        .find_map(|(flag, report)| mode.contains(flag).then_some(report));
         let screen = Screen {
             size: self.size,
             rows,
-            cursor: term
-                .mode()
-                .contains(TermMode::SHOW_CURSOR)
-                .then_some((at.line.0 as u16, at.column.0 as u16)),
-            app_cursor: term.mode().contains(TermMode::APP_CURSOR),
+            cursor: shown.then_some(Cursor {
+                row: line as u16,
+                col: at.column.0 as u16,
+                cols: if wide { 2 } else { 1 },
+                shape,
+            }),
+            top: *dropped + grid.history_size() - grid.display_offset(),
+            modes: Modes {
+                app_cursor: mode.contains(TermMode::APP_CURSOR),
+                bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+                mouse: report.map(|report| Mouse {
+                    report,
+                    sgr: mode.contains(TermMode::SGR_MOUSE),
+                }),
+                wheel_arrows: mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
+            },
         };
         (screen, drawing)
     }

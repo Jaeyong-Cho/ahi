@@ -5,8 +5,8 @@
 - `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
   Scene. `src/diagram_view.rs` only paints Scenes.
 - `src/terminal.rs` runs the shell of a Terminal and emulates it, for the Server alone. The window
-  holds what `src/screen.rs` says it shows, `src/terminal_view.rs` paints that, and `src/keys.rs`
-  turns its keys into bytes.
+  holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
+  and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a

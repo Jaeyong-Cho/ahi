@@ -369,7 +369,23 @@ impl Server {
                 if let Some(open) = self.terminals.get_mut(&terminal) {
                     open.typist = Some(client);
                     open.shell.write(text);
+                    let scrolled = open.shell.scroll_to_bottom();
                     self.resize(terminal, size);
+                    if scrolled {
+                        self.flush(terminal);
+                    }
+                }
+            }
+            Request::Scroll { terminal, lines } => {
+                if let Some(open) = self.terminals.get(&terminal) {
+                    open.shell.scroll(lines);
+                    self.flush(terminal);
+                }
+            }
+            Request::Copy { terminal, from, to } => {
+                if let Some(open) = self.terminals.get(&terminal) {
+                    let text = open.shell.text(from, to);
+                    self.tell(client, Message::Copied { terminal, text });
                 }
             }
             Request::Resize { terminal, size } => {
