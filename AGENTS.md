@@ -51,14 +51,15 @@ END
 - Never publish a build with this feature: any program of the user could control it. CI builds
   without it.
 
-## Design approval
+## From design to implementation
 
 | Rule | Enforced by |
 | --- | --- |
-| After `grill-with-docs`, finish the design and its documents, then summarize the agreed scope. Ask “May I start implementation now?” in a separate round with no design questions. | The agent waits for explicit approval via `ahi ask` in ahi or a separate user reply elsewhere. Leave implementation, tests and delegation of implementation on hold until then. |
+| Once the design and its documents are complete, invoke `to-issues` as the next step after `grill-with-docs`. | `to-issues` drafts the spec and tickets and waits for approval to publish them. |
+| After `to-issues` publishes the approved spec and tickets, summarize the agreed scope and ask “May I start implementation now?” in a separate round. | The agent waits for explicit approval via `ahi ask` in ahi or a separate user reply elsewhere. Leave implementation, tests and delegation of implementation on hold until then. |
 
-The original feature request, answers to design questions and agreement on the design do not
-authorize implementation. If the user revises the design, summarize the revision and ask again.
+The original feature request, answers to design questions and approval to publish the spec
+and tickets do not authorize implementation. If the user revises the design, summarize the revision and ask again.
 
 ## Branches and releases
 
