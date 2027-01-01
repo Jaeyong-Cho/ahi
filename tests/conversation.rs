@@ -69,9 +69,15 @@ impl Session {
         }
     }
 
+    /// As the Server does: the prompt is recorded before anything that comes of it.
+    fn prompt(&mut self, text: &str) {
+        self.conversation.apply(Event::Prompted(text.into()));
+        self.connection.prompt(text.into());
+    }
+
     fn prompt_and_finish(&mut self, text: &str) {
         let before = self.conversation.items().len();
-        self.connection.prompt(text.into());
+        self.prompt(text);
         self.until(|c| c.items().len() > before && c.status() == Status::Done);
     }
 }
@@ -91,7 +97,7 @@ fn reply(text: &str, ended: bool) -> Item {
 fn the_reply_streams_and_the_turn_ends() {
     let mut session = Session::start(r#"[{"reply": "Hel"}, {"wait": 200}, {"reply": "lo"}]"#);
 
-    session.connection.prompt("hi".into());
+    session.prompt("hi");
 
     session.until(|c| c.items().len() == 2);
     assert_eq!(
@@ -168,7 +174,7 @@ fn a_turn_is_working_after_a_tool_call_until_it_ends() {
     let mut session =
         Session::start(r#"[{"tool": {"toolCallId": "1", "title": "ls"}}, {"wait": 200}]"#);
 
-    session.connection.prompt("hi".into());
+    session.prompt("hi");
 
     session.until(|c| c.items().len() == 2);
     assert_eq!(session.conversation.status(), Status::Working);
@@ -251,7 +257,7 @@ fn a_dying_agent_ends_the_reply_with_an_error() {
             r#"[{{"reply": "Hel"}}, {{"wait": 200}}, {{"exit": {status}}}]"#
         ));
 
-        session.connection.prompt("hi".into());
+        session.prompt("hi");
         session.until(|c| matches!(c.items().last(), Some(Item::Error(_))));
 
         let items = session.conversation.items();
@@ -288,6 +294,8 @@ fn a_command_that_does_not_exist_is_an_error() {
         icon: Default::default(),
     };
     let mut session = Session::of(agent, tempfile::tempdir().unwrap());
+    // Long enough that the Agent has failed before the prompt, as on a slow machine.
+    std::thread::sleep(Duration::from_millis(500));
 
     // In the words of the system, which differ between platforms.
     let why = std::process::Command::new("ahi-no-such-agent")
@@ -453,7 +461,7 @@ mod process {
 
     /// The process id of the Agent, in a Session whose Agent has replied with it.
     fn pid(session: &mut Session) -> String {
-        session.connection.prompt("pid".into());
+        session.prompt("pid");
         session.until(|c| c.items().len() == 2);
         match &session.conversation.items()[1] {
             Item::Reply { text, .. } => text.clone(),
@@ -540,7 +548,7 @@ const ENDLESS: &str = r#"[{"reply": "Hel"}, {"wait": 60000}, {"reply": "lo"}]"#;
 #[test]
 fn cancelling_ends_the_turn() {
     let mut session = Session::start(ENDLESS);
-    session.connection.prompt("hi".into());
+    session.prompt("hi");
     session.until(|c| c.items().len() == 2);
 
     session.connection.cancel();
@@ -556,7 +564,7 @@ fn cancelling_ends_the_turn() {
 fn cancelling_while_the_agent_is_starting_ends_the_turn() {
     let mut session = Session::start(ENDLESS);
 
-    session.connection.prompt("hi".into());
+    session.prompt("hi");
     session.connection.cancel();
     session.until(|c| c.items().len() > 1 && c.status() == Status::Done);
 }
@@ -597,7 +605,7 @@ fn each_choice_of_a_permission_request_reaches_the_agent() {
         (ChoiceKind::RejectOnce, "no"),
     ] {
         let mut session = Session::start(ASKING);
-        session.connection.prompt("go".into());
+        session.prompt("go");
         session.until(|c| c.status() == Status::NeedsYou);
         let permission = request(&session.conversation).unwrap();
         // The request names a call it says nothing else about.
@@ -618,7 +626,7 @@ fn each_choice_of_a_permission_request_reaches_the_agent() {
 #[test]
 fn cancelling_the_turn_closes_the_permission_request() {
     let mut session = Session::start(ASKING);
-    session.connection.prompt("go".into());
+    session.prompt("go");
     session.until(|c| c.status() == Status::NeedsYou);
 
     session.connection.cancel();
@@ -637,7 +645,7 @@ fn cancelling_the_turn_closes_the_permission_request() {
 fn a_permission_request_asked_after_a_cancel_is_answered_without_the_user() {
     let scenario = format!(r#"["await_cancel", {}"#, &ASKING[1..]);
     let mut session = Session::start(&scenario);
-    session.connection.prompt("go".into());
+    session.prompt("go");
     session.connection.cancel();
 
     session.until(|c| c.items().len() > 1 && c.status() == Status::Done);
