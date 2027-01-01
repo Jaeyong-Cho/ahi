@@ -114,7 +114,8 @@ pub struct Modes {
     pub wheel_arrows: bool,
 }
 
-/// A cell of a Terminal, its line counted from the oldest of the scrollback.
+/// A cell of a Terminal, its line counted from the first one that the Terminal printed, so that
+/// it stays the same as the scrollback drops the older ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Place {
     pub line: usize,

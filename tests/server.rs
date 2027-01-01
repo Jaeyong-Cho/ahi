@@ -2378,6 +2378,43 @@ fn the_text_between_two_cells_is_copied_as_it_was_written() {
 }
 
 #[test]
+fn a_place_keeps_its_line_as_the_scrollback_drops_older_ones() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // More than the scrollback keeps.
+    window.type_in(id, "seq 1 12000\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "12000"));
+    let screen = &window.registry.terminal(id).unwrap().screen;
+    let row = screen.rows.iter().position(|row| row.text() == "11990");
+    let line = screen.top + row.unwrap();
+    let (from, to) = (Place { line, col: 0 }, Place { line, col: 4 });
+    let copy = |window: &mut Window| {
+        window.client.send(Request::Copy {
+            terminal: id,
+            from,
+            to,
+        });
+        loop {
+            if let Change::Copied { text, .. } = window.next() {
+                return text;
+            }
+        }
+    };
+
+    window.type_in(id, "seq 20001 20500\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "20500"));
+
+    assert_eq!(copy(&mut window), "11990");
+
+    // Once the line itself is dropped, there is nothing to copy.
+    window.type_in(id, "seq 30001 42000\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "42000"));
+
+    assert_eq!(copy(&mut window), "");
+}
+
+#[test]
 fn a_window_learns_what_the_program_asked_of_its_cursor_mouse_and_paste() {
     let home = Home::new("[]");
     let mut window = home.window();

@@ -163,7 +163,8 @@ impl TerminalView {
     /// The Server told the text of the selection.
     pub fn copied(&mut self, text: String) {
         if let Some(selection) = &mut self.selection {
-            selection.text = Some(text);
+            // None of it is left once the scrollback has dropped it, and the clipboard stays.
+            selection.text = Some(text).filter(|text| !text.is_empty());
         }
     }
 
@@ -694,7 +695,9 @@ fn paint(
                 } else {
                     screen.size.cols
                 };
-                let size = size(cell.width * (end - start) as f32, cell.height);
+                // Another window may have narrowed the Terminal to left of where it starts.
+                let cols = end.saturating_sub(start);
+                let size = size(cell.width * cols as f32, cell.height);
                 let origin = place(row, start);
                 let color = cx.theme().blue.opacity(0.25);
                 window.paint_quad(fill(Bounds { origin, size }, color));

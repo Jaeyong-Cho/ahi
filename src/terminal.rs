@@ -49,9 +49,37 @@ impl EventListener for Input {
     }
 }
 
+/// The lines of scrollback that a Terminal keeps.
+const SCROLLBACK: usize = 10_000;
+
+/// The lines that one [`Emulator::trim`] may find past [`SCROLLBACK`]. The emulator drops what is
+/// past them without a count. One read of the pty scrolls fewer as plain lines, though a long
+/// synchronized update may not: a [`Place`] from before one then points lower than it did.
+const UNTRIMMED: usize = 10_000;
+
 struct Emulator {
     term: Term<Input>,
     parser: ansi::Processor,
+    /// The lines dropped from the scrollback so far.
+    dropped: usize,
+}
+
+impl Emulator {
+    /// Drops the lines past [`SCROLLBACK`] and counts them, so that a [`Place`] keeps its line.
+    /// To be called after whatever may have scrolled.
+    fn trim(&mut self) {
+        // The alternate screen has no scrollback.
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let grid = self.term.grid_mut();
+        let over = grid.history_size().saturating_sub(SCROLLBACK);
+        if over > 0 {
+            grid.update_history(SCROLLBACK);
+            grid.update_history(SCROLLBACK + UNTRIMMED);
+            self.dropped += over;
+        }
+    }
 }
 
 /// Dropping it hangs the shell up.
@@ -113,8 +141,16 @@ impl Shell {
             }
         });
         let emulator = Arc::new(Mutex::new(Emulator {
-            term: Term::new(Config::default(), &Cells(size), input.clone()),
+            term: Term::new(
+                Config {
+                    scrolling_history: SCROLLBACK + UNTRIMMED,
+                    ..Config::default()
+                },
+                &Cells(size),
+                input.clone(),
+            ),
             parser: ansi::Processor::new(),
+            dropped: 0,
         }));
         let dirty = Arc::new(AtomicBool::new(false));
         // Emulated as it is read, so that a flood of it waits in the pty and nowhere else.
@@ -123,8 +159,9 @@ impl Shell {
             let mut bytes = [0; 4096];
             while let Ok(read @ 1..) = reader.read(&mut bytes) {
                 let mut emulator = lock(&read_into);
-                let Emulator { term, parser } = &mut *emulator;
+                let Emulator { term, parser, .. } = &mut *emulator;
                 parser.advance(term, &bytes[..read]);
+                emulator.trim();
                 drop(emulator);
                 if !marked.swap(true, Ordering::AcqRel) {
                     printed();
@@ -159,7 +196,10 @@ impl Shell {
             return false;
         }
         self.size = size;
-        lock(&self.emulator).term.resize(Cells(size));
+        let mut emulator = lock(&self.emulator);
+        emulator.term.resize(Cells(size));
+        emulator.trim();
+        drop(emulator);
         if let Err(error) = self.master.resize(pty_size(size)) {
             eprintln!("could not resize a pty: {error}");
         }
@@ -181,16 +221,24 @@ impl Shell {
         scrolled
     }
 
-    /// The text from the cell at `from` to the one at `to`, which may be in either order.
+    /// The text from the cell at `from` to the one at `to`, which may be in either order, without
+    /// what of it has been dropped from the scrollback.
     pub fn text(&self, from: Place, to: Place) -> String {
         let emulator = lock(&self.emulator);
         let grid = emulator.term.grid();
+        let (mut from, to) = (from.min(to), from.max(to));
+        if to.line < emulator.dropped {
+            return String::new();
+        }
+        from = from.max(Place {
+            line: emulator.dropped,
+            col: 0,
+        });
         let point = |place: Place| {
-            let line = place.line.min(grid.total_lines() - 1) as i32;
+            let line = (place.line - emulator.dropped).min(grid.total_lines() - 1) as i32;
             let col = usize::from(place.col).min(grid.columns() - 1);
             Point::new(Line(line - grid.history_size() as i32), Column(col))
         };
-        let (from, to) = (from.min(to), from.max(to));
         emulator.term.bounds_to_string(point(from), point(to))
     }
 
@@ -198,12 +246,18 @@ impl Shell {
     pub fn screen(&self) -> (Screen, bool) {
         self.dirty.store(false, Ordering::Release);
         let mut emulator = lock(&self.emulator);
-        let Emulator { term, parser } = &mut *emulator;
+        let Emulator { term, parser, .. } = &mut *emulator;
         // A synchronized update that never ended.
         let deadline = parser.sync_timeout().sync_timeout();
         if deadline.is_some_and(|at| at <= Instant::now()) {
             parser.stop_sync(term);
+            emulator.trim();
         }
+        let Emulator {
+            term,
+            parser,
+            dropped,
+        } = &mut *emulator;
         let drawing = parser.sync_timeout().sync_timeout().is_some();
         let grid = term.grid();
         let offset = grid.display_offset() as i32;
@@ -240,7 +294,7 @@ impl Shell {
                 cols: if wide { 2 } else { 1 },
                 shape,
             }),
-            top: grid.history_size() - grid.display_offset(),
+            top: *dropped + grid.history_size() - grid.display_offset(),
             modes: Modes {
                 app_cursor: mode.contains(TermMode::APP_CURSOR),
                 bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
