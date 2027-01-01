@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use ahi::keys::Key;
 use ahi::language::tr;
-use ahi::protocol::Request;
+use ahi::protocol::{Closing, Request};
 use ahi::registry::{Space, Tab, space_name};
 use ahi::shortcuts::{Command, ListPress, Prefix, Press, list_press};
 use gpui_kit::component::{
@@ -16,7 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use super::{FIRST_AGENT, SpacesView, TERMINALS, confirm_end, heading, shown_tab};
+use super::{FIRST_AGENT, SpacesView, TERMINALS, heading, shown_tab};
 
 pub(super) struct Shortcuts {
     prefix: Prefix,
@@ -148,11 +148,20 @@ impl SpacesView {
                 }
             }
             Command::CloseTab => match self.selected {
-                Some(Tab::Session(id)) => self.close(id, window, cx),
-                Some(Tab::Terminal(terminal)) => self.send(Request::CloseTerminal { terminal }),
+                // A tab ends with its shell, also where a Session takes the place of that.
+                Some(Tab::Session(id)) => {
+                    let session = self.registry.read(cx).session(id);
+                    let terminal = session.and_then(|session| session.terminal);
+                    self.ask_close(terminal.map_or(Closing::Session(id), Closing::Terminal));
+                }
+                Some(Tab::Terminal(terminal)) => self.ask_close(Closing::Terminal(terminal)),
                 None => {}
             },
-            Command::CloseSpace => self.close_space(window, cx),
+            Command::CloseSpace => {
+                if let Some(directory) = self.current_space(cx) {
+                    self.ask_close(Closing::Space(directory));
+                }
+            }
             Command::SelectTab(at) => {
                 if let Some(&(_, tab)) = self.current_tabs(cx).get(at) {
                     self.select(tab, window, cx);
@@ -206,28 +215,6 @@ impl SpacesView {
             let next = (at as isize + step).rem_euclid(tabs.len() as isize);
             self.select(tabs[next as usize].1, window, cx);
         }
-    }
-
-    /// Closes every tab of the Space of what is selected, asking first when that ends a turn.
-    fn close_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(directory) = self.current_space(cx) else {
-            return;
-        };
-        let spaces = self.registry.read(cx).spaces();
-        let Some(space) = spaces.iter().find(|s| s.directory == directory) else {
-            return;
-        };
-        let busy = space.sessions.iter().any(|session| space.busy(session));
-        let name = space_name(&directory);
-        let request = move || Request::CloseSpace {
-            directory: directory.clone(),
-        };
-        if !busy {
-            return self.send(request());
-        }
-        let title = tr(format!("Close {name}?"), format!("{name}을(를) 닫을까요?"));
-        let ok = tr("Close Space", "Space 닫기");
-        confirm_end(title, ok, request, self.requests.clone(), window, cx);
     }
 
     fn list(

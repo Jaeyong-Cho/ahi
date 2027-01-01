@@ -18,7 +18,9 @@ use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
-use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
+use crate::protocol::{
+    Awaited, Closing, Letter, Message, Reason, Request, Snapshot, VERSION, Waited,
+};
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, Tab, TerminalId};
 use crate::screen::Size;
@@ -335,10 +337,8 @@ impl Server {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let working = self.registry.working();
-                    let _ = window
-                        .messages
-                        .try_send(Message::Hello { version, working });
+                    let ending = self.registry.ending();
+                    let _ = window.messages.try_send(Message::Hello { version, ending });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
             }
@@ -457,6 +457,7 @@ impl Server {
             Request::Close { session } => self.close(session),
             Request::CloseTerminal { terminal } => self.close_terminal(terminal),
             Request::CloseSpace { directory } => self.close_space(&directory),
+            Request::AskClose(closing) => self.ask_close(client, closing),
             Request::Rename { tab, name } => {
                 let name = name.trim();
                 let name = (!name.is_empty()).then(|| name.to_owned());
@@ -627,6 +628,49 @@ impl Server {
         }
         self.opened(client, id);
         self.closed(closed);
+    }
+
+    fn ask_close(&mut self, client: ClientId, closing: Closing) {
+        let (agent, program) = self.at_stake(&closing);
+        if agent || program {
+            let message = Message::Busy {
+                closing,
+                agent,
+                program,
+            };
+            return self.tell(client, message);
+        }
+        self.request(client, closing.request());
+    }
+
+    /// Whether an Agent at work, and whether a program in a shell, would end with `closing`.
+    fn at_stake(&self, closing: &Closing) -> (bool, bool) {
+        let (sessions, terminals): (Vec<SessionId>, Vec<TerminalId>) = match closing {
+            &Closing::Session(session) => (vec![session], Vec::new()),
+            &Closing::Terminal(terminal) => (
+                self.covering(terminal).into_iter().collect(),
+                vec![terminal],
+            ),
+            Closing::Space(directory) => {
+                let mut spaces = self.registry.spaces().iter();
+                let space = spaces.find(|space| &space.directory == directory);
+                space.map_or_else(Default::default, |space| {
+                    let sessions = space.sessions.iter().map(|s| s.id);
+                    let terminals = space.terminals.iter().map(|t| t.id);
+                    (sessions.collect(), terminals.collect())
+                })
+            }
+        };
+        let agent = sessions.into_iter().any(|id| {
+            let space = self.registry.space_of(id);
+            let session = space.zip(self.registry.session(id));
+            session.is_some_and(|(space, session)| space.busy(session))
+        });
+        let program = terminals.into_iter().any(|id| {
+            let open = self.terminals.get(&id);
+            open.is_some_and(|open| open.shell.running(self.commands.contains_key(&id)))
+        });
+        (agent, program)
     }
 
     fn close(&mut self, session: SessionId) {

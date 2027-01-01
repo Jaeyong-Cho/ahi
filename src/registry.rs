@@ -13,7 +13,9 @@ use crate::config::Agent;
 use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
-use crate::protocol::{Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot};
+use crate::protocol::{
+    Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
+};
 use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
     AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceLayout, Store,
@@ -186,6 +188,12 @@ pub enum Change {
         space: PathBuf,
         /// Where its tab stood, for [`Space::tab_beside`].
         place: u64,
+    },
+    /// What this window asked to close would end an Agent at work or a program.
+    Busy {
+        closing: Closing,
+        agent: bool,
+        program: bool,
     },
     /// The text that this window asked of the Terminal.
     Copied {
@@ -539,6 +547,15 @@ impl Registry {
                 Change::Nothing
             }
             Message::Copied { terminal, text } => Change::Copied { terminal, text },
+            Message::Busy {
+                closing,
+                agent,
+                program,
+            } => Change::Busy {
+                closing,
+                agent,
+                program,
+            },
             Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {
@@ -702,12 +719,16 @@ impl Registry {
                 || self.layout() != self.saved_layout)
     }
 
-    /// How many Sessions have a turn open, whether or not it waits for the user.
-    pub fn working(&self) -> usize {
-        let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
-        sessions
-            .filter(|session| session.conversation.status().turn_open())
-            .count()
+    /// What stopping the Server that holds this would end. A turn is open whether or not it waits
+    /// for the user.
+    pub fn ending(&self) -> Ending {
+        let open: Vec<&Session> = self.sessions().filter(|session| session.open).collect();
+        let working = open.iter().filter(|s| s.conversation.status().turn_open());
+        Ending {
+            working: working.count(),
+            sessions: open.len(),
+            shells: self.spaces.iter().map(|space| space.terminals.len()).sum(),
+        }
     }
 
     /// The Session that changed last.

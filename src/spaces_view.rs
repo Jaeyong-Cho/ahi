@@ -16,7 +16,7 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
-use ahi::protocol::{Request, Snapshot, VERSION};
+use ahi::protocol::{Closing, Ending, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, Tab, TerminalId, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -276,15 +276,15 @@ impl SpacesView {
         self.machine.as_ref().map(|machine| machine.host.as_str())
     }
 
-    /// How many Sessions a restart of the app would stop: those with a turn open in the Server of
-    /// this computer, attached to or not.
-    pub fn working(&self, cx: &App) -> usize {
+    /// What a restart of the app would end: that of the Server of this computer, attached to or
+    /// not.
+    pub fn ending(&self, cx: &App) -> Ending {
         if self.machine.is_some() {
-            return 0;
+            return Ending::default();
         }
         match &self.mismatch {
-            Some(mismatch) => mismatch.working,
-            None => self.registry.read(cx).working(),
+            Some(mismatch) => mismatch.ending,
+            None => self.registry.read(cx).ending(),
         }
     }
 
@@ -312,7 +312,7 @@ impl SpacesView {
                 format!("Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. 계속하려면 Server를 다시 시작하세요."),
             ))
             .children(
-                warning(mismatch.working)
+                warning(mismatch.ending)
                     .map(|warning| div().text_color(cx.theme().danger).child(warning)),
             )
             .child(
@@ -342,23 +342,48 @@ impl SpacesView {
         }
     }
 
-    /// Closes the Session and its Children, asking first when that ends a turn.
-    fn close(&self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        let registry = self.registry.read(cx);
-        let Some((space, session)) = registry.space_of(id).zip(registry.session(id)) else {
-            return;
+    /// Closes it, once the user confirms what the Server says would end with it.
+    fn ask_close(&self, closing: Closing) {
+        self.send(Request::AskClose(closing));
+    }
+
+    fn confirm_close(
+        &self,
+        closing: Closing,
+        agent: bool,
+        program: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, ok) = match &closing {
+            Closing::Session(id) => {
+                let session = self.registry.read(cx).session(*id);
+                let title = session.map(shown_title).unwrap_or_default();
+                let title = tr(
+                    format!("Close {title}?"),
+                    format!("{title}을(를) 닫을까요?"),
+                );
+                (title, tr("Close Session", "Session 닫기"))
+            }
+            Closing::Terminal(_) => (
+                tr("Close this tab?", "이 탭을 닫을까요?").to_owned(),
+                tr("Close Tab", "탭 닫기"),
+            ),
+            Closing::Space(directory) => {
+                let name = space_name(directory);
+                let title = tr(format!("Close {name}?"), format!("{name}을(를) 닫을까요?"));
+                (title, tr("Close Space", "Space 닫기"))
+            }
         };
-        if !space.busy(session) {
-            return self.send(Request::Close { session: id });
-        }
-        let title = shown_title(session);
-        let title = tr(
-            format!("Close {title}?"),
-            format!("{title}을(를) 닫을까요?"),
+        let running = tr(
+            "A program is still running in the shell.",
+            "셸에서 프로그램이 아직 실행 중입니다.",
         );
-        let ok = tr("Close Session", "Session 닫기");
-        let request = move || Request::Close { session: id };
-        confirm_end(title, ok, request, self.requests.clone(), window, cx);
+        let lost = [agent.then(at_work), program.then_some(running)];
+        let lost = lost.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let request = move || closing.request();
+        let requests = self.requests.clone();
+        confirm_end(title, lost, ok, request, requests, window, cx);
     }
 
     /// Shows the last tab of the Space of `directory`, which is added, and given a Terminal, unless
@@ -441,6 +466,11 @@ impl SpacesView {
                     }
                 }
             }
+            Change::Busy {
+                closing,
+                agent,
+                program,
+            } => self.confirm_close(closing, agent, program, window, cx),
             Change::Copied { terminal, text } => {
                 if let Some(view) = self.terminals.get(&terminal) {
                     view.update(cx, |view, _| view.copied(text));
@@ -786,7 +816,7 @@ impl SpacesView {
             .icon(IconName::X)
             .accessibility_label(tr(format!("Close {title}"), format!("{title} 닫기")))
             .tooltip(tr("Close Session", "Session 닫기"))
-            .on_click(cx.listener(move |this, _, window, cx| this.close(id, window, cx)))
+            .on_click(cx.listener(move |this, _, _, _| this.ask_close(Closing::Session(id))))
     }
 
     /// The `+` of the Space at `index`.
@@ -931,9 +961,18 @@ impl SpacesView {
     }
 }
 
-/// Asks before `request` ends a Session whose Agent, or that of a Child, has a turn open.
+/// What is said of an Agent that closing would stop.
+pub(crate) fn at_work() -> &'static str {
+    tr(
+        "Its Agent, or that of a Child Session, is still at work.",
+        "이 Session이나 Child Session의 Agent가 아직 작업 중입니다.",
+    )
+}
+
+/// Asks before `request` ends what `lost` says.
 pub(crate) fn confirm_end(
     title: String,
+    lost: String,
     ok: &'static str,
     request: impl Fn() -> Request + 'static,
     requests: Sender<Request>,
@@ -946,10 +985,7 @@ pub(crate) fn confirm_end(
         dialog
             .confirm()
             .title(title.clone())
-            .description(tr(
-                "Its Agent, or that of a Child Session, is still at work.",
-                "이 Session이나 Child Session의 Agent가 아직 작업 중입니다.",
-            ))
+            .description(lost.clone())
             .ok_text(ok)
             .cancel_text(tr("Cancel", "취소"))
             .on_ok(move |_, _, _| {

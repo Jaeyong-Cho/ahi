@@ -202,6 +202,21 @@ impl Shell {
         process::directory(self.pid?)
     }
 
+    /// Whether a program of the user runs in it: in front of the shell, behind it or stopped.
+    /// With `command`, the one in front is the `claude` or `codex` that waits for its Session,
+    /// which is none.
+    pub fn running(&self, command: bool) -> bool {
+        #[cfg(unix)]
+        if let Some(shell) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
+            let front = self.master.process_group_leader();
+            let front = front.filter(|&group| group != shell);
+            return (!command && front.is_some())
+                || process::jobs(shell).any(|group| !(command && Some(group) == front));
+        }
+        let _ = command;
+        false
+    }
+
     pub fn write(&self, text: String) {
         let _ = self.input.0.try_send(text);
     }
@@ -339,6 +354,47 @@ impl Drop for Shell {
 /// What the system tells of the process of a shell.
 mod process {
     use std::path::PathBuf;
+
+    /// The process group of each child of the shell that is not in that of the shell itself:
+    /// those of its jobs.
+    #[cfg(unix)]
+    pub(super) fn jobs(shell: i32) -> impl Iterator<Item = i32> {
+        children(shell).into_iter().filter_map(move |child| {
+            // SAFETY: it takes no pointer.
+            let group = unsafe { libc::getpgid(child) };
+            (group > 0 && group != shell).then_some(group)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn children(pid: i32) -> Vec<i32> {
+        // More than a shell that is used by hand has.
+        let mut children = [0; 1024];
+        // SAFETY: `children` has room for the bytes that it is said to have.
+        let count = unsafe {
+            libc::proc_listchildpids(
+                pid,
+                children.as_mut_ptr().cast(),
+                size_of_val(&children) as libc::c_int,
+            )
+        };
+        let count = usize::try_from(count).unwrap_or(0).min(children.len());
+        children[..count].to_vec()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn children(pid: i32) -> Vec<i32> {
+        let list = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
+        let list = list.unwrap_or_default();
+        list.split_whitespace()
+            .filter_map(|child| child.parse().ok())
+            .collect()
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    fn children(_: i32) -> Vec<i32> {
+        Vec::new()
+    }
 
     #[cfg(target_os = "macos")]
     pub(super) fn directory(pid: u32) -> Option<PathBuf> {

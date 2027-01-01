@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
-use ahi::protocol::{PastConversation, ReadOnly, Request, VERSION};
+use ahi::protocol::{Closing, Ending, PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
@@ -638,7 +638,15 @@ fn a_server_of_another_version_is_refused() {
         .unwrap();
 
     let mismatch = error.get_ref().unwrap().downcast_ref::<Mismatch>().unwrap();
-    assert_eq!((mismatch.version.as_str(), mismatch.working), ("0.0.0", 2));
+    // One of before it told of Sessions and shells tells of none.
+    let ending = Ending {
+        working: 2,
+        ..Ending::default()
+    };
+    assert_eq!(
+        (mismatch.version.as_str(), mismatch.ending),
+        ("0.0.0", ending)
+    );
     let said = error.to_string();
     assert!(said.contains("0.0.0") && said.contains(VERSION), "{said}");
     server.join().unwrap();
@@ -655,11 +663,12 @@ fn a_server_of_another_version_is_stopped() {
 }
 
 #[test]
-fn the_hello_of_the_server_says_how_many_sessions_are_working() {
+fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 60000}]"#);
     let mut window = home.window();
     let working = window.open_session(&home);
     window.open_session(&home);
+    window.open_terminal(&home);
     window.prompt(working, "hi");
     window.until(working, |s| s.conversation.items().len() == 2);
 
@@ -672,7 +681,9 @@ fn the_hello_of_the_server_says_how_many_sessions_are_working() {
 
     assert_eq!(
         said,
-        format!("{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1}}}}\n")
+        format!(
+            "{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1,\"sessions\":2,\"shells\":1}}}}\n"
+        )
     );
 }
 
@@ -3201,4 +3212,91 @@ fn what_was_stored_without_a_layout_still_loads() {
 
     let tabs = window.tabs();
     assert!(matches!(tabs[..], [Tab::Session(_)]), "{tabs:?}");
+}
+
+impl Window {
+    /// Asks the Server to close, and returns whether an Agent or a program keeps it from doing so
+    /// at once. `None` once it is closed.
+    fn ask_close(&mut self, closing: Closing) -> Option<(bool, bool)> {
+        self.client.send(Request::AskClose(closing.clone()));
+        loop {
+            let gone = match &closing {
+                Closing::Session(id) => self.registry.session(*id).is_none(),
+                Closing::Terminal(id) => self.registry.terminal(*id).is_none(),
+                Closing::Space(directory) => self
+                    .registry
+                    .spaces()
+                    .iter()
+                    .filter(|space| &space.directory == directory)
+                    .all(|space| space.tabs().is_empty()),
+            };
+            if gone {
+                return None;
+            }
+            if let Change::Busy { agent, program, .. } = self.next() {
+                return Some((agent, program));
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
+    for shell in shells() {
+        let home = home_with_commands(COMMANDS);
+        let mut window = home.window_running(shell);
+        let idle = window.open_terminal(&home);
+        shell_pid(&mut window, idle);
+        assert_eq!(window.ask_close(Closing::Terminal(idle)), None, "{shell}");
+
+        // In front, behind the prompt and stopped.
+        for typed in [
+            &["sleep 60\r"][..],
+            &["sleep 60 &\r"],
+            &["sleep 60\r", "\u{1a}"],
+        ] {
+            let terminal = window.open_terminal(&home);
+            for text in typed {
+                window.type_in(terminal, text);
+                // Until the shell has done it.
+                thread::sleep(Duration::from_millis(500));
+            }
+            let busy = Some((false, true));
+            for closing in [
+                Closing::Terminal(terminal),
+                Closing::Space(home.0.path().into()),
+            ] {
+                assert_eq!(window.ask_close(closing), busy, "{shell}: {typed:?}");
+            }
+            window.client.send(Request::CloseTerminal { terminal });
+            while window.registry.terminal(terminal).is_some() {
+                window.next();
+            }
+        }
+        home.stop();
+    }
+}
+
+#[test]
+fn closing_asks_first_while_an_agent_of_what_would_close_is_at_work() {
+    let home = home_with_commands(
+        r#"[{"when": ["wait", [{"reply": "Hel"}, {"wait": 60000}]]},
+            {"when": ["hi", [{"reply": "Yes."}]]}]"#,
+    );
+    let mut window = home.window_running("/bin/sh");
+    let (terminal, session) = typed(&mut window, &home, "claude hi");
+    answered(&mut window, session, "hi");
+    // Neither the command that waits in its shell nor a Session at rest is work.
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None);
+
+    let (terminal, session) = typed(&mut window, &home, "claude wait");
+    window.until(session, |s| s.conversation.items().len() == 2);
+    for closing in [
+        Closing::Session(session),
+        Closing::Terminal(terminal),
+        Closing::Space(home.0.path().into()),
+    ] {
+        assert_eq!(window.ask_close(closing), Some((true, false)));
+    }
+    assert!(window.registry.session(session).is_some());
 }
