@@ -13,6 +13,8 @@
   `Request` of `src/protocol.rs`.
 - `src/cli.rs` holds what an Agent runs in its shell, such as `ahi start`. It asks the Server over
   its socket; the Agent's `AHI_SESSION` names its Session.
+- `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
+  the Server writes for its shells, and which arguments open a Session.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.

@@ -14,6 +14,7 @@ use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
 use crate::registry::{SessionId, Terminal, TerminalId};
 use crate::screen::{ScreenUpdate, Size};
+use crate::shim::{Program, Start};
 
 /// That of this program, which each side tells the other.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,6 +52,17 @@ pub enum Request {
     /// there.
     OpenTerminal {
         directory: PathBuf,
+    },
+    /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
+    /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
+    /// closed, which is also what the client going away does to it, with [`Message::Declined`]
+    /// when the program of the user is to run instead, or with why neither.
+    Run {
+        terminal: String,
+        program: Program,
+        /// Where its Agent is to work: that of the shell, absolute.
+        directory: PathBuf,
+        start: Start,
     },
     /// What the user typed into the Terminal, as the bytes a terminal sends, from a window that
     /// shows it at `size`. The Terminal takes that size.
@@ -211,6 +223,10 @@ pub enum Message {
         session: SessionId,
         text: String,
     },
+    /// The Session of the [`Request::Run`] of this client is closed.
+    Ended,
+    /// The Server has no Session to open for the [`Request::Run`] of this client.
+    Declined,
     /// The Child Session of a [`Request::Start`] of this client, as `ahi` names it.
     Started {
         session: String,
@@ -365,6 +381,10 @@ pub struct SessionSnapshot {
     pub changed: u64,
     /// Where its tab stands among those of its Space.
     pub place: u64,
+    /// The Terminal whose tab it takes.
+    pub terminal: Option<TerminalId>,
+    /// Whether the user is to pick a past conversation for it.
+    pub picks: bool,
     /// `None` while it takes prompts.
     pub read_only: Option<ReadOnly>,
 }

@@ -14,7 +14,7 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Rgb};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use smol::channel::{self, Sender};
 
 use crate::screen::{Color, Row, Screen, Size, Span, style};
@@ -64,10 +64,13 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Starts the shell of the user in `directory`. `printed` is called once it has printed
+    /// Starts the shell of the user in `directory`, for the Terminal that the Server of the ahi
+    /// directory `ahi` knows as `terminal`. `printed` is called once it has printed
     /// something, and not again before [`Shell::screen`]. `exited` is called once it is over.
     pub fn spawn(
         directory: &Path,
+        ahi: &Path,
+        terminal: &str,
         printed: impl Fn() + Send + 'static,
         exited: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
@@ -77,8 +80,16 @@ impl Shell {
             .map_err(io::Error::other)?;
         // The one of `SHELL`, as a login shell: the Server may have been started with little
         // of the environment of the user.
-        let mut command = CommandBuilder::new_default_prog();
+        #[cfg(unix)]
+        let mut command = crate::shim::shell(ahi, terminal);
+        #[cfg(not(unix))]
+        let mut command = {
+            let _ = (ahi, terminal);
+            portable_pty::CommandBuilder::new_default_prog()
+        };
         command.cwd(directory);
+        // As the user named it, where that is through a link: the shell keeps to it.
+        command.env("PWD", directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "ahi");

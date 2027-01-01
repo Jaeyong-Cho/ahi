@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use ahi::completion::RESUME;
+use ahi::completion::{EXIT, RESUME};
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::protocol::{PastConversation, ReadOnly, Request};
@@ -122,6 +122,17 @@ impl SessionView {
         };
         // A Session that another window left may have them already.
         this.take_commands(cx);
+        // `claude --resume` asks which conversation it is to be.
+        let session = this.registry.read(cx).session(id);
+        if session.is_some_and(|s| s.picks && s.conversation.items().is_empty())
+            && this
+                .requests
+                .try_send(Request::Conversations { session: id })
+                .is_ok()
+        {
+            this.composer
+                .update(cx, |composer, cx| composer.list_past(cx));
+        }
         this
     }
 
@@ -140,8 +151,14 @@ impl SessionView {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// One turn at a time: what is typed while the Agent works stays in the input.
+    /// One turn at a time: what is typed while the Agent works stays in the input. `/exit` is
+    /// taken at any time.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if text.trim().strip_prefix('/') == Some(EXIT) {
+            self.composer
+                .update(cx, |composer, cx| composer.clear(window, cx));
+            return self.exit(window, cx);
+        }
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
@@ -172,6 +189,24 @@ impl SessionView {
         });
         self.following = true;
         self.pinned = false;
+    }
+
+    /// Closes this Session and its Children, asking first when that ends a turn.
+    fn exit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
+        else {
+            return;
+        };
+        let current = self.id;
+        let request = move || Request::Close { session: current };
+        if !space.busy(session) {
+            let _ = self.requests.try_send(request());
+            return;
+        }
+        let title = tr("Close this Session?", "이 Session을 닫을까요?");
+        let ok = tr("Close Session", "Session 닫기");
+        confirm_end(title.into(), ok, request, self.requests.clone(), window, cx);
     }
 
     /// Has `past` open in place of this Session, asking first when that ends a turn below it.
