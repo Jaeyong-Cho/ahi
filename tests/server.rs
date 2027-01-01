@@ -1784,15 +1784,16 @@ fn ahi_wait_waits_for_the_shell_of_a_child_and_gives_the_reply_after_it() {
 
 #[test]
 fn a_child_with_a_shell_in_the_background_takes_a_prompt_and_what_is_sent_at_once() {
+    // The shell never ends.
     let home = Home::new(&claude_with_a_shell_in_the_background(r#"{"wait": 0}"#));
     let mut window = home.window();
     let [_, (child, key)] = parent_and_child(&mut window, &home);
 
     window.prompt(child, "more");
     window.until(child, |s| {
-        s.conversation.items().len() == 4 && s.status() == Status::Working
+        s.conversation.items().last() == Some(&reply("yes", true))
     });
-    window.until(child, |s| s.conversation.items()[3] == reply("yes", true));
+    assert_eq!(window.session(child).status(), Status::Working);
     assert_eq!(home.send(&key, &key, "more"), "{\"queued\":false}\n");
 }
 
