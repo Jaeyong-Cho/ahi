@@ -1549,12 +1549,10 @@ fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2
     [(parent, parent_key.clone()), (child, child_key)]
 }
 
-/// Starts the Child of [`parent_and_child`], whose turn is [`HELD`].
+/// Starts the Child of [`parent_and_child`], and keeps its turn from ending, and so the Child from
+/// closing, until [`Window::hold_open`].
 const START: &str =
     r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}, {"await_file": "shown"}"#;
-
-/// Keeps a turn from ending, and so a Child from closing, until [`Window::hold_open`].
-const HELD: &str = r#"{"await_file": "shown"}"#;
 
 #[test]
 fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
@@ -3984,7 +3982,7 @@ impl Window {
         self.space(home.0.path());
     }
 
-    /// Shows the Child, which so stays open, and then lets its turn go on past [`HELD`].
+    /// Shows the Child, which so stays open, and then lets its turn, which awaits the file `shown`, go on.
     fn hold_open(&mut self, home: &Home, child: SessionId) {
         self.show(Some(child));
         self.settled(home);
