@@ -129,10 +129,7 @@ impl SpacesView {
             return;
         }
         match command {
-            Command::NewSpace => match self.host() {
-                Some(_) => self.path.update(cx, |path, cx| path.focus(window, cx)),
-                None => self.choose_space(window, cx),
-            },
+            Command::NewSpace => self.new_space(window, cx),
             Command::NewTab => {
                 let Some(space) = self.current_space(cx) else {
                     return;
