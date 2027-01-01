@@ -1335,10 +1335,9 @@ impl Server {
         let from = waiting.id;
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
-            let children = space
-                .sessions
-                .iter()
-                .filter(|s| s.open && s.parent == Some(from) && !self.starting.contains_key(&s.id));
+            let children = space.sessions.iter().filter(|s| {
+                (s.open || s.untold) && s.parent == Some(from) && !self.starting.contains_key(&s.id)
+            });
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -1407,7 +1406,7 @@ impl Server {
         }
     }
 
-    fn waited(&self, client: ClientId, waiter: &Waiter, reason: Reason) {
+    fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             let reply = session.conversation.latest_reply().map(str::to_owned);
@@ -1427,6 +1426,14 @@ impl Server {
         });
         let sessions = sessions.collect();
         self.tell(client, Message::Waited(Waited { reason, sessions }));
+        for &id in &waiter.awaited {
+            // Only its Parent, and only of a turn that is over.
+            if self.registry.session(id).is_some_and(|session| {
+                session.parent == Some(waiter.from) && !session.conversation.status().turn_open()
+            }) {
+                self.registry.told(id);
+            }
+        }
     }
 
     /// Ends what the Agent of `session` waits for, as its turn is over.

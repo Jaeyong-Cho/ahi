@@ -321,6 +321,92 @@ fn prompted_pid(window: &mut Window, id: SessionId) -> String {
     }
 }
 
+/// The ids and outcomes of the Sessions that the last `ahi wait` of the last Reply printed.
+fn told(window: &Window, parent: SessionId) -> Vec<(String, serde_json::Value)> {
+    let printed = last_printed(window.reply_of(parent));
+    let sessions = printed["sessions"].as_array();
+    let sessions = sessions.unwrap_or_else(|| panic!("{printed}")).iter();
+    sessions
+        .map(|s| (s["id"].as_str().unwrap().to_owned(), s["outcome"].clone()))
+        .collect()
+}
+
+/// Prompts `id` and waits for the end of the turn that it starts.
+fn turn_of(window: &mut Window, id: SessionId, text: &str) {
+    let before = window.items(id).len();
+    window.prompt(id, text);
+    window.until(id, |s| s.conversation.items().len() > before + 1 && done(s));
+}
+
+#[test]
+fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(_, _), (child, to)] = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: child });
+    // Still untold after a restart.
+    home.stop();
+    home.play(&format!(
+        r#"[{{"load_session": []}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}},
+            {{"when": ["one", [{{"ahi": ["wait", "{to}"]}}]]}},
+            {{"when": ["more", [{{"ahi": ["start", "long"]}}, {{"ahi": ["wait", "--timeout", "1"]}}]]}},
+            {{"when": ["long", [{{"wait": 60000}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent_now = window.registry.latest().unwrap();
+    assert_eq!(window.items(parent_now)[0], user("go"));
+
+    turn_of(&mut window, parent_now, "all");
+    assert_eq!(
+        told(&window, parent_now),
+        [(to.clone(), "completed".into())]
+    );
+
+    // Told, so not again without ids, also after a restart.
+    home.stop();
+    let mut window = home.window();
+    let parent = window.registry.latest().unwrap();
+    turn_of(&mut window, parent, "all");
+    let said = window.reply_of(parent);
+    assert!(said.contains("no Child Session"), "{said}");
+
+    // By its id it is.
+    turn_of(&mut window, parent, "one");
+    assert_eq!(told(&window, parent), [(to.clone(), "completed".into())]);
+
+    // And one that goes on is waited for without it.
+    turn_of(&mut window, parent, "more");
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["reason"], "timeout", "{printed}");
+    assert_eq!(told(&window, parent).len(), 1, "{printed}");
+}
+
+#[test]
+fn ahi_wait_tells_of_a_child_closed_in_its_turn_as_cancelled() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["long", [{{"wait": 60000}}]]}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    // Told of the turn that ended, and then of the one that the closing ends.
+    turn_of(&mut window, parent, "all");
+    window.prompt(child, "long");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    window.client.send(Request::Close { session: child });
+
+    turn_of(&mut window, parent, "all");
+    assert_eq!(told(&window, parent), [(to, "cancelled".into())]);
+}
+
 #[test]
 fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
     let home = Home::new(

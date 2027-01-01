@@ -74,6 +74,8 @@ pub struct Session {
     pub parent: Option<SessionId>,
     /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
     pub open: bool,
+    /// Whether its latest turn ended and no `ahi wait` of its Parent has told of it.
+    pub untold: bool,
     /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
     /// Terminal has no tab of its own.
     pub terminal: Option<TerminalId>,
@@ -116,6 +118,7 @@ impl Session {
             directory,
             parent: None,
             open: true,
+            untold: false,
             terminal: None,
             picks: false,
             name: None,
@@ -130,6 +133,13 @@ impl Session {
             unsaved: false,
             read_only: None,
             place: id.0,
+        }
+    }
+
+    /// Marks a turn that has just ended as one that its Parent has yet to be told of.
+    fn note_end(&mut self, was_in_turn: bool) {
+        if was_in_turn && self.conversation.turn_end.is_some() {
+            self.untold = true;
         }
     }
 
@@ -444,9 +454,11 @@ impl Registry {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
                     c.set_unseen(record.status == Status::Done);
+                    c.turn_end = record.turn_end;
                     c
                 },
                 open: record.open,
+                untold: record.untold,
                 parent_key: record.parent,
                 name: record.name,
                 acp: record.acp,
@@ -765,6 +777,8 @@ impl Registry {
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
                     open: session.open,
+                    turn_end: session.conversation.turn_end.clone(),
+                    untold: session.untold,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -1349,7 +1363,9 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
+                let in_turn = session.conversation.status().turn_open();
                 session.conversation.close();
+                session.note_end(in_turn);
                 session.unsaved = true;
             }
         }
@@ -1427,7 +1443,16 @@ impl Registry {
             }
         }
         session.conversation.apply(event);
+        session.note_end(before.turn_open());
         became_needs_you(before, session.conversation.status())
+    }
+
+    /// Its Parent has been told how its latest turn ended.
+    pub(crate) fn told(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id).filter(|session| session.untold) {
+            session.untold = false;
+            session.unsaved = true;
+        }
     }
 
     /// The title and body of the OS notification that the Session needs the user.
