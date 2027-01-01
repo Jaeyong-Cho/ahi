@@ -2638,6 +2638,101 @@ fn a_conversation_that_is_open_is_only_selected() {
     assert_eq!(window.sessions().count(), 2);
 }
 
+#[test]
+fn a_window_closes_a_terminal_and_ends_its_shell() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    let pid = shell_pid(&mut window, id);
+    let mut second = home.window();
+
+    window.client.send(Request::CloseTerminal { terminal: id });
+
+    for window in [&mut window, &mut second] {
+        while window.registry.terminal(id).is_some() {
+            window.next();
+        }
+    }
+    for _ in 0..500 {
+        if !is_running(&pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!is_running(&pid), "{pid} is running");
+}
+
+#[test]
+fn closing_a_space_ends_its_terminals_and_sessions_and_no_others() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let terminal = window.open_terminal(&home);
+    let session = window.open_session(&home);
+    let elsewhere = tempfile::tempdir_in("/tmp").unwrap();
+    window.client.send(Request::OpenTerminal {
+        directory: elsewhere.path().into(),
+    });
+    let kept = loop {
+        if let Change::TerminalOpened { terminal, .. } = window.next() {
+            break terminal;
+        }
+    };
+
+    window.client.send(Request::CloseSpace {
+        directory: home.0.path().into(),
+    });
+
+    while window.registry.terminal(terminal).is_some() || window.registry.session(session).is_some()
+    {
+        window.next();
+    }
+    assert!(window.registry.terminal(kept).is_some());
+    let attached = home.window();
+    assert!(attached.registry.terminal(terminal).is_none());
+    assert!(attached.registry.session(session).is_none());
+}
+
+#[test]
+fn a_renamed_tab_has_its_name_in_every_window() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let terminal = window.open_terminal(&home);
+    let session = window.open_session(&home);
+    let mut second = home.window();
+
+    for (tab, name) in [
+        (Tab::Terminal(terminal), "build"),
+        (Tab::Session(session), "review"),
+    ] {
+        window.client.send(Request::Rename {
+            tab,
+            name: format!(" {name} "),
+        });
+    }
+
+    let named = |window: &Window| {
+        let terminal = window.registry.terminal(terminal).unwrap().name.clone();
+        let session = window.session(session).title().map(str::to_owned);
+        (terminal, session)
+    };
+    let expected = (Some("build".to_owned()), Some("review".to_owned()));
+    for window in [&mut window, &mut second] {
+        while named(window) != expected {
+            window.next();
+        }
+    }
+    assert_eq!(named(&home.window()), expected);
+
+    // No name gives back the one it would have.
+    window.client.send(Request::Rename {
+        tab: Tab::Terminal(terminal),
+        name: " ".into(),
+    });
+    while named(&window).0.is_some() {
+        window.next();
+    }
+}
+
 /// What the Agents of the commands play: each step is for a prompt that names what it replies.
 const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes."}]},
     "status",
@@ -2955,6 +3050,33 @@ fn a_shell_that_ends_takes_the_session_of_its_terminal_with_it() {
         window.next();
     }
     assert_eq!(window.tabs(), []);
+}
+
+#[test]
+fn closing_a_space_ends_a_session_of_a_command_and_the_shell_below_it() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    let pid = shell_pid(&mut window, terminal);
+    window.type_in(terminal, "claude\r");
+    let session = window.opened_by_command();
+
+    window.client.send(Request::CloseSpace {
+        directory: home.0.path().into(),
+    });
+
+    while window.registry.terminal(terminal).is_some() || window.registry.session(session).is_some()
+    {
+        window.next();
+    }
+    assert_eq!(window.tabs(), []);
+    for _ in 0..500 {
+        if !is_running(&pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!is_running(&pid), "{pid} is running");
 }
 
 #[test]

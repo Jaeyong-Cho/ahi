@@ -18,6 +18,7 @@ pub mod screen;
 pub mod search_path;
 pub mod server;
 pub mod shim;
+pub mod shortcuts;
 pub mod store;
 mod terminal;
 pub mod update;

@@ -23,6 +23,29 @@ bash and POSIX `sh` keep finding the two after your shell files change `PATH`; i
 a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
 your own program can win. An alias to the path of a program always runs it.
 
+## Keys
+
+These work wherever the focus is, in a terminal or in a conversation. The chords are held with Cmd on
+macOS and with Ctrl+Shift elsewhere. The others follow `Ctrl+A`, as in tmux. Press `Ctrl+A` twice to
+give it to the shell or the prompt.
+
+| Chord | After `Ctrl+A` | What it does |
+| --- | --- | --- |
+| `N` | | Adds a project |
+| `T` | `c` | Opens a terminal in the project (on Windows, a conversation) |
+| `W` | `x` | Closes the tab, or the Child Session shown |
+| | `&` | Closes the project: all its terminals and conversations |
+| `1` to `9` | `1` to `9` | Goes to that tab |
+| `[` and `]` with Shift | `p` and `n` | Goes to the previous or next tab |
+| | `w` | Lists the tabs to pick from |
+| | `s` | Lists the projects to pick from |
+| | `,` | Renames the tab (a terminal's name lasts until the Server stops) |
+| | `d` | Closes the window; shells and Agents go on |
+
+In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it. Closing asks
+first only when an Agent is at work. Closing a conversation that `claude` or `codex` opened returns to
+its shell.
+
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
