@@ -1549,6 +1549,20 @@ impl Server {
         true
     }
 
+    /// Has the Agent of `id`, whose turn just ended, correct the Mockups that cannot be read, once
+    /// for each prompt of the user.
+    fn correct(&mut self, id: SessionId) {
+        let Some(session) = self.registry.session(id) else {
+            return;
+        };
+        if let Some(connection) = &session.connection
+            && let Some(text) = session.conversation.correction_due()
+        {
+            connection.prompt(text.clone());
+            self.record(id, Event::Corrected(text));
+        }
+    }
+
     /// The directory that the user means by `typed`, which may start with `~` or be relative to the
     /// home directory, as for `ssh`. Tells the client when it is none.
     fn directory_named(&self, client: ClientId, typed: &Path) -> Option<PathBuf> {
@@ -1635,6 +1649,10 @@ impl Server {
                     self.start_turn(session, &prompt);
                 }
                 None => self.deliver(session),
+            }
+            // After those, so that a prompt that waited is the latest one, and none is due.
+            if matches!(event, Event::TurnEnded) {
+                self.correct(session);
             }
         }
         // After the delivery, as a Session with a letter goes on working.

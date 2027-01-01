@@ -693,6 +693,14 @@ impl SessionView {
                 .bg(cx.theme().muted)
                 .child(text.clone())
                 .into_any_element(),
+            Item::Correction(_) => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(
+                    "Asked the Agent to correct a Mockup.",
+                    "Agent에게 Mockup을 고쳐 달라고 요청했습니다.",
+                ))
+                .into_any_element(),
             Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
                 .style(reply_style())
                 .markdown_extensions(self.blocks(index, *ended))

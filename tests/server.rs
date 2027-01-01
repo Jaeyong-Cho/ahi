@@ -4788,3 +4788,212 @@ fn a_new_tab_follows_a_shell_that_moved_without_printing() {
 
     assert_eq!(window.pwd(new), sub.canonicalize().unwrap());
 }
+
+/// A Reply whose only Mockup is not JSON, as a step of a scenario.
+const BROKEN: &str = r#"{"reply": "```mockup\n{\n```\n"}"#;
+
+/// What the Agent is asked when the Mockups of `errors` cannot be read.
+fn correction(errors: &[&str]) -> String {
+    format!(
+        "[ahi mockup correction]\nahi could not read a Mockup that you wrote. Write each one \
+         below again, corrected, in a `mockup` block.\n\n- {}",
+        errors.join("\n- ")
+    )
+}
+
+/// The error of the Mockup of [`BROKEN`].
+const UNCLOSED: &str = "Mockup 1: EOF while parsing an object at line 1 column 1";
+
+#[test]
+fn an_unreadable_mockup_is_sent_back_to_its_agent_without_a_window() {
+    // The Agent answers the correction with what it was asked.
+    let home = Home::new(&format!(
+        r#"[{{"when": ["go", [{BROKEN}, {{"wait": 500}}]]}}, "prompt"]"#
+    ));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    window.client.close();
+    std::thread::sleep(Duration::from_secs(2));
+
+    let window = home.window();
+
+    let asked = correction(&[UNCLOSED]);
+    assert_eq!(
+        window.items(id),
+        [
+            user("go"),
+            reply("```mockup\n{\n```\ngo", true),
+            Item::Correction(asked.clone()),
+            reply(&asked, true),
+        ]
+    );
+}
+
+#[test]
+fn two_windows_see_one_correction_and_a_session_at_work_until_it_is_made() {
+    let home = Home::new(&format!(
+        r#"[{{"when": ["go", [{BROKEN}]]}}, {{"wait": 1000}}, {{"reply": "fixed"}}]"#
+    ));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let mut second = home.window();
+    window.prompt(id, "go");
+    for window in [&mut window, &mut second] {
+        window.until(id, |s| s.conversation.items().len() == 3);
+        assert_eq!(window.status(id), Status::Working);
+        // One of the first turn's `go` too.
+        window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+        assert_eq!(window.items(id)[2], Item::Correction(correction(&[UNCLOSED])));
+    }
+}
+
+#[test]
+fn one_correction_lists_every_mockup_of_the_turn_that_cannot_be_read() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"reply": "```mockup\n{}\n```\n\n```mockup\n[]\n```\n"},
+            {"tool": {"toolCallId": "1", "title": "ls", "status": "completed"}},
+            {"reply": "```mockup\n{\n```\n"}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+
+    window.until(id, |s| s.conversation.items().len() == 5 && done(s));
+
+    let errors = [
+        "Mockup 2: The top level is not an object (line 1 column 1)",
+        UNCLOSED,
+    ];
+    assert_eq!(window.items(id)[4], Item::Correction(correction(&errors)));
+}
+
+#[test]
+fn a_mockup_that_still_cannot_be_read_is_not_sent_back_again() {
+    let home = Home::new(&format!("[{BROKEN}]"));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let broken = reply("```mockup\n{\n```\n", true);
+    let sent = Item::Correction(correction(&[UNCLOSED]));
+
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    // The next prompt of the user gets one again.
+    window.prompt(id, "more");
+    window.until(id, |s| s.conversation.items().len() == 8 && done(s));
+
+    let expected = [
+        user("go"),
+        broken.clone(),
+        sent.clone(),
+        broken.clone(),
+        user("more"),
+        broken.clone(),
+        sent,
+        broken,
+    ];
+    assert_eq!(window.items(id), expected);
+}
+
+#[test]
+fn a_cancelled_turn_gets_no_correction() {
+    let home = Home::new(&format!(
+        r#"[{{"when": ["go", [{BROKEN}, {{"wait": 60000}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    window.client.send(Request::Cancel { session: id });
+    window.until(id, done);
+    // One would have opened a turn ahead of this prompt.
+    window.prompt(id, "more");
+    window.until(id, |s| {
+        s.conversation.items().contains(&user("more")) && done(s)
+    });
+
+    let sent = |item: &Item| matches!(item, Item::Correction(_));
+    assert!(!window.items(id).iter().any(sent), "{:?}", window.items(id));
+}
+
+#[test]
+fn a_letter_that_waits_takes_the_place_of_the_correction() {
+    let home = Home::new(&format!(
+        r#"[{START}, {{"when": ["break", [{BROKEN}, {{"wait": 1000}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
+    let before = window.items(parent).len();
+    window.prompt(parent, "break");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    assert_eq!(home.send(&from, &to, "one"), "{\"queued\":true}\n");
+    window.until(parent, |s| {
+        s.conversation.items().len() == before + 3 && done(s)
+    });
+    // None for the older turn once the letter's is over, either.
+    window.prompt(parent, "more");
+    window.until(parent, |s| {
+        s.conversation.items().contains(&user("more")) && done(s)
+    });
+
+    let sent = |item: &Item| matches!(item, Item::Correction(_));
+    let items = window.items(parent);
+    assert!(!items.iter().any(sent), "{items:?}");
+}
+
+#[test]
+fn ahi_wait_of_a_parent_returns_once_the_mockup_of_its_child_is_corrected() {
+    let children = format!(
+        r#"{{"when": ["mock", [{BROKEN}]]}},
+           {{"when": ["{}", [{{"wait": 1000}}, {{"reply": "fixed"}}]]}}"#,
+        correction(&[UNCLOSED]).replace('\n', "\\n")
+    );
+    let steps = r#"{"ahi": ["start", "mock"]}, {"ahi": ["wait"]}"#;
+
+    let (printed, _) = waited(steps, &children);
+
+    assert_eq!(printed["sessions"][0]["status"], "done", "{printed}");
+    assert_eq!(printed["sessions"][0]["reply"], "fixed", "{printed}");
+}
+
+#[test]
+fn a_correction_is_still_there_in_a_restored_session() {
+    let home = Home::new(&format!(r#"[{{"when": ["go", [{BROKEN}]]}}]"#));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 3 && done(s));
+    let items = window.items(id).to_vec();
+
+    home.stop();
+    let window = home.window();
+
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.items(id), items);
+    assert_eq!(items[2], Item::Correction(correction(&[UNCLOSED])));
+}
+
+#[test]
+fn a_correction_in_a_replayed_history_is_not_what_the_user_said() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    let sent = correction(&[UNCLOSED]);
+    home.play(&format!(
+        r#"[{{"load_session": [{{"said": "Draw it"}}, {{"reply": "Here."}}, {{"said": {sent:?}}}, {{"reply": "Fixed."}}]}}]"#
+    ));
+
+    let resumed = resume_in_place(&mut window, current, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+
+    let history = [
+        user("Draw it"),
+        reply("Here.", true),
+        Item::Correction(sent),
+        reply("Fixed.", true),
+    ];
+    assert_eq!(window.items(resumed), history);
+}
