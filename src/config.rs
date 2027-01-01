@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use toml_edit::{DocumentMut, Item, value};
+use toml_edit::{DocumentMut, Item};
 
 use crate::language::{Language, tr};
 use crate::machines::Machine;
@@ -112,6 +112,8 @@ pub struct Config {
     pub language: Option<Language>,
     /// The `name` of the machine that the window was last attached to. `None` is this computer.
     pub machine: Option<String>,
+    /// Whether the window lists the machines under their heading.
+    pub machines_open: bool,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
     /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
@@ -133,6 +135,7 @@ impl Config {
         let mut config = Config {
             language: None,
             machine: None,
+            machines_open: false,
             machines: Vec::new(),
             agents: Vec::new(),
             problems: Vec::new(),
@@ -175,6 +178,12 @@ impl Config {
                 Err(error) => config.problems.push(format!("attached: {error}")),
             }
         }
+        if let Some(open) = values.get("machines_open") {
+            match bool::deserialize(open) {
+                Ok(open) => config.machines_open = open,
+                Err(error) => config.problems.push(format!("machines_open: {error}")),
+            }
+        }
         match values.get("agents").map(Vec::<Value>::deserialize) {
             Some(Ok(entries)) if !entries.is_empty() => {
                 for entry in entries {
@@ -192,32 +201,35 @@ impl Config {
 }
 
 pub fn save_language(file: &Path, language: Language) -> io::Result<()> {
-    save(file, "language", Some(language.code()))
+    save(file, "language", Some(language.code().into()))
 }
 
 /// Keeps the name of the machine that the window is attached to, `None` for this computer.
 pub fn save_machine(file: &Path, name: Option<&str>) -> io::Result<()> {
-    save(file, "attached", name)
+    save(file, "attached", name.map(toml_edit::Value::from))
+}
+
+pub fn save_machines_open(file: &Path, open: bool) -> io::Result<()> {
+    save(file, "machines_open", Some(open.into()))
 }
 
 /// Sets `key` in `file`, or removes it, and keeps everything else in it, comments included. A file
 /// that is not TOML is left as it is.
-fn save(file: &Path, key: &str, chosen: Option<&str>) -> io::Result<()> {
+fn save(file: &Path, key: &str, chosen: Option<toml_edit::Value>) -> io::Result<()> {
     let text = match fs::read_to_string(file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         read => read?,
     };
     let mut document: DocumentMut = text.parse().map_err(io::Error::other)?;
-    let Some(chosen) = chosen else {
+    let Some(mut new) = chosen else {
         document.remove(key);
         return write(file, &document);
     };
-    let mut new = value(chosen);
     if let Some(old) = document.get(key).and_then(Item::as_value) {
         // The comment beside the old value.
-        *new.as_value_mut().expect("a value").decor_mut() = old.decor().clone();
+        *new.decor_mut() = old.decor().clone();
     }
-    document[key] = new;
+    document[key] = Item::Value(new);
     write(file, &document)
 }
 
