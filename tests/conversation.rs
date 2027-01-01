@@ -845,3 +845,46 @@ fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
         [user("/commit"), reply("/commit", true)]
     );
 }
+
+/// What the Agent of the scenario was given as its system prompt, new or resumed.
+fn system_prompt(named: &str, resumed: bool) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "system_prompt"]"#);
+    let agent = fake(dir.path(), &scenario);
+    let (connection, events) = if resumed {
+        connection::resume(&agent, dir.path(), "7", "earlier")
+    } else {
+        connection::connect(&agent, dir.path(), "7")
+    };
+    let mut session = Session {
+        connection,
+        events,
+        conversation: Conversation::default(),
+        _dir: dir,
+    };
+    session.prompt_and_finish("hi");
+    let Item::Reply { text, .. } = &session.conversation.items()[1] else {
+        panic!("no reply: {:?}", session.conversation.items());
+    };
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn codex_gets_the_instructions_of_the_mcp_server_as_its_system_prompt() {
+    for resumed in [false, true] {
+        let prompt = system_prompt("@agentclientprotocol/codex-acp", resumed);
+
+        assert_eq!(prompt["mode"], "append", "resumed: {resumed}");
+        let text = prompt["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("```mermaid"), "resumed {resumed}: {prompt}");
+    }
+}
+
+#[test]
+fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
+    for resumed in [false, true] {
+        let prompt = system_prompt("@agentclientprotocol/claude-agent-acp", resumed);
+
+        assert_eq!(prompt, serde_json::Value::Null, "resumed: {resumed}");
+    }
+}
