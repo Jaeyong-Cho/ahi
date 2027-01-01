@@ -60,8 +60,9 @@ that you can see, from its top when it does not fit. Otherwise it first scrolls 
 ## Other machines
 
 On macOS and Linux, the sidebar lists this computer, the hosts of `~/.ssh/config` and the machines
-of `config.toml`. A click attaches the window to the Server of that machine over `ssh`, and ahi
-comes back to it the next time it starts.
+of `config.toml`, under a Machines heading that opens and closes the list. A click on a machine
+attaches the window to its Server over `ssh` and closes the list, and ahi comes back to that machine
+the next time it starts.
 
 ```toml
 [[machine]]

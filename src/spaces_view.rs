@@ -17,7 +17,7 @@ use ahi::protocol::{Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -39,6 +39,8 @@ pub struct SpacesView {
     machine: Option<Machine>,
     /// Those that can be attached to beside this computer.
     machines: Vec<Machine>,
+    /// Whether the sidebar lists the machines under their heading.
+    machines_open: bool,
     /// Where the user types the directory of a new Space on another machine, as no folder picker
     /// shows those of one.
     path: Entity<InputState>,
@@ -125,6 +127,7 @@ impl SpacesView {
         let mut this = Self {
             machine,
             machines,
+            machines_open: config.machines_open,
             path,
             attachment: None,
             attaching: None,
@@ -142,6 +145,17 @@ impl SpacesView {
         };
         this.attach(window, cx);
         this
+    }
+
+    /// Lists the machines or not, and remembers the choice.
+    fn set_machines_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.machines_open = open;
+        if let Some(file) = crate::config_file()
+            && let Err(error) = config::save_machines_open(&file, open)
+        {
+            eprintln!("could not save {}: {error}", file.display());
+        }
+        cx.notify();
     }
 
     /// Leaves the Server for that of `machine`, and remembers the choice. The Agents go on where
@@ -454,7 +468,7 @@ impl SpacesView {
             })
     }
 
-    /// This computer and the others, when there are others.
+    /// This computer and the others, when there are others. Closed, only the heading.
     fn machine_list(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.machines.is_empty() && self.machine.is_none() {
             return None;
@@ -467,33 +481,54 @@ impl SpacesView {
         let machines = std::iter::once(None)
             .chain(unlisted.map(Some))
             .chain(self.machines.iter().map(Some));
-        let rows =
-            machines.enumerate().map(|(index, machine)| {
-                let name: SharedString = match machine {
-                    Some(machine) => machine.name.clone().into(),
-                    None => tr("This computer", "이 컴퓨터").into(),
-                };
-                let machine = machine.cloned();
-                Button::new(("machine", index))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .selected(machine == self.machine)
-                    .accessibility_label(name.clone())
-                    .child(div().w_full().truncate().child(name))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch(machine.clone(), window, cx)
-                    }))
-            });
-        Some(
-            v_flex()
-                .gap_1()
+        let open = self.machines_open;
+        let rows = machines.enumerate().map(|(index, machine)| {
+            let (icon, name): (_, SharedString) = match machine {
+                Some(machine) => (IconName::Server, machine.name.clone().into()),
+                None => (IconName::Laptop, tr("This computer", "이 컴퓨터").into()),
+            };
+            let machine = machine.cloned();
+            Button::new(("machine", index))
+                .ghost()
+                .small()
+                .w_full()
+                .selected(machine == self.machine)
+                .accessibility_label(name.clone())
                 .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Icon::new(icon))
+                        .child(div().min_w_0().truncate().child(name)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_machines_open(false, cx);
+                    this.switch(machine.clone(), window, cx)
+                }))
+        });
+        let (chevron, label) = if open {
+            (IconName::ChevronDown, tr("Collapse Machines", "머신 접기"))
+        } else {
+            (IconName::ChevronRight, tr("Expand Machines", "머신 펼치기"))
+        };
+        let heading = Button::new("machines")
+            .ghost()
+            .small()
+            .w_full()
+            .accessibility_label(label)
+            .child(
+                h_flex().w_full().gap_1().child(Icon::new(chevron)).child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(tr("Machines", "머신")),
-                )
-                .children(rows),
+                ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_machines_open(!open, cx)));
+        Some(
+            v_flex()
+                .gap_1()
+                .child(heading)
+                .when(open, |list| list.children(rows)),
         )
     }
 

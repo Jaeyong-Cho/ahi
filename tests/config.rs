@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ahi::config::{Agent, Config, Hint, save_language};
+use ahi::config::{Agent, Config, Hint, save_language, save_machines_open};
 use ahi::language::Language;
 
 #[test]
@@ -60,6 +60,35 @@ fn saving_leaves_a_malformed_file_alone() {
 
     assert!(save_language(&file, Language::Korean).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "language = ");
+}
+
+#[test]
+fn the_machines_are_closed_until_saved_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert!(!Config::load(&file).machines_open);
+
+    save_machines_open(&file, true).unwrap();
+    assert!(Config::load(&file).machines_open);
+    save_machines_open(&file, false).unwrap();
+
+    assert!(!Config::load(&file).machines_open);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\nmachines_open = false\n"
+    );
+}
+
+#[test]
+fn a_bad_machines_open_is_a_problem_and_closes_them() {
+    let config = load("machines_open = \"yes\"\n");
+
+    assert!(!config.machines_open);
+    let [problem] = &config.problems[..] else {
+        panic!("{:?}", config.problems);
+    };
+    assert!(problem.contains("machines_open"), "{problem}");
 }
 
 fn load(text: &str) -> Config {
