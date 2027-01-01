@@ -188,7 +188,7 @@ impl SpacesView {
                     .and_then(|tab| listed.iter().position(|(_, _, space)| space.holds(tab)));
                 let rows = listed.into_iter().map(|(name, tab, _)| (name, tab));
                 let rows = rows.collect();
-                self.list("Space", rows, selected, window, cx);
+                self.list(tr("Spaces", "Space"), rows, selected, window, cx);
             }
             Command::RenameTab => self.rename(window, cx),
             Command::CloseWindow => window.remove_window(),

@@ -9,8 +9,8 @@ record.
 
 ## Terminals
 
-On macOS and Linux, a newly added project opens a terminal with your shell, and the `+` of a project
-opens another. The terminals and conversations of a project are tabs. A shell goes on while the
+On macOS and Linux, a newly added Space opens a terminal with your shell, and the `+` of a Space
+opens another. The terminals and conversations of a Space are tabs. A shell goes on while the
 window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
 terminals yet.
 
@@ -36,14 +36,14 @@ give it to the shell or the prompt.
 
 | Chord | After `Ctrl+A` | What it does |
 | --- | --- | --- |
-| `N` | | Adds a project |
-| `T` | `c` | Opens a terminal in the project (on Windows, a conversation) |
+| `N` | | Adds a Space |
+| `T` | `c` | Opens a terminal in the Space (on Windows, a conversation) |
 | `W` | `x` | Closes the tab, with its shell and conversation, or the Child Session shown |
-| | `&` | Closes the project: all its terminals and conversations |
+| | `&` | Closes the Space: all its terminals and conversations |
 | `1` to `9` | `1` to `9` | Goes to that tab |
 | `[` and `]` with Shift | `p` and `n` | Goes to the previous or next tab |
 | | `w` | Lists the tabs to pick from |
-| | `s` | Lists the projects to pick from |
+| | `s` | Lists the Spaces to pick from |
 | | `,` | Renames the tab |
 | | `d` | Closes the window; shells and Agents go on |
 
@@ -51,14 +51,14 @@ In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc clos
 
 Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
 that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
-project takes the project off the list. Closing only a conversation that `claude` or `codex` opened,
+Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
 by `/exit` or its close button, returns to its shell; closing its tab ends both.
 
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured, the menu beside the `+` of a project offers two (on Windows the menu is the `+` itself,
-and a newly added project starts with Claude Code):
+configured, the menu beside the `+` of a Space offers two (on Windows the menu is the `+` itself,
+and a newly added Space starts with Claude Code):
 
 - Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
   It needs Node.js 22 or later and a signed-in Claude Code.
@@ -70,7 +70,7 @@ The first start of each downloads it and takes a while.
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
 `%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. `icon` is what
 the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left out.
-On Windows, with one Agent, `+` opens a conversation with it at once, and a newly added project starts
+On Windows, with one Agent, `+` opens a conversation with it at once, and a newly added Space starts
 with the
 first:
 

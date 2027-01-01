@@ -100,6 +100,31 @@ pub struct Session {
 }
 
 impl Session {
+    /// An open one with nothing in it, no Agent and no Parent, in a tab of its own.
+    fn new(id: SessionId, agent: String, directory: PathBuf) -> Session {
+        Session {
+            id,
+            agent,
+            conversation: Conversation::default(),
+            directory,
+            parent: None,
+            open: true,
+            terminal: None,
+            picks: false,
+            name: None,
+            connection: None,
+            acp: None,
+            settings: Vec::new(),
+            key: String::new(),
+            parent_key: None,
+            created: 0,
+            changed: 0,
+            unsaved: false,
+            read_only: None,
+            place: id.0,
+        }
+    }
+
     /// Whether it has no Agent running and one can be started to go on with it: to load its
     /// session, or to make the one that none ever made. One that is neither this nor connected can
     /// only be read.
@@ -358,31 +383,23 @@ impl Registry {
                 .unwrap_or_else(|| record.directory.clone());
             let space = registry.add_space(record.directory);
             registry.opened += 1;
+            let id = SessionId(registry.opened);
             registry.spaces[space].sessions.push(Session {
-                id: SessionId(registry.opened),
-                agent: record.agent,
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
                     c.set_unseen(record.status == Status::Done);
                     c
                 },
-                directory,
-                parent: None,
                 open: record.open,
-                terminal: None,
-                picks: false,
                 parent_key: record.parent,
                 name: record.name,
-                connection: None,
                 acp: record.acp,
                 settings: record.settings,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
-                place: registry.opened,
-                unsaved: false,
-                read_only: None,
+                ..Session::new(id, record.agent, directory)
             });
         }
         registry.link_parents();
@@ -617,25 +634,15 @@ impl Registry {
     fn insert(&mut self, directory: PathBuf, session: SessionSnapshot) {
         let space = self.add_space(directory);
         self.spaces[space].sessions.push(Session {
-            id: session.id,
-            agent: session.agent,
             conversation: session.conversation,
-            directory: session.directory,
             parent: session.parent,
-            open: true,
             terminal: session.terminal,
             picks: session.picks,
             name: session.name,
-            connection: None,
-            acp: None,
-            settings: Vec::new(),
-            key: String::new(),
-            parent_key: None,
-            created: 0,
             changed: session.changed,
             place: session.place,
-            unsaved: false,
             read_only: session.read_only,
+            ..Session::new(session.id, session.agent, session.directory)
         });
     }
 
@@ -740,15 +747,14 @@ impl Registry {
     /// Starts `agent` for a restored Session, to go on with it. `None` unless it is
     /// [`Session::resumable`]. The receiver is as that of [`Registry::open_session`].
     pub fn resume(&mut self, id: SessionId, agent: &Agent) -> Option<Receiver<Event>> {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let session = sessions.find(|session| session.id == id)?;
+        let session = self.session_mut(id)?;
         if !session.resumable() {
             return None;
         }
         let (directory, key) = (&session.directory, &session.key);
         let settings = session.settings.clone();
         let (connection, events) = match &session.acp {
-            Some(acp) if acp.unread => connection::load(agent, directory, key, &acp.id),
+            Some(acp) if acp.unread => connection::load(agent, directory, key, &acp.id, settings),
             Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
             None => connection::connect(agent, directory, key, settings),
         };
@@ -829,25 +835,15 @@ impl Registry {
         }
         let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
         space.sessions.push(Session {
-            id,
-            agent: agent.name.clone(),
-            conversation: Conversation::default(),
-            directory,
             parent,
-            open: true,
-            terminal: None,
-            picks: false,
             parent_key,
             name,
             connection: Some(connection),
-            acp: None,
             settings: defaults,
             key,
             created: now,
             changed: now,
-            place: id.0,
-            unsaved: false,
-            read_only: None,
+            ..Session::new(id, agent.name.clone(), directory)
         });
         (id, events)
     }
@@ -859,11 +855,7 @@ impl Registry {
         let Some(to) = self.spaces.iter().position(|space| space.holds(tab)) else {
             return;
         };
-        let found = self.spaces.iter_mut().find_map(|space| {
-            let at = space.sessions.iter().position(|s| s.id == id)?;
-            Some(space.sessions.remove(at))
-        });
-        let Some(mut session) = found else {
+        let Some(session) = self.move_to(id, to) else {
             return;
         };
         session.terminal = Some(terminal);
@@ -871,14 +863,22 @@ impl Registry {
         session.parent = None;
         session.parent_key = None;
         session.unsaved = true;
-        self.spaces[to].sessions.push(session);
+    }
+
+    /// Moves the Session, which no window holds, to the Space at `space`.
+    fn move_to(&mut self, id: SessionId, space: usize) -> Option<&mut Session> {
+        let session = self.spaces.iter_mut().find_map(|space| {
+            let at = space.sessions.iter().position(|s| s.id == id)?;
+            Some(space.sessions.remove(at))
+        })?;
+        self.spaces[space].sessions.push(session);
+        self.spaces[space].sessions.last_mut()
     }
 
     /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
     /// asks for one. Its Agent has yet to be started.
     pub fn direct(&mut self, id: SessionId, directory: PathBuf, model: Option<String>) {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        if let Some(session) = sessions.find(|s| s.id == id) {
+        if let Some(session) = self.session_mut(id) {
             session.directory = directory;
             if let Some(model) = model {
                 choose_model(&mut session.settings, model);
@@ -889,8 +889,7 @@ impl Registry {
 
     /// Has the windows ask the user which past conversation the Session is to be.
     pub fn pick(&mut self, id: SessionId) {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        if let Some(session) = sessions.find(|s| s.id == id) {
+        if let Some(session) = self.session_mut(id) {
             session.picks = true;
         }
     }
@@ -913,13 +912,10 @@ impl Registry {
     pub fn rename(&mut self, tab: Tab, name: Option<String>) -> bool {
         let named = match tab {
             Tab::Terminal(id) => self.terminal_mut(id).map(|terminal| terminal.name = name),
-            Tab::Session(id) => {
-                let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-                sessions.find(|session| session.id == id).map(|session| {
-                    session.name = name;
-                    session.unsaved = true;
-                })
-            }
+            Tab::Session(id) => self.session_mut(id).map(|session| {
+                session.name = name;
+                session.unsaved = true;
+            }),
         };
         named.is_some()
     }
@@ -1024,9 +1020,9 @@ impl Registry {
         of.max_by_key(|session| session.open)
     }
 
-    /// Opens the Session of `conversation` again, or else a new one in the Space of `space` for one
-    /// that ahi does not have, which [`Registry::resume`] then reads from the Agent. Its tab
-    /// stands at `place`.
+    /// Opens the Session of `conversation` again, or else a new one for one that ahi does not
+    /// have, which [`Registry::resume`] then reads from the Agent. Either is in the Space of
+    /// `space`, in a tab of its own at `place`, and no Child.
     pub fn reopen(
         &mut self,
         agent: &str,
@@ -1035,8 +1031,12 @@ impl Registry {
         directory: PathBuf,
         place: u64,
     ) -> SessionId {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        if let Some(session) = sessions.find(|s| s.is_of(agent, conversation)) {
+        let space = self.add_space(space);
+        let known = self.sessions().find(|s| s.is_of(agent, conversation));
+        if let Some(id) = known.map(|session| session.id) {
+            let session = self.move_to(id, space).expect("found above");
+            session.parent = None;
+            session.parent_key = None;
             session.open = true;
             session.terminal = None;
             session.picks = false;
@@ -1046,31 +1046,17 @@ impl Registry {
             return session.id;
         }
         let (id, now, key) = self.next_session();
-        let space = self.add_space(space);
         self.spaces[space].sessions.push(Session {
-            id,
-            agent: agent.to_owned(),
-            conversation: Conversation::default(),
-            directory,
-            parent: None,
-            open: true,
-            terminal: None,
-            picks: false,
-            parent_key: None,
-            name: None,
-            connection: None,
             acp: Some(AcpSession {
                 id: conversation.to_owned(),
                 loads: true,
                 unread: true,
             }),
-            settings: Vec::new(),
             key,
             created: now,
             changed: now,
             place,
-            unsaved: false,
-            read_only: None,
+            ..Session::new(id, agent.to_owned(), directory)
         });
         id
     }
@@ -1083,6 +1069,11 @@ impl Registry {
 
     pub fn session(&self, id: SessionId) -> Option<&Session> {
         self.sessions().find(|session| session.id == id)
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        sessions.find(|session| session.id == id)
     }
 
     /// The Session that `ahi` names `key`.
@@ -1127,16 +1118,13 @@ impl Registry {
     }
 
     pub fn take_defaults_feedback(&mut self, id: SessionId) -> Option<String> {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let session = sessions.find(|session| session.id == id)?;
-        session.conversation.defaults_feedback.take()
+        self.session_mut(id)?.conversation.defaults_feedback.take()
     }
 
     /// Whether the Session came to need the user with this event.
     pub fn apply(&mut self, id: SessionId, event: Event) -> bool {
-        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         // What its Agent said last may arrive after it was closed.
-        let Some(session) = sessions.find(|session| session.id == id && session.open) else {
+        let Some(session) = self.session_mut(id).filter(|session| session.open) else {
             return false;
         };
         let before = session.conversation.status();

@@ -2700,6 +2700,77 @@ fn a_resumed_conversation_takes_the_tab_of_the_current_session() {
 }
 
 #[test]
+fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_session() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let sub = home.0.path().join("sub");
+    let terminal = window.open_terminal(&home);
+    // In the Space of the Terminal, working below it.
+    window.type_in(terminal, "mkdir sub && cd sub && claude session\r");
+    let session = window.opened_by_command();
+    let acp = answered(&mut window, session, "session");
+    window.close(session);
+    window.client.send(Request::OpenSession {
+        directory: sub.clone(),
+        agent: "Claude Code".into(),
+    });
+    let current = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+
+    let resumed = resume_in_place(&mut window, current, &acp);
+
+    let space = window.registry.space_of(resumed).unwrap();
+    assert_eq!(space.directory, sub);
+    assert_eq!(space.tabs(), [Tab::Session(resumed)]);
+    home.stop();
+    let window = home.window_running("/bin/sh");
+    let open = window.registry.latest().unwrap();
+    assert_eq!(window.registry.space_of(open).unwrap().directory, sub);
+}
+
+#[test]
+fn a_reopened_child_has_a_tab_of_its_own_and_keeps_it() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["session", ["session"]]}}]"#
+    ));
+    let mut window = home.window();
+    let [_, (child, _)] = parent_and_child(&mut window, &home);
+    let before = window.items(child).len();
+    window.prompt(child, "session");
+    window.until(child, |s| {
+        s.conversation.items().len() == before + 2 && done(s)
+    });
+    let conversation = window.session(child).conversation.latest_reply();
+    let acp = conversation.unwrap().to_owned();
+    window.client.send(Request::Close { session: child });
+    while window.registry.session(child).is_some() {
+        window.next();
+    }
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: acp,
+    });
+    while window.registry.session(current).is_some() {
+        window.next();
+    }
+
+    assert!(
+        window.registry.spaces()[0]
+            .tabs()
+            .contains(&Tab::Session(child))
+    );
+    home.stop();
+    let window = home.window();
+    let tabs = window.registry.spaces()[0].tabs();
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+}
+
+#[test]
 fn a_conversation_made_outside_is_opened_with_its_history() {
     let home = Home::new(SESSIONS);
     let mut window = home.window();
@@ -2996,6 +3067,22 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
 }
 
 #[test]
+fn the_model_of_a_command_is_that_of_a_conversation_made_outside_that_it_resumes() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+
+    for command in [
+        "claude --resume outside-1 --model b model",
+        "codex resume outside-2 -m b model",
+    ] {
+        let (_, session) = typed(&mut window, &home, command);
+        window.until(session, |s| s.conversation.items().len() == 4 && done(s));
+        assert_eq!(replied(&window.items(session)[2..]), "b", "{command}");
+        window.close(session);
+    }
+}
+
+#[test]
 fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
@@ -3052,6 +3139,31 @@ fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
 }
 
 #[test]
+fn the_model_and_the_prompt_of_a_command_go_to_the_conversation_that_the_user_picks() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let (_, session) = typed(&mut window, &home, "claude session");
+    let stored = answered(&mut window, session, "session");
+    window.close(session);
+
+    // One that ahi has, and one made outside.
+    for (command, picked) in [
+        ("claude model --resume --model b", stored.as_str()),
+        ("claude --model b model -r", "outside-1"),
+    ] {
+        let (_, placeholder) = typed(&mut window, &home, command);
+        assert_eq!(window.items(placeholder), [], "{command}");
+
+        let picked = resume_in_place(&mut window, placeholder, picked);
+
+        window.until(picked, |s| s.conversation.items().len() == 4 && done(s));
+        assert_eq!(window.items(picked)[2], user("model"), "{command}");
+        assert_eq!(replied(&window.items(picked)[2..]), "b", "{command}");
+        window.close(picked);
+    }
+}
+
+#[test]
 fn a_command_says_why_it_cannot_continue_or_resume() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
@@ -3066,6 +3178,22 @@ fn a_command_says_why_it_cannot_continue_or_resume() {
     let other = window.open_terminal(&home);
     window.type_in(other, &format!("claude --resume {acp}; echo status=$?\r"));
     window.until_screen(other, |screen| screen.contains("status=1"));
+    assert_eq!(window.sessions().count(), 1);
+
+    // Not an older one in place of the last, which is open.
+    window.close(session);
+    window.type_in(terminal, "clear; claude session\r");
+    let older = window.opened_by_command();
+    answered(&mut window, older, "session");
+    window.close(older);
+    window.type_in(terminal, "clear; claude session\r");
+    let last = window.opened_by_command();
+    answered(&mut window, last, "session");
+    let third = window.open_terminal(&home);
+    window.type_in(third, "claude -c; echo status=$?\r");
+    window.until_screen(third, |screen| {
+        screen.contains("already open") && screen.contains("status=1")
+    });
     assert_eq!(window.sessions().count(), 1);
 }
 
