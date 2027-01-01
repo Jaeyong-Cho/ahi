@@ -399,6 +399,18 @@ impl Server {
                 }
             }
             Request::Close { session } => self.close(session),
+            Request::CloseTerminal { terminal } => self.close_terminal(terminal),
+            Request::CloseSpace { directory } => self.close_space(&directory),
+            Request::Rename { tab, name } => {
+                let name = name.trim();
+                let name = (!name.is_empty()).then(|| name.to_owned());
+                if self.registry.rename(tab, name.clone()) {
+                    self.broadcast(|_| Message::Renamed {
+                        tab,
+                        name: name.clone(),
+                    });
+                }
+            }
             Request::Conversations { session } => self.list(client, session),
             Request::Resume {
                 session,
@@ -560,6 +572,22 @@ impl Server {
     fn close(&mut self, session: SessionId) {
         let closed = self.registry.close(session);
         self.closed(closed);
+    }
+
+    fn close_space(&mut self, directory: &Path) {
+        let spaces = self.registry.spaces();
+        let Some(space) = spaces.iter().find(|space| space.directory == directory) else {
+            return;
+        };
+        // Closing one closes those below it, and closing again does nothing.
+        let sessions: Vec<SessionId> = space.sessions.iter().map(|s| s.id).collect();
+        let terminals: Vec<TerminalId> = space.terminals.iter().map(|t| t.id).collect();
+        for id in terminals {
+            self.close_terminal(id);
+        }
+        for id in sessions {
+            self.close(id);
+        }
     }
 
     /// Ends what goes with the Sessions that the Registry closed, and tells the windows.

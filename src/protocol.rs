@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::question::{Answer, Question};
-use crate::registry::{SessionId, Terminal, TerminalId};
+use crate::registry::{SessionId, Tab, Terminal, TerminalId};
 use crate::screen::{ScreenUpdate, Size};
 
 /// That of this program, which each side tells the other.
@@ -76,6 +76,20 @@ pub enum Request {
     /// Ends the Agent of the Session and of all below it. Their records are kept.
     Close {
         session: SessionId,
+    },
+    /// Ends the shell of the Terminal.
+    CloseTerminal {
+        terminal: TerminalId,
+    },
+    /// Closes every tab of the Space of `directory`, its Terminals and its Sessions, which leaves
+    /// the Space unlisted.
+    CloseSpace {
+        directory: PathBuf,
+    },
+    /// Names the tab in every window. An empty `name` takes the name from it.
+    Rename {
+        tab: Tab,
+        name: String,
     },
     /// The user has the Session in front of them, with its turn over: it is idle, in every window.
     Seen {
@@ -183,6 +197,11 @@ pub enum Message {
         terminal: Terminal,
         /// Whether this window asked for it.
         yours: bool,
+    },
+    /// The tab now has this name, or none.
+    Renamed {
+        tab: Tab,
+        name: Option<String>,
     },
     TerminalScreen {
         terminal: TerminalId,

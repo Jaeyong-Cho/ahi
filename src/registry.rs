@@ -36,10 +36,12 @@ pub struct TerminalId(u64);
 pub struct Terminal {
     pub id: TerminalId,
     pub screen: Screen,
+    /// The one the user gave its tab. The Server does not keep it across restarts.
+    pub name: Option<String>,
 }
 
 /// What a Space shows as a tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tab {
     Terminal(TerminalId),
     Session(SessionId),
@@ -423,6 +425,10 @@ impl Registry {
                     yours,
                 }
             }
+            Message::Renamed { tab, name } => {
+                self.rename(tab, name);
+                Change::Nothing
+            }
             Message::TerminalScreen { terminal, update } => {
                 if let Some(terminal) = self.terminal_mut(terminal) {
                     terminal.screen.apply(update);
@@ -695,8 +701,27 @@ impl Registry {
         self.opened += 1;
         let id = TerminalId(self.opened);
         let screen = Screen::default();
-        self.spaces[space].terminals.push(Terminal { id, screen });
+        self.spaces[space].terminals.push(Terminal {
+            id,
+            screen,
+            name: None,
+        });
         id
+    }
+
+    /// Gives the tab `name`, or takes its name from it. Whether there is such a tab.
+    pub fn rename(&mut self, tab: Tab, name: Option<String>) -> bool {
+        let named = match tab {
+            Tab::Terminal(id) => self.terminal_mut(id).map(|terminal| terminal.name = name),
+            Tab::Session(id) => {
+                let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+                sessions.find(|session| session.id == id).map(|session| {
+                    session.name = name;
+                    session.unsaved = true;
+                })
+            }
+        };
+        named.is_some()
     }
 
     pub fn close_terminal(&mut self, id: TerminalId) {
