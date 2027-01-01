@@ -50,6 +50,10 @@ _Avoid_: subagent, helper, worker
 **Parent**:
 The **Session** whose **Agent** started a **Child Session**.
 
+**Role**:
+A named set of instructions that the **Agent** of a **Child Session** works under, such as one that a plugin defines.
+_Avoid_: subagent type, persona
+
 **Command**:
 What an **Agent** lists as runnable by a prompt that starts with `/` and its name, such as one of its own or a skill. A skill that the **Agent** names `$name` is the **Command** `name`, or `$name` when another **Command** has that name.
 _Avoid_: slash command, action
