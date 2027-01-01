@@ -78,7 +78,8 @@ fn spaces_sessions_and_conversations_are_there_after_a_restart() {
         let mut registry = load(&store);
         registry.add_space(empty.path().into());
         // A Session that nothing was sent to is not worth keeping.
-        let _unused = registry.open_session(0, &agent);
+        let space = registry.spaces()[0].id;
+        let _unused = registry.open_session(space, &agent);
         registry.save();
         items(&registry)
     };
