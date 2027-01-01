@@ -271,6 +271,7 @@ dependencies = [
  "glob",
  "gpui-kit",
  "ignore",
+ "jiff 0.2.46",
  "libc",
  "markdown",
  "merman",

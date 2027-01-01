@@ -11,6 +11,8 @@ pub mod keys;
 pub mod language;
 pub mod machines;
 pub mod mcp;
+pub mod model_command;
+pub mod picks;
 pub mod protocol;
 pub mod question;
 pub mod registry;
@@ -22,6 +24,7 @@ pub mod shortcuts;
 pub mod store;
 mod terminal;
 pub mod update;
+pub mod usage;
 
 /// For a program that is run on Windows: no console flashes up.
 #[cfg(windows)]

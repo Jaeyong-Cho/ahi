@@ -189,6 +189,13 @@ pub struct Conversation {
     commands: Vec<Command>,
     pub settings: Vec<crate::connection::Setting>,
     pub setting_error: Option<String>,
+    /// Whether the Agent has started, and so told what settings it has.
+    #[serde(default)]
+    ready: bool,
+    /// How many applies of model settings wait for the Agent.
+    #[serde(default)]
+    applying: usize,
+    /// What saving or clearing the defaults came to. A window takes it, to show it for a while.
     #[serde(default)]
     pub defaults_feedback: Option<String>,
     #[serde(default)]
@@ -218,6 +225,7 @@ impl Conversation {
     /// Ends the open turn when its Agent is gone and can tell no more.
     pub fn close(&mut self) {
         self.working = false;
+        self.applying = 0;
         for item in &mut self.items {
             if let Item::Reply { ended, .. } = item {
                 *ended = true;
@@ -241,6 +249,16 @@ impl Conversation {
                 Item::Reply { text, .. } => Some(text.as_str()),
                 _ => None,
             })
+    }
+
+    /// Whether model settings wait for the Agent.
+    pub fn applying(&self) -> bool {
+        self.applying > 0
+    }
+
+    /// The model settings of the Agent, or `None` while it has yet to tell whether it has any.
+    pub fn offered_settings(&self) -> Option<&[crate::connection::Setting]> {
+        (self.ready || !self.settings.is_empty()).then_some(&self.settings[..])
     }
 
     pub fn commands(&self) -> &[Command] {
@@ -285,10 +303,16 @@ impl Conversation {
                 self.settings = settings;
                 self.setting_error = None;
             }
+            Event::Ready => self.ready = true,
             Event::SettingFailed(error) => self.setting_error = Some(error),
+            Event::Applying => self.applying += 1,
+            Event::Applied { failures, .. } => {
+                self.applying = self.applying.saturating_sub(1);
+                self.setting_error = (!failures.is_empty()).then(|| failures.join("\n"));
+            }
             Event::DefaultsFeedback(message) => self.defaults_feedback = Some(message),
             Event::DefaultsFailed(failures) => self.default_failures = failures,
-            Event::DefaultsRequested { .. } => {}
+            Event::ClearRequested { .. } => {}
             Event::Usage { context, cost } => {
                 self.context = context;
                 self.cost = cost;
@@ -328,7 +352,12 @@ impl Conversation {
                     self.items.push(Item::User(text));
                 }
             },
-            Event::Loaded => self.close(),
+            // What waits for the Agent that read it still does.
+            Event::Loaded => {
+                let applying = self.applying;
+                self.close();
+                self.applying = applying;
+            }
             Event::Prompted(text) => {
                 self.working = true;
                 self.unseen = true;
@@ -424,6 +453,8 @@ impl Conversation {
                 self.stop_tool_calls();
             }
             Event::Failed(why) => {
+                // A dead Agent takes no more of what waits.
+                self.applying = 0;
                 self.end_turn();
                 self.stop_tool_calls();
                 let error = Item::Error(why);

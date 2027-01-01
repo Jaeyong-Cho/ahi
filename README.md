@@ -68,8 +68,10 @@ and a newly added project starts with Claude Code):
 The first start of each downloads it and takes a while.
 
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
-`%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. On Windows,
-with one Agent, `+` opens a conversation with it at once, and a newly added project starts with the
+`%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. `icon` is what
+the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left out.
+On Windows, with one Agent, `+` opens a conversation with it at once, and a newly added project starts
+with the
 first:
 
 ```toml
@@ -77,6 +79,7 @@ first:
 name = "Gemini CLI"
 command = "gemini"
 args = ["--experimental-acp"]
+icon = "bot"
 ```
 
 ahi gives each conversation an MCP server of its own, `ahi mcp`, whose instructions have the Agent
@@ -112,8 +115,9 @@ that you can see, from its top when it does not fit. Otherwise it first scrolls 
 ## Other machines
 
 On macOS and Linux, the sidebar lists this computer, the hosts of `~/.ssh/config` and the machines
-of `config.toml`. A click attaches the window to the Server of that machine over `ssh`, and ahi
-comes back to it the next time it starts.
+of `config.toml`, under a Machines heading that opens and closes the list. A click on a machine
+attaches the window to its Server over `ssh` and closes the list, and ahi comes back to that machine
+the next time it starts.
 
 ```toml
 [[machine]]

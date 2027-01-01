@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 enum Step {
     Status,
+    /// Usage near its limits, in large counts: what `Status` tells, with other numbers.
+    HighUsage,
     Model,
     ModelSettings,
     /// Milliseconds until a setting is confirmed.
@@ -458,6 +460,32 @@ fn main() -> Result<()> {
                                                 QuotaMeter::new("weekly")
                                                     .label("Weekly")
                                                     .used_percent(61.),
+                                            ],
+                                        )]),
+                                    )?;
+                                }
+                                Step::HighUsage => {
+                                    update(SessionUpdate::TokenUsage(TokenUsage::new(
+                                        Usage::new(1_200_000)
+                                            .input_tokens(128_000)
+                                            .output_tokens(950),
+                                    )))?;
+                                    update(SessionUpdate::UsageUpdate(
+                                        UsageUpdate::new(9000, 10000).cost(Cost::new(12.5, "USD")),
+                                    ))?;
+                                    let reset = jiff::Timestamp::now()
+                                        + jiff::SignedDuration::from_mins(3 * 60 + 12);
+                                    connection.send_notification(
+                                        QuotaStatusUpdateNotification::new(vec![QuotaPool::new(
+                                            "account",
+                                            vec![
+                                                QuotaMeter::new("weekly")
+                                                    .label("Weekly")
+                                                    .used_percent(95.)
+                                                    .resets_at(reset.to_string()),
+                                                QuotaMeter::new("monthly")
+                                                    .label("Monthly")
+                                                    .used_percent(12.),
                                             ],
                                         )]),
                                     )?;

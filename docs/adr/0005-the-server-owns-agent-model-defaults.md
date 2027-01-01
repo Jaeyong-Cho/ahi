@@ -1,13 +1,16 @@
 # The Server owns Agent Model Defaults
 
-The model picker can save the current model settings for future Sessions. The Server
+Applying a choice in the model picker also saves the model settings for future
+Sessions, as `/model` of Claude Code does: a user who had to save them apart chose
+model and effort again in every Session. Other open Sessions keep theirs. The Server
 owns those defaults because it starts every Session and can serve several windows.
 The configured Agent name scopes the defaults across Spaces on the same Machine.
 
-The Server takes the confirmed settings from the Conversation, after the selections
-still waiting for the Agent, and writes their ordered ACP setting IDs and values to `agent-model-defaults.json` through the
-Store. Save and clear replace the file atomically. The picker reports the result
-after the write, and future Sessions keep the previous defaults if the write fails.
+The Server takes the confirmed settings from the Conversation once the Agent has gone
+through an apply, and writes their ordered ACP setting IDs and values to
+`agent-model-defaults.json` through the Store. Save and clear replace the file
+atomically. The status line reports the result after the write, for a few seconds, as
+applying closes the picker. Future Sessions keep the previous defaults if the write fails.
 When the file is absent, the Server starts with an empty map.
 
 The Server captures the defaults when it opens a new Session, including a Child
@@ -27,3 +30,17 @@ prompt used. A record without them keeps what the Agent loads.
 
 Agent Model Defaults belong to the Store. Agent configuration files continue to
 describe how to start the Agent.
+
+The window opens the picker for the prompts `/model` and `/effort`, and applies a value
+written after them, instead of sending them to the Agent, which could only answer with
+text. An Agent that offers no such setting over ACP still gets the prompt. While an
+apply waits for the Agent, which may then offer the setting, the command waits too.
+
+The picker sends only the values the user picked, also one equal to what the Session holds.
+The values it shows can be older than an apply that waits for the turn to end, and sending
+them all would undo that one. The Server still saves all that the Agent confirms.
+
+An Agent offers the efforts of a model only once the session uses that model. The picker
+so applies the model and the other settings together, and when the new model lacks a
+value, the Session takes and saves what the Agent confirmed, and says so. Asking for the
+model first would cost a second step, and during a turn a wait until it ends.

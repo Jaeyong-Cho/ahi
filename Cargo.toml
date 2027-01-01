@@ -31,6 +31,8 @@ merman = { version = "=0.14.0", default-features = false, features = [
 ] }
 # The files a `@` in the prompt completes to, without what git ignores.
 ignore = "0.4"
+# Reads when a quota resets. gpui already builds it.
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 # The MCP server that `ahi mcp` is for an Agent.
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }

@@ -13,8 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
+use ahi::config::AgentIcon;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
-use ahi::protocol::{Closing, Ending, PastConversation, ReadOnly, Request, VERSION};
+use ahi::picks::Picks;
+use ahi::protocol::{Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
@@ -559,7 +561,11 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     let home = Home::new("[]");
     std::fs::create_dir(home.0.path().join("proj")).unwrap();
     let (client, snapshot) = client::through(home.command(&["connect"])).unwrap();
-    assert_eq!(snapshot.agents, ["Fake"]);
+    let fake = ListedAgent {
+        name: "Fake".into(),
+        icon: AgentIcon::Bot,
+    };
+    assert_eq!(snapshot.agents, [fake]);
     let mut window = Window::of((client, snapshot));
     let mut add = |directory: &str| {
         window.client.send(Request::AddSpace {
@@ -596,6 +602,26 @@ fn a_window_is_told_what_is_wrong_in_the_config_of_the_server() {
         snapshot.problems[0].starts_with("config.toml: language"),
         "{:?}",
         snapshot.problems
+    );
+}
+
+#[test]
+fn a_window_is_told_the_icon_of_each_agent_of_the_server() {
+    let home = Home::new("[]");
+    let config = "[[agents]]\nname = \"One\"\ncommand = \"true\"\nicon = \"codex\"\n\
+                  [[agents]]\nname = \"Two\"\ncommand = \"true\"\nicon = \"claude\"\n";
+    std::fs::write(home.directory().join("config.toml"), config).unwrap();
+
+    let (_client, snapshot) = client::through(home.command(&["connect"])).unwrap();
+
+    let listed: Vec<_> = snapshot
+        .agents
+        .iter()
+        .map(|agent| (agent.name.as_str(), agent.icon))
+        .collect();
+    assert_eq!(
+        listed,
+        [("One", AgentIcon::Codex), ("Two", AgentIcon::Claude)]
     );
 }
 
@@ -1674,11 +1700,7 @@ fn a_stale_model_choice_reports_an_error_and_model_commands_still_reach_the_agen
     let mut window = home.window();
     let session = window.open_session(&home);
     window.until(session, |s| !s.conversation.settings.is_empty());
-    window.client.send(Request::Select {
-        session,
-        id: "model".into(),
-        value: "removed".into(),
-    });
+    send_apply(&window, session, &[("model", "removed")]);
     window.prompt(session, "/model");
     window.until(session, |s| done(s) && !s.conversation.items().is_empty());
     assert!(window.items(session).contains(&reply("/model", true)));
@@ -1701,18 +1723,29 @@ fn stored_agent_defaults_are_applied_before_the_first_prompt() {
     assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/128K");
 }
 
-fn select_setting(window: &mut Window, session: SessionId, id: &str, value: &str) {
-    window.client.send(Request::Select {
-        session,
-        id: id.into(),
-        value: value.into(),
-    });
-    window.until(session, |s| {
-        s.conversation
-            .settings
-            .iter()
-            .any(|o| o.id == id && o.current == value)
-    });
+fn send_apply(window: &Window, session: SessionId, settings: &[(&str, &str)]) {
+    let settings = settings
+        .iter()
+        .map(|&(id, value)| (id.into(), value.into()))
+        .collect();
+    window.client.send(Request::Apply { session, settings });
+}
+
+/// Applies what the picker of a window asks for once the user picked `picks`.
+fn send_picks(window: &Window, session: SessionId, values: &[(&str, &str)]) {
+    let mut picks = Picks::default();
+    for &(id, value) in values {
+        picks.pick(id, value.into(), id == "model");
+    }
+    let settings = picks.wanted(&window.session(session).conversation.settings);
+    window.client.send(Request::Apply { session, settings });
+}
+
+/// Applies `settings` and waits until the Server has saved what the Agent confirmed.
+fn apply(window: &mut Window, session: SessionId, settings: &[(&str, &str)]) {
+    send_apply(window, session, settings);
+    window.until(session, |s| s.conversation.applying());
+    window.until(session, |s| !s.conversation.applying());
 }
 
 fn defaults_feedback(window: &mut Window, session: SessionId, expected: &str) {
@@ -1748,16 +1781,30 @@ fn defaults_survive_a_restart_for_new_sessions_but_resume_uses_its_own_settings(
     let source = window.open_session(&home);
     window.until(source, |s| !s.conversation.settings.is_empty());
     assert_eq!(window.session(source).conversation.settings[0].current, "a");
-    select_setting(&mut window, source, "model", "b");
-    select_setting(&mut window, source, "effort", "High");
-    select_setting(&mut window, source, "context_window_size", "128K");
-    window
-        .client
-        .send(Request::SaveAgentDefaults { session: source });
-    defaults_feedback(&mut window, source, "Agent Model Defaults saved for Fake.");
-
-    select_setting(&mut window, source, "effort", "Medium");
-    select_setting(&mut window, source, "context_window_size", "64K");
+    apply(
+        &mut window,
+        source,
+        &[
+            ("model", "b"),
+            ("effort", "Medium"),
+            ("context_window_size", "64K"),
+        ],
+    );
+    // A Session that is open when another applies keeps its own.
+    let chooser = window.open_session(&home);
+    window.until(chooser, |s| !s.conversation.settings.is_empty());
+    // The model comes first, whatever the order.
+    apply(
+        &mut window,
+        chooser,
+        &[
+            ("context_window_size", "128K"),
+            ("effort", "High"),
+            ("model", "b"),
+        ],
+    );
+    defaults_feedback(&mut window, chooser, "Agent Model Defaults saved for Fake.");
+    assert_eq!(window.session(chooser).conversation.setting_error, None);
     assert_eq!(
         replied(&turn(&mut window, source, "source")),
         "b/Medium/64K"
@@ -1823,7 +1870,12 @@ fn unavailable_or_rejected_defaults_leave_the_session_usable_and_identify_each_f
     assert_eq!(replied(&turn(&mut window, session, "first")), "b");
     let failures = &window.session(session).conversation.default_failures;
     assert_eq!(failures.len(), 3);
-    for pair in ["retired = x", "effort = High", "context_window_size = 256K"] {
+    for pair in [
+        // Never offered, so there is no name for it.
+        "retired = x",
+        "Reasoning effort = High",
+        "Context window size = 256K",
+    ] {
         assert!(
             failures.iter().any(|failure| failure.starts_with(pair)),
             "{failures:?}"
@@ -1846,8 +1898,14 @@ fn a_failed_defaults_write_is_reported_and_keeps_the_previous_defaults() {
     let mut window = home.window();
     let session = window.open_session(&home);
     assert_eq!(replied(&turn(&mut window, session, "first")), "b");
-    select_setting(&mut window, session, "model", "a");
-    window.client.send(Request::SaveAgentDefaults { session });
+    apply(&mut window, session, &[("model", "a")]);
+    let error = window.session(session).conversation.setting_error.clone();
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.starts_with("Could not save")),
+        "{error:?}"
+    );
     defaults_feedback(
         &mut window,
         session,
@@ -1881,7 +1939,7 @@ fn a_reopened_session_keeps_a_setting_its_agent_forgot() {
     let mut window = home.window();
     let session = window.open_session(&home);
     turn(&mut window, session, "one");
-    select_setting(&mut window, session, "model", "b");
+    apply(&mut window, session, &[("model", "b")]);
     window.client.close();
     home.stop();
 
@@ -1940,49 +1998,88 @@ fn a_default_that_a_later_one_reset_is_reported() {
     assert_eq!(replied(&turn(&mut window, session, "first")), "b/High/32K");
     let failures = &window.session(session).conversation.default_failures;
     assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].starts_with("context_window_size = 64K"));
+    assert!(failures[0].starts_with("Context window size = 64K"));
 }
 
 #[test]
-fn a_save_waits_for_the_selection_before_it() {
+fn a_clear_waits_for_the_apply_before_it() {
     let home = Home::new(r#"["status","model",{"slow_select":500}]"#);
     let mut window = home.window();
     let session = window.open_session(&home);
     window.until(session, |s| !s.conversation.settings.is_empty());
 
-    window.client.send(Request::Select {
-        session,
-        id: "model".into(),
-        value: "b".into(),
-    });
-    window.client.send(Request::SaveAgentDefaults { session });
-    window.until(session, |s| s.conversation.defaults_feedback.is_some());
+    send_apply(&window, session, &[("model", "b")]);
+    window.client.send(Request::ClearAgentDefaults { session });
+    defaults_feedback(&mut window, session, "Agent Model Defaults cleared");
 
     let next = window.open_session(&home);
-    assert_eq!(replied(&turn(&mut window, next, "first")), "b");
+    assert_eq!(replied(&turn(&mut window, next, "first")), "a");
 }
 
 #[test]
-fn a_selection_that_the_one_before_it_withdrew_is_not_sent() {
-    let home = Home::new(r#"["status","model_settings",{"slow_select":300}]"#);
+fn a_value_that_the_new_model_lacks_is_skipped_told_and_not_saved() {
+    let home = Home::new(r#"["status","model_settings"]"#);
     let mut window = home.window();
     let session = window.open_session(&home);
     window.until(session, |s| !s.conversation.settings.is_empty());
-    select_setting(&mut window, session, "model", "b");
+    apply(&mut window, session, &[("model", "b"), ("effort", "High")]);
 
-    for (id, value) in [("model", "a"), ("effort", "High")] {
-        window.client.send(Request::Select {
-            session,
-            id: id.into(),
-            value: value.into(),
-        });
-    }
+    apply(&mut window, session, &[("model", "a"), ("effort", "High")]);
 
-    assert_eq!(
-        replied(&turn(&mut window, session, "first")),
-        "a/Medium/32K"
+    // By the names that the picker shows.
+    let error = window.session(session).conversation.setting_error.clone();
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.starts_with("Reasoning effort = High")),
+        "{error:?}"
     );
-    assert!(window.session(session).conversation.setting_error.is_some());
+    let next = window.open_session(&home);
+    assert_eq!(replied(&turn(&mut window, next, "first")), "a/Medium/32K");
+}
+
+#[test]
+fn an_apply_during_a_turn_waits_for_its_end_and_every_window_knows() {
+    let home = Home::new(r#"["status",{"wait":1500},"model_settings"]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+    window.prompt(session, "one");
+
+    send_apply(&window, session, &[("model", "b")]);
+    window.until(session, |s| s.conversation.applying());
+    let mut second = home.window();
+    assert!(second.session(session).conversation.applying());
+    assert_eq!(second.status(session), Status::Working);
+
+    second.until(session, |s| !s.conversation.applying());
+    assert_eq!(second.status(session), Status::Done);
+    assert_eq!(
+        second.session(session).conversation.settings[0].current,
+        "b"
+    );
+    assert_eq!(replied(&turn(&mut second, session, "two")), "b/Medium/32K");
+}
+
+#[test]
+fn an_apply_during_a_turn_leaves_alone_what_the_user_did_not_pick() {
+    let home = Home::new(r#"["status","toggle",{"wait":1500},"model_settings"]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| !s.conversation.settings.is_empty());
+    window.prompt(session, "one");
+
+    send_picks(&window, session, &[("model", "b")]);
+    window.until(session, |s| s.conversation.applying());
+    // The Session still has the old model, which the user does not ask for again.
+    send_picks(&window, session, &[("fast", "true")]);
+    window.until(session, |s| done(s) && !s.conversation.applying());
+
+    let next = window.open_session(&home);
+    assert_eq!(
+        replied(&turn(&mut window, next, "first")),
+        "b/Medium/32K/fast"
+    );
 }
 
 #[test]
@@ -2002,11 +2099,7 @@ fn a_boolean_model_setting_is_selected_saved_and_restored() {
         window.session(source).conversation.settings
     );
     turn(&mut window, source, "one");
-    select_setting(&mut window, source, "fast", "true");
-    window
-        .client
-        .send(Request::SaveAgentDefaults { session: source });
-    window.until(source, |s| s.conversation.defaults_feedback.is_some());
+    apply(&mut window, source, &[("fast", "true")]);
     window.client.close();
     home.stop();
 
@@ -3299,4 +3392,27 @@ fn closing_asks_first_while_an_agent_of_what_would_close_is_at_work() {
         assert_eq!(window.ask_close(closing), Some((true, false)));
     }
     assert!(window.registry.session(session).is_some());
+}
+
+#[test]
+fn a_window_learns_the_model_settings_once_the_agent_has_started_even_when_it_has_none() {
+    let home = Home::new(r#"["prompt",{"load_session":[]}]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| {
+        s.conversation.offered_settings() == Some(&[][..])
+    });
+    turn(&mut window, session, "first");
+
+    // Restored, nothing is known until its Agent is started again.
+    home.stop();
+    let mut window = home.window();
+    assert_eq!(
+        window.session(session).conversation.offered_settings(),
+        None
+    );
+    window.client.send(Request::Inspect { session });
+    window.until(session, |s| {
+        s.conversation.offered_settings() == Some(&[][..])
+    });
 }

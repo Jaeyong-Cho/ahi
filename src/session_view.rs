@@ -3,18 +3,24 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use ahi::completion::{EXIT, RESUME};
+use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
+use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
+use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
+    popover::Popover,
+    progress::Progress,
     text::{MarkdownExtensions, TextView, TextViewStyle},
     v_flex,
 };
@@ -24,10 +30,14 @@ use smol::channel::Sender;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::spaces_view::{at_work, confirm_end};
 use crate::tool_call_view::ToolCallView;
+
+/// A narrower window has no usage bars in its status line: the numbers stay.
+const BARS_FROM: Pixels = px(800.);
 
 /// A card that a key is meant for.
 enum Reveal {
@@ -37,9 +47,12 @@ enum Reveal {
     Form(usize),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// How long the status line tells what became of the Agent Model Defaults.
+const NOTICE: Duration = Duration::from_secs(6);
+
+/// What floats above the status line.
 enum Panel {
-    Model,
+    Model(Picker),
     Usage,
 }
 
@@ -50,6 +63,15 @@ pub struct SessionView {
     /// To the Server, which has its Agent.
     requests: Sender<Request>,
     panel: Option<Panel>,
+    /// Held by the model picker.
+    picker_focus: FocusHandle,
+    /// Set from the close of a panel until the prompt takes the focus back.
+    refocus: bool,
+    /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
+    /// apply. The composer keeps it meanwhile, and editing it there calls it off.
+    waiting: Option<SharedString>,
+    /// What became of the Agent Model Defaults, with the task that takes it away.
+    notice: Option<(String, Task<()>)>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -96,8 +118,9 @@ impl SessionView {
                     ComposerEvent::Resume(past) => this.resume(past, window, cx),
                 },
             ),
-            cx.observe(&registry, |this, _, cx| {
-                this.take_commands(cx);
+            cx.observe_in(&registry, window, |this, _, window, cx| {
+                this.send_waiting(window, cx);
+                this.take_feedback(cx);
                 cx.notify();
             }),
         ];
@@ -106,6 +129,10 @@ impl SessionView {
             id,
             requests,
             panel: None,
+            picker_focus: cx.focus_handle(),
+            refocus: false,
+            waiting: None,
+            notice: None,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -120,8 +147,6 @@ impl SessionView {
             pinned: false,
             _subscriptions: subscriptions,
         };
-        // A Session that another window left may have them already.
-        this.take_commands(cx);
         // `claude --resume` asks which conversation it is to be.
         let session = this.registry.read(cx).session(id);
         if session.is_some_and(|s| s.picks && s.conversation.items().is_empty())
@@ -136,13 +161,77 @@ impl SessionView {
         this
     }
 
-    /// Has the composer complete the commands that the Agent has.
-    fn take_commands(&self, cx: &mut Context<Self>) {
-        if let Some(session) = self.registry.read(cx).session(self.id) {
-            let commands = session.conversation.commands().to_vec();
-            self.composer
-                .update(cx, |composer, cx| composer.set_commands(&commands, cx));
+    /// Has the Server tell what the Agent of this Session offers and uses, resuming it if need be.
+    fn inspect(&self) {
+        self.send_request(|session| Request::Inspect { session });
+    }
+
+    /// Opens the model picker with the setting of the id `row` highlighted, or the effort.
+    fn open_picker(&mut self, row: Option<String>, cx: &mut Context<Self>) {
+        self.panel = Some(Panel::Model(Picker::at(row)));
+        self.inspect();
+        cx.notify();
+    }
+
+    pub fn edit_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Picker, &[Setting]),
+    ) {
+        if let Some(Panel::Model(picker)) = &mut self.panel
+            && let Some(session) = self.registry.read(cx).session(self.id)
+        {
+            edit(picker, &session.conversation.settings);
+            cx.notify();
         }
+    }
+
+    /// Applies what the picker shows, and closes it.
+    pub fn apply_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(Panel::Model(picker)), Some(session)) =
+            (&self.panel, self.registry.read(cx).session(self.id))
+        else {
+            return;
+        };
+        let settings = picker.picks.wanted(&session.conversation.settings);
+        // There is nothing to apply before the Agent offers any. With nothing picked, applying
+        // still saves what the Session holds as the defaults.
+        if session.conversation.settings.is_empty() {
+            return;
+        }
+        self.send_request(|session| Request::Apply { session, settings });
+        self.close_panel(window, cx);
+    }
+
+    pub fn send_request(&self, request: impl FnOnce(SessionId) -> Request) {
+        // Fails only once the Server is gone, which the window then says.
+        let _ = self.requests.try_send(request(self.id));
+    }
+
+    pub fn focus_picker(&self, window: &mut Window, cx: &mut App) {
+        self.picker_focus.focus(window, cx);
+    }
+
+    /// Closes the panel and gives the prompt the focus back.
+    fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = None;
+        self.refocus = true;
+        // On the next frame: Reply text under an outside click takes the focus later than this,
+        // in a deferred call of its own.
+        cx.on_next_frame(window, |this, window, cx| {
+            // Not once another panel or Session has taken over.
+            if std::mem::take(&mut this.refocus) && this.panel.is_none() {
+                this.focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Another Session is shown in its place.
+    pub fn hide(&mut self) {
+        self.panel = None;
+        self.refocus = false;
+        self.waiting = None;
     }
 
     /// Puts the cursor in the prompt input.
@@ -151,8 +240,9 @@ impl SessionView {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// One turn at a time: what is typed while the Agent works stays in the input. `/exit` is
-    /// taken at any time.
+    /// `/exit` is taken at any time. `/model` and `/effort` are for ahi where the Agent offers the
+    /// setting, and work while it does. `/resume` and a prompt take one turn at a time: what is
+    /// typed while the Agent works stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.trim().strip_prefix('/') == Some(EXIT) {
             self.composer
@@ -162,33 +252,101 @@ impl SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        if text.trim().is_empty()
-            || session.conversation.status().turn_open()
-            || session.read_only.is_some()
-        {
+        if text.trim().is_empty() || session.read_only.is_some() {
             return;
         }
-        let resume = text.trim().strip_prefix('/') == Some(RESUME);
-        let request = if resume {
-            Request::Conversations { session: self.id }
-        } else {
-            Request::Prompt {
-                session: self.id,
-                text: text.to_string(),
+        if text.trim().strip_prefix('/') == Some(RESUME) {
+            // It fails once the Server is gone, and the text stays.
+            let request = Request::Conversations { session: self.id };
+            if session.conversation.status().turn_open() || self.requests.try_send(request).is_err()
+            {
+                return;
             }
-        };
-        // It fails once the Server is gone, and the text stays.
-        if self.requests.try_send(request).is_err() {
-            return;
-        }
-        self.composer.update(cx, |composer, cx| {
-            composer.clear(window, cx);
-            if resume {
+            self.composer.update(cx, |composer, cx| {
+                composer.clear(window, cx);
                 composer.list_past(cx);
+            });
+            self.following = true;
+            self.pinned = false;
+            return;
+        }
+        let conversation = &session.conversation;
+        let settings = conversation.offered_settings();
+        match model_command::interpret(text, settings, conversation.applying()) {
+            ModelCommand::Pass => {
+                if session.conversation.status().turn_open() {
+                    return;
+                }
+                let prompt = Request::Prompt {
+                    session: self.id,
+                    text: text.to_string(),
+                };
+                // It fails once the Server is gone, and the text stays.
+                if self.requests.try_send(prompt).is_err() {
+                    return;
+                }
+                self.following = true;
+                self.pinned = false;
             }
+            ModelCommand::Wait => {
+                self.waiting = Some(text.to_owned().into());
+                self.inspect();
+                return;
+            }
+            ModelCommand::Open { row, unmatched } => {
+                self.open_picker(row, cx);
+                if let Some(Panel::Model(picker)) = &mut self.panel {
+                    picker.unmatched = unmatched;
+                }
+            }
+            ModelCommand::Apply { id, value } => {
+                // Resumes the Session first, if it has no Agent.
+                self.inspect();
+                let settings = vec![(id, value)];
+                self.send_request(|session| Request::Apply { session, settings });
+            }
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.clear(window, cx));
+    }
+
+    /// Sends the command that waits, once it no longer has to.
+    fn send_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = self.registry.read(cx).session(self.id).is_some_and(|s| {
+            let c = &s.conversation;
+            self.waiting.as_ref().is_some_and(|text| {
+                model_command::interpret(text, c.offered_settings(), c.applying())
+                    != ModelCommand::Wait
+            })
         });
-        self.following = true;
-        self.pinned = false;
+        if !ready {
+            return;
+        }
+        if let Some(text) = self.waiting.take()
+            && self.composer.read(cx).value(cx) == text
+        {
+            self.send(&text, window, cx);
+        }
+    }
+
+    /// Shows what became of the Agent Model Defaults, for [`NOTICE`].
+    fn take_feedback(&mut self, cx: &mut Context<Self>) {
+        let id = self.id;
+        let feedback = self
+            .registry
+            .update(cx, |registry, _| registry.take_defaults_feedback(id));
+        let Some(feedback) = feedback else {
+            return;
+        };
+        let expiry = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        });
+        // Dropping the task of an earlier one stops it from taking this one away.
+        self.notice = Some((feedback, expiry));
     }
 
     /// Closes this Session and its Children. The Server asks first when that ends a turn.
@@ -499,15 +657,12 @@ fn reply_style() -> TextViewStyle {
 
 fn status_line(
     c: &ahi::conversation::Conversation,
-    panel: Option<Panel>,
+    notice: Option<&str>,
+    panel: Option<&Panel>,
+    picker_focus: &FocusHandle,
+    bars: bool,
     cx: &Context<SessionView>,
 ) -> Div {
-    let context = c
-        .context
-        .map(|(used, size)| format!("{:.0}%", 100.0 * used as f64 / size as f64))
-        .unwrap_or("—".into());
-    let count = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or("—".into());
-    let tokens = c.tokens.as_ref();
     let models = c
         .settings
         .iter()
@@ -531,63 +686,66 @@ fn status_line(
     } else {
         format!("{models} ▾")
     };
-    let meters = c
-        .quota
-        .iter()
-        .map(|m| {
-            format!(
-                "{} {}",
-                m.name,
-                m.percent.map(|p| format!("{p:.0}%")).unwrap_or("—".into())
-            )
-        })
-        .collect::<Vec<_>>();
-    let quota = if meters.is_empty() {
-        tr("Account —", "계정 —").to_owned()
-    } else {
-        meters.join(" · ")
-    };
-    let total = count(tokens.map(|t| t.total));
-    let summary = tr(
-        format!("Context {context}     Session {total} tokens     {quota}"),
-        format!("컨텍스트 {context}     세션 {total} 토큰     {quota}"),
-    );
-    let mut buttons = h_flex().flex_wrap().gap_1();
-    for (kind, id, label, name) in [
-        (
-            Panel::Model,
-            "model",
-            models,
-            tr("Model settings", "모델 설정"),
-        ),
-        (Panel::Usage, "usage", summary, tr("Usage", "사용량")),
-    ] {
-        buttons = buttons.child(
-            Button::new(id)
+    let view = cx.entity();
+    let model = Popover::new("model-popover")
+        .anchor(Anchor::BottomLeft)
+        // The picker draws its own, which holds the focus.
+        .appearance(false)
+        .track_focus(picker_focus)
+        .open(matches!(panel, Some(Panel::Model(_))))
+        .on_open_change(cx.listener(|this, &open, window, cx| {
+            if open {
+                this.open_picker(None, cx);
+            } else if matches!(this.panel, Some(Panel::Model(_))) {
+                this.close_panel(window, cx);
+            }
+        }))
+        .trigger(
+            Button::new("model")
                 .ghost()
                 .xsmall()
-                .label(label)
-                .accessibility_label(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.panel = (this.panel != Some(kind)).then_some(kind);
-                    if this.panel.is_some() {
-                        let _ = this
-                            .requests
-                            .try_send(Request::Inspect { session: this.id });
+                .label(models)
+                .accessibility_label(tr("Model settings", "모델 설정")),
+        )
+        .content(move |_, window, cx| {
+            view.update(cx, |this, cx| {
+                let session = this.registry.read(cx).session(this.id);
+                match (&this.panel, session) {
+                    (Some(Panel::Model(picker)), Some(session)) => {
+                        let c = &session.conversation;
+                        model_picker::view(picker, c, &this.picker_focus, window, cx)
+                            .into_any_element()
                     }
-                    cx.notify();
-                })),
-        );
-    }
+                    _ => Empty.into_any_element(),
+                }
+            })
+        });
     let mut line = v_flex()
         .px_4()
         .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(buttons);
+        .child(h_flex().flex_wrap().gap_1().child(model).child(usage(
+            c,
+            matches!(panel, Some(Panel::Usage)),
+            bars,
+            cx,
+        )));
+    if c.applying() && c.status().turn_open() {
+        line = line.child(tr(
+            "Model settings apply from the next prompt.",
+            "모델 설정은 다음 프롬프트부터 적용됩니다.",
+        ));
+    }
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
+    }
+    // A failed save is among the setting errors already.
+    if let Some(notice) = notice
+        && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
+    {
+        line = line.child(notice.to_owned());
     }
     if !c.default_failures.is_empty() {
         line = line
@@ -603,118 +761,140 @@ fn status_line(
                     .children(c.default_failures.iter().cloned()),
             );
     }
-    match panel {
-        None => return line,
-        Some(Panel::Model) => return line.child(model_settings(c, cx)),
-        Some(Panel::Usage) => {}
-    }
-    let input = count(tokens.and_then(|t| t.input));
-    let output = count(tokens.and_then(|t| t.output));
-    let cost = c.cost.as_deref().unwrap_or("—");
-    let mut details = v_flex()
-        .id("usage-details")
-        .max_h(px(190.))
-        .overflow_y_scroll()
-        .gap_1()
-        .child(tr(
-            format!("Input {input}   Output {output}   Cost {cost}"),
-            format!("입력 {input}   출력 {output}   비용 {cost}"),
-        ));
-    for (meter, label) in c.quota.iter().zip(meters) {
-        let reset = meter.reset.as_deref().unwrap_or("—");
-        details = details.child(tr(
-            format!("{label}   Resets {reset}"),
-            format!("{label}   초기화 {reset}"),
-        ));
-    }
-    line.child(details)
+    line
 }
 
-fn model_settings(
+/// The usage in the status line, and the popover above it with the details.
+fn usage(
     c: &ahi::conversation::Conversation,
+    open: bool,
+    bars: bool,
     cx: &Context<SessionView>,
-) -> impl IntoElement {
-    let mut details = v_flex()
-        .id("model-settings")
-        .max_h(px(190.))
-        .overflow_y_scroll()
-        .gap_1();
-    if c.settings.is_empty() {
-        details = details.child(tr(
-            "No model settings available.",
-            "사용 가능한 모델 설정이 없습니다.",
-        ));
-    }
-    for (index, s) in c.settings.iter().enumerate() {
-        details = details.child(match s.name.as_str() {
-            "Model" => tr("Model", "모델").to_owned(),
-            "Reasoning Effort" | "Reasoning effort" | "Effort" => {
-                tr("Reasoning effort", "추론 강도").to_owned()
-            }
-            "Context window size" | "Context Window Size" => {
-                tr("Context window size", "컨텍스트 창 크기").to_owned()
-            }
-            _ => s.name.clone(),
-        });
-        let mut choices = h_flex().flex_wrap().gap_1();
-        for (i, (value, name)) in s.choices.iter().enumerate() {
-            let id = s.id.clone();
-            let value = value.clone();
-            let label = if value == s.current {
-                format!("✓ {name}")
-            } else {
-                name.clone()
-            };
-            choices = choices.child(
-                Button::new((SharedString::from(format!("setting-{index}")), i))
-                    .ghost()
-                    .xsmall()
-                    .label(label)
-                    .accessibility_label(name.clone())
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        let _ = this.requests.try_send(Request::Select {
-                            session: this.id,
-                            id: id.clone(),
-                            value: value.clone(),
-                        });
-                    })),
-            );
-        }
-        details = details.child(choices);
-    }
-    let actions = h_flex()
-        .gap_1()
+) -> Popover {
+    let context = c
+        .context
+        .map(|(used, size)| 100.0 * used as f64 / size as f64);
+    let total = count(c.tokens.as_ref().map(|t| t.total));
+    let mut summary = h_flex()
+        .flex_wrap()
+        .gap_x_3()
         .child(
-            Button::new("save-agent-defaults")
-                .ghost()
-                .xsmall()
-                .label(tr(
-                    "Save as Agent Model Defaults",
-                    "Agent Model Defaults로 저장",
-                ))
-                .disabled(c.settings.is_empty())
-                .on_click(cx.listener(|this, _, _, _| {
-                    let _ = this
-                        .requests
-                        .try_send(Request::SaveAgentDefaults { session: this.id });
-                })),
+            h_flex()
+                .gap_1()
+                .child(tr("Context", "컨텍스트"))
+                .child(level("context-bar", context, bars, cx)),
         )
-        .child(
-            Button::new("clear-agent-defaults")
+        .child(tr(
+            format!("Session {total} tokens"),
+            format!("세션 {total} 토큰"),
+        ));
+    for (index, meter) in c.quota.iter().enumerate() {
+        summary = summary.child(h_flex().gap_1().child(meter.name.clone()).child(level(
+            ("quota-bar", index),
+            meter.percent,
+            bars,
+            cx,
+        )));
+    }
+    if c.quota.is_empty() {
+        summary = summary.child(tr("Account —", "계정 —"));
+    }
+    let tokens = c.tokens.clone();
+    let cost = c.cost.clone();
+    let quota = c.quota.clone();
+    Popover::new("usage-popover")
+        .anchor(Anchor::BottomLeft)
+        .open(open)
+        .on_open_change(cx.listener(|this, &open, window, cx| {
+            if open {
+                this.panel = Some(Panel::Usage);
+                this.inspect();
+                cx.notify();
+            } else if matches!(this.panel, Some(Panel::Usage)) {
+                // Else the model picker has taken its place.
+                this.close_panel(window, cx);
+            }
+        }))
+        .trigger(
+            Button::new("usage")
                 .ghost()
                 .xsmall()
-                .label(tr(
-                    "Clear Agent Model Defaults",
-                    "Agent Model Defaults 해제",
+                .h_auto()
+                .min_h_5()
+                .accessibility_label(tr("Usage", "사용량"))
+                .child(summary),
+        )
+        .content(move |_, _, cx| {
+            let row = |name: &'static str, value: String| {
+                h_flex().justify_between().child(name).child(value)
+            };
+            let mut details = v_flex()
+                .id("usage-details")
+                .w(px(340.))
+                .max_h(px(190.))
+                .overflow_y_scroll()
+                .gap_1()
+                .text_xs()
+                .child(row(
+                    tr("Input tokens", "입력 토큰"),
+                    count(tokens.as_ref().and_then(|t| t.input)),
                 ))
-                .on_click(cx.listener(|this, _, _, _| {
-                    let _ = this
-                        .requests
-                        .try_send(Request::ClearAgentDefaults { session: this.id });
-                })),
-        );
-    let picker = v_flex().gap_1().child(details).child(actions);
-    picker.children(c.defaults_feedback.iter().cloned())
+                .child(row(
+                    tr("Output tokens", "출력 토큰"),
+                    count(tokens.as_ref().and_then(|t| t.output)),
+                ))
+                .child(row(tr("Cost", "비용"), cost.clone().unwrap_or("—".into())));
+            for (index, meter) in quota.iter().enumerate() {
+                let reset =
+                    meter
+                        .reset
+                        .as_deref()
+                        .map(|reset| match time_left(reset, SystemTime::now()) {
+                            Some(left) => {
+                                tr(format!("Resets in {left}"), format!("{left} 후 초기화"))
+                            }
+                            None => tr(format!("Resets {reset}"), format!("초기화 {reset}")),
+                        });
+                details = details.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(meter.name.clone()))
+                        // One width, so that the bars line up.
+                        .child(level(("reset-bar", index), meter.percent, true, cx).w(px(80.)))
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .text_right()
+                                .child(reset.unwrap_or("—".into())),
+                        ),
+                );
+            }
+            details
+        })
+}
+
+fn count(tokens: Option<u64>) -> String {
+    tokens.map(short_count).unwrap_or("—".into())
+}
+
+/// A share of a limit, as a bar and a number, both in the warning colour when nearly full.
+fn level(id: impl Into<ElementId>, percent: Option<f64>, bar: bool, cx: &App) -> Div {
+    let warning = percent
+        .is_some_and(nearly_full)
+        .then_some(cx.theme().warning);
+    let bar = percent.filter(|_| bar).map(|percent| {
+        Progress::new(id)
+            .xsmall()
+            .w(px(40.))
+            .value(percent as f32)
+            .when_some(warning, |this, color| this.color(color))
+    });
+    let number = percent.map_or("—".into(), |percent| format!("{percent:.0}%"));
+    h_flex().gap_1().children(bar).child(
+        div()
+            .when_some(warning, |this, color| this.text_color(color))
+            .child(number),
+    )
 }
 
 impl Render for SessionView {
@@ -785,6 +965,10 @@ impl Render for SessionView {
                 format!("읽기 전용: config.toml에 {name} Agent가 없습니다."),
             ),
         });
+        let commands = model_command::completions(
+            session.conversation.commands(),
+            &session.conversation.settings,
+        );
         let items: Vec<AnyElement> = session
             .conversation
             .items()
@@ -792,9 +976,18 @@ impl Render for SessionView {
             .enumerate()
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
-        let line = status_line(&session.conversation, self.panel, cx);
+        let bars = window.viewport_size().width >= BARS_FROM;
+        let line = status_line(
+            &session.conversation,
+            self.notice.as_ref().map(|(notice, _)| notice.as_str()),
+            self.panel.as_ref(),
+            &self.picker_focus,
+            bars,
+            cx,
+        );
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
+            composer.set_commands(&commands, cx);
             if answered {
                 composer.focus(window, cx);
             }
