@@ -178,7 +178,7 @@ impl SessionView {
         else {
             return;
         };
-        let settings = picker.wanted(&session.conversation.settings);
+        let settings = picker.picks.wanted(&session.conversation.settings);
         // There is nothing to apply before the Agent offers any. With nothing picked, applying
         // still saves what the Session holds as the defaults.
         if session.conversation.settings.is_empty() {

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
-use ahi::connection::picked;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
+use ahi::picks::Picks;
 use ahi::protocol::{ListedAgent, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId};
@@ -1670,12 +1670,12 @@ fn send_apply(window: &Window, session: SessionId, settings: &[(&str, &str)]) {
 }
 
 /// Applies what the picker of a window asks for once the user picked `picks`.
-fn send_picks(window: &Window, session: SessionId, picks: &[(&str, &str)]) {
-    let picks = picks
-        .iter()
-        .map(|&(id, value)| (id.into(), value.into()))
-        .collect();
-    let settings = picked(&window.session(session).conversation.settings, &picks);
+fn send_picks(window: &Window, session: SessionId, values: &[(&str, &str)]) {
+    let mut picks = Picks::default();
+    for &(id, value) in values {
+        picks.pick(id, value.into(), id == "model");
+    }
+    let settings = picks.wanted(&window.session(session).conversation.settings);
     window.client.send(Request::Apply { session, settings });
 }
 

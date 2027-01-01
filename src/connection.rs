@@ -182,16 +182,6 @@ impl Setting {
     }
 }
 
-/// What applying `picks`, by the id of the setting, asks for. What the user did not pick stays out:
-/// `settings` can be older than an apply that still waits, and would undo it.
-pub fn picked(settings: &[Setting], picks: &HashMap<String, String>) -> ModelDefaults {
-    let pairs = settings.iter().filter_map(|s| {
-        let pick = picks.get(&s.id).filter(|pick| s.offers(pick))?;
-        Some((s.id.clone(), pick.clone()))
-    });
-    pairs.collect()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tokens {
     pub total: u64,

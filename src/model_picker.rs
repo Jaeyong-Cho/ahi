@@ -2,11 +2,11 @@
 //! and applied at once.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 
-use ahi::connection::{Setting, picked};
+use ahi::connection::Setting;
 use ahi::conversation::Conversation;
 use ahi::language::tr;
+use ahi::picks::Picks;
 use ahi::protocol::Request;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, ThemeStyled as _,
@@ -51,13 +51,10 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// What the user has picked and not applied.
+/// What the user has picked and not applied, and how it shows.
 #[derive(Default)]
 pub struct Picker {
-    /// The id of the setting that ←→ change. `None` for the effort.
-    row: Option<String>,
-    /// By the id of the setting.
-    picks: HashMap<String, String>,
+    pub picks: Picks,
     /// Of the models.
     scroll: ScrollHandle,
     /// Whether the current model was scrolled into view, once the Agent offered the models.
@@ -70,73 +67,15 @@ impl Picker {
     /// Open with the setting of the id `row` highlighted.
     pub fn at(row: Option<String>) -> Self {
         Self {
-            row,
+            picks: Picks::at(row),
             ..Self::default()
         }
     }
 
-    /// What applying gives `setting`: the pick, as long as the Agent offers it.
-    fn value<'a>(&'a self, setting: &'a Setting) -> &'a str {
-        self.picks
-            .get(&setting.id)
-            .filter(|pick| setting.offers(pick))
-            .unwrap_or(&setting.current)
-    }
-
-    pub fn wanted(&self, settings: &[Setting]) -> Vec<(String, String)> {
-        picked(settings, &self.picks)
-    }
-
-    /// The highlighted setting, of those that are not the model.
-    fn row<'a>(&self, settings: &'a [Setting]) -> Option<&'a Setting> {
-        let rows = || settings.iter().filter(|s| !s.model);
-        rows()
-            .find(|s| Some(&s.id) == self.row.as_ref())
-            .or_else(|| rows().find(|s| s.effort))
-            .or_else(|| rows().next())
-    }
-
-    /// Picks the choice `by` places from that of `setting`, and stops at either end.
-    fn step(&mut self, setting: &Setting, by: isize) -> usize {
-        let value = self.value(setting);
-        let at = setting.choices.iter().position(|(v, _)| v == value);
-        let last = setting.choices.len().saturating_sub(1);
-        let to = at.unwrap_or(0).saturating_add_signed(by).min(last);
-        if let Some((value, _)) = setting.choices.get(to) {
-            self.picks.insert(setting.id.clone(), value.clone());
-        }
-        to
-    }
-
-    /// A click picks a value, and moves the highlight to its setting unless that is the model.
-    fn pick(&mut self, setting: &str, value: String, model: bool) {
-        if !model {
-            self.row = Some(setting.to_owned());
-        }
-        self.picks.insert(setting.to_owned(), value);
-    }
-
     fn step_model(&mut self, settings: &[Setting], by: isize) {
-        if let Some(model) = settings.iter().find(|s| s.model) {
-            let to = self.step(model, by);
+        if let Some(to) = self.picks.step_model(settings, by) {
             self.scroll.scroll_to_item(to);
         }
-    }
-
-    fn step_value(&mut self, settings: &[Setting], by: isize) {
-        if let Some(row) = self.row(settings) {
-            self.step(row, by);
-        }
-    }
-
-    fn step_row(&mut self, settings: &[Setting], by: isize) {
-        let rows: Vec<&Setting> = settings.iter().filter(|s| !s.model).collect();
-        let Some(row) = self.row(settings) else {
-            return;
-        };
-        let at = rows.iter().position(|s| s.id == row.id).unwrap_or(0) as isize;
-        let to = (at + by).rem_euclid(rows.len() as isize) as usize;
-        self.row = Some(rows[to].id.clone());
     }
 }
 
@@ -147,7 +86,7 @@ pub fn view(
     window: &Window,
     cx: &Context<SessionView>,
 ) -> impl IntoElement {
-    let row = picker.row(&c.settings).map(|s| s.id.clone());
+    let row = picker.picks.row(&c.settings).map(|s| s.id.clone());
     let mut panel = v_flex()
         .id("model-picker")
         .track_focus(focus)
@@ -159,16 +98,16 @@ pub fn view(
             this.edit_picker(cx, |p, settings| p.step_model(settings, 1))
         }))
         .on_action(cx.listener(|this, _: &ValuePrevious, _, cx| {
-            this.edit_picker(cx, |p, settings| p.step_value(settings, -1))
+            this.edit_picker(cx, |p, settings| p.picks.step_value(settings, -1))
         }))
         .on_action(cx.listener(|this, _: &ValueNext, _, cx| {
-            this.edit_picker(cx, |p, settings| p.step_value(settings, 1))
+            this.edit_picker(cx, |p, settings| p.picks.step_value(settings, 1))
         }))
         .on_action(cx.listener(|this, _: &RowNext, _, cx| {
-            this.edit_picker(cx, |p, settings| p.step_row(settings, 1))
+            this.edit_picker(cx, |p, settings| p.picks.step_row(settings, 1))
         }))
         .on_action(cx.listener(|this, _: &RowPrevious, _, cx| {
-            this.edit_picker(cx, |p, settings| p.step_row(settings, -1))
+            this.edit_picker(cx, |p, settings| p.picks.step_row(settings, -1))
         }))
         .on_action(cx.listener(|this, _: &Apply, window, cx| this.apply_picker(window, cx)))
         // Its own surface, so that a click anywhere on it keeps the keys here.
@@ -196,7 +135,7 @@ pub fn view(
         && let Some(model) = c.settings.iter().find(|s| s.model)
     {
         picker.shown.set(true);
-        let value = picker.value(model);
+        let value = picker.picks.value(model);
         if let Some(at) = model.choices.iter().position(|(v, _)| v == value) {
             picker.scroll.scroll_to_item(at);
         }
@@ -205,7 +144,7 @@ pub fn view(
     let mut settings: Vec<&Setting> = c.settings.iter().collect();
     settings.sort_by_key(|s| !s.model);
     for (index, setting) in settings.into_iter().enumerate() {
-        let picked = picker.value(setting);
+        let picked = picker.picks.value(setting);
         let choices = setting
             .choices
             .iter()
@@ -225,7 +164,7 @@ pub fn view(
                             .child(format!("{mark}{name}")),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_picker(cx, |p, _| p.pick(&id, value.clone(), model));
+                        this.edit_picker(cx, |p, _| p.picks.pick(&id, value.clone(), model));
                         // The button took the focus.
                         this.focus_picker(window, cx);
                     }))
