@@ -619,6 +619,10 @@ impl Registry {
                 if let Some(at) = self.index(space) {
                     self.spaces[at].terminals.push(terminal);
                 }
+                // A new Space is not announced as `yours`, its first shell is.
+                if yours {
+                    self.refused = None;
+                }
                 Change::TerminalOpened {
                     terminal: id,
                     yours,
@@ -1386,7 +1390,8 @@ impl Registry {
         Some((space.name(), body))
     }
 
-    /// Why the Server refused the directory of a new Space, until it adds one that was asked for.
+    /// Why the Server refused the directory of a new Space, until it adds one that was asked for, or
+    /// opens a Terminal that was.
     pub fn refused(&self) -> Option<&str> {
         self.refused.as_deref()
     }

@@ -618,6 +618,25 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     assert_eq!(window.registry.refused(), None);
 }
 
+#[test]
+fn a_new_space_ends_the_refusal_of_a_directory_that_is_gone() {
+    let home = Home::new("[]");
+    let project = home.0.path().join("proj");
+    std::fs::create_dir(&project).unwrap();
+    let mut window = home.window();
+    let space = window.space(&project);
+    std::fs::remove_dir(&project).unwrap();
+    window.client.send(Request::OpenTerminal { space });
+    while window.registry.refused().is_none() {
+        window.next();
+    }
+
+    window.client.send(Request::NewSpace);
+    window.terminal_opened();
+
+    assert_eq!(window.registry.refused(), None);
+}
+
 /// A window on another machine cannot read that file.
 #[test]
 fn a_window_is_told_what_is_wrong_in_the_config_of_the_server() {
