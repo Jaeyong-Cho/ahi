@@ -128,7 +128,7 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
     let space = registry.add_space(dir.path().into());
     let (parent, _events) = registry.open_session(space, &agent);
     let mut child_of = |of| {
-        let child = registry.open_child(of, &agent, dir.path().into(), None);
+        let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());
         child.unwrap().0
     };
     let child = child_of(parent);
@@ -176,7 +176,7 @@ fn the_ancestors_of_a_session_are_its_parents_up_to_the_root() {
     let space = registry.add_space(dir.path().into());
     let (parent, _events) = registry.open_session(space, &agent);
     let mut child_of = |of| {
-        let child = registry.open_child(of, &agent, dir.path().into(), None);
+        let child = registry.open_child(of, &agent, dir.path().into(), None, Default::default());
         child.unwrap().0
     };
     let child = child_of(parent);

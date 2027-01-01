@@ -12,7 +12,7 @@ use crate::config::Agent;
 use crate::connection::{self, Connection, Event};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
-use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
+use crate::protocol::{Choices, Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
 use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
@@ -436,7 +436,7 @@ impl Registry {
         let settings = session.settings.clone();
         let (connection, events) = match &session.acp {
             Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
-            None => connection::connect(agent, directory, key, settings),
+            None => connection::connect(agent, directory, key, settings, Choices::default()),
         };
         session.connection = Some(connection);
         Some(events)
@@ -463,7 +463,7 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let directory = self.spaces[space].directory.clone();
-        self.open(space, agent, directory, None, None)
+        self.open(space, agent, directory, None, None, Choices::default())
     }
 
     /// As [`Registry::open_session`], for a Child of `parent`, which is in the Space of that and
@@ -474,10 +474,11 @@ impl Registry {
         agent: &Agent,
         directory: PathBuf,
         name: Option<String>,
+        choices: Choices,
     ) -> Option<(SessionId, Receiver<Event>)> {
         let mut spaces = self.spaces.iter();
         let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
-        Some(self.open(space, agent, directory, Some(parent), name))
+        Some(self.open(space, agent, directory, Some(parent), name, choices))
     }
 
     fn open(
@@ -487,6 +488,7 @@ impl Registry {
         directory: PathBuf,
         parent: Option<SessionId>,
         name: Option<String>,
+        choices: Choices,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let space = &mut self.spaces[space];
@@ -500,7 +502,8 @@ impl Registry {
             .get(&agent.name)
             .cloned()
             .unwrap_or_default();
-        let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
+        let (connection, events) =
+            connection::connect(agent, &directory, &key, defaults.clone(), choices);
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
@@ -519,6 +522,13 @@ impl Registry {
             read_only: None,
         });
         (id, events)
+    }
+
+    /// Takes out a Session that holds nothing, and so was never saved, and ends its Agent.
+    pub(crate) fn remove(&mut self, id: SessionId) {
+        for space in &mut self.spaces {
+            space.sessions.retain(|session| session.id != id);
+        }
     }
 
     /// The Space that the Session is in.
