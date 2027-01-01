@@ -2,6 +2,8 @@
 //! Terminal or the Session that is selected.
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
+mod shortcuts;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -32,6 +34,7 @@ use smol::channel::{self, Receiver, Sender};
 use crate::session_view::SessionView;
 use crate::terminal_view::TerminalView;
 use crate::update_button::{restart, warning};
+use shortcuts::Shortcuts;
 
 /// Whether the Server has Terminals: its shells need to outlive the window, which it does not yet
 /// where there is no socket to listen on.
@@ -69,6 +72,7 @@ pub struct SpacesView {
     selected: Option<Tab>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
+    shortcuts: Shortcuts,
     _subscriptions: [Subscription; 3],
 }
 
@@ -151,6 +155,7 @@ impl SpacesView {
             terminals: HashMap::new(),
             selected: None,
             collapsed: HashSet::new(),
+            shortcuts: Shortcuts::new(window, cx),
             _subscriptions: [observed, activated, typed],
         };
         this.attach(window, cx);
@@ -192,6 +197,7 @@ impl SpacesView {
         self.terminals.clear();
         self.selected = None;
         self.collapsed.clear();
+        self.shortcuts.reset();
         self.path
             .update(cx, |path, cx| path.set_value("", window, cx));
         self.attach(window, cx);
@@ -527,29 +533,42 @@ impl SpacesView {
         cx.notify();
     }
 
-    /// The tabs of the Space of what is selected. A Child has none of its own: that of its oldest
+    /// The tab that stands for what is selected. A Child has none of its own: that of its oldest
     /// Parent stands for it.
-    fn tab_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let selected = self.selected?;
+    fn current_tab(&self, cx: &App) -> Option<Tab> {
         let registry = self.registry.read(cx);
-        let space = registry.space_holding(selected)?;
-        let current = match selected {
+        Some(match self.selected? {
             Tab::Session(id) => Tab::Session(registry.ancestors(id).last().unwrap_or(id)),
             terminal => terminal,
-        };
+        })
+    }
+
+    /// The tabs of `space`, by what they are called.
+    fn labelled_tabs(&self, space: &Space, cx: &App) -> Vec<(SharedString, Tab)> {
+        let registry = self.registry.read(cx);
         let mut terminals = 0;
-        let tabs: Vec<_> = space
-            .tabs()
+        let labelled = space.tabs().into_iter().map(|tab| {
+            let label = match tab {
+                Tab::Terminal(id) => {
+                    terminals += 1;
+                    let name = registry.terminal(id).and_then(|t| t.name.clone());
+                    name.unwrap_or_else(|| format!("{} {terminals}", tr("Terminal", "터미널")))
+                }
+                Tab::Session(id) => registry.session(id).map(shown_title).unwrap_or_default(),
+            };
+            (SharedString::from(label), tab)
+        });
+        labelled.collect()
+    }
+
+    /// The tabs of the Space of what is selected.
+    fn tab_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let space = self.registry.read(cx).space_holding(self.selected?)?;
+        let current = self.current_tab(cx)?;
+        let tabs: Vec<_> = self
+            .labelled_tabs(space, cx)
             .into_iter()
-            .map(|tab| {
-                let label = match tab {
-                    Tab::Terminal(_) => {
-                        terminals += 1;
-                        format!("{} {terminals}", tr("Terminal", "터미널"))
-                    }
-                    Tab::Session(id) => registry.session(id).map(shown_title).unwrap_or_default(),
-                };
-                let label = SharedString::from(label);
+            .map(|(label, tab)| {
                 let id = match tab {
                     Tab::Terminal(id) => format!("tab-terminal-{id:?}"),
                     Tab::Session(id) => format!("tab-session-{id}"),
@@ -676,12 +695,10 @@ impl SpacesView {
         )
     }
 
-    /// The Space at `index`, which shows the latest of its Sessions, else its last Terminal, when
-    /// clicked.
+    /// The Space at `index`, which shows [`shown_tab`] of it when clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space_name(&space.directory).into();
-        let latest = space.latest().map(|s| Tab::Session(s.id));
-        let latest = latest.or_else(|| space.tabs().last().copied());
+        let latest = shown_tab(space);
         let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
             .gap_1()
@@ -936,6 +953,12 @@ fn heading(text: &'static str) -> impl IntoElement {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
 
+/// What choosing `space` shows: the latest of its Sessions, else its last Terminal.
+fn shown_tab(space: &Space) -> Option<Tab> {
+    let latest = space.latest().map(|s| Tab::Session(s.id));
+    latest.or_else(|| space.tabs().last().copied())
+}
+
 /// What a row calls `session`.
 fn shown_title(session: &Session) -> String {
     session
@@ -1053,6 +1076,7 @@ impl Render for SpacesView {
             (false, false) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
@@ -1092,5 +1116,6 @@ impl Render for SpacesView {
                     .children(self.tab_bar(cx))
                     .children(view),
             )
+            .child(self.shortcut_layer(cx))
     }
 }
