@@ -26,6 +26,9 @@ use crate::diagram_view::{frame, placeholder, unreadable};
 /// the path of the node down to it.
 type Key = (usize, usize, Vec<usize>);
 
+/// A text of more characters than this is long: in a row, it wraps to make room for the rest.
+const SHORT: usize = 24;
+
 /// What draws the Mockups of a Session.
 #[derive(Clone, Default)]
 pub struct Mockups {
@@ -166,6 +169,7 @@ impl Drawn<'_> {
             v_flex()
                 .flex_1()
                 .when_some(width, |this, width| this.min_w(px(width)))
+                .when(width.is_none() && wraps(root), |this| this.min_w_0())
                 .child(self.node(root, &mut Vec::new(), false)),
         )
     }
@@ -187,24 +191,24 @@ impl Drawn<'_> {
                     .flex_row()
                     .gap_2()
                     .when(!areas, |this| this.items_center());
-                sized(row, *width, in_row)
+                sized(row, *width, in_row, wraps(node))
                     .children(self.children(children, path, true))
                     .into_any_element()
             }
-            Node::Col { width, children } => sized(v_flex().gap_2(), *width, in_row)
+            Node::Col { width, children } => sized(v_flex().gap_2(), *width, in_row, wraps(node))
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Box { width, children } => sized(v_flex().gap_2(), *width, in_row)
+            Node::Box { width, children } => sized(v_flex().gap_2(), *width, in_row, wraps(node))
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Unknown(children) => sized(v_flex().gap_2(), None, in_row)
+            Node::Unknown(children) => sized(v_flex().gap_2(), None, in_row, wraps(node))
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Tree(items) => sized(v_flex(), None, in_row)
+            Node::Tree(items) => sized(v_flex(), None, in_row, false)
                 .children(self.items(items, path))
                 .into_any_element(),
             Node::Separator => div()
@@ -216,11 +220,23 @@ impl Drawn<'_> {
                 })
                 .into_any_element(),
             Node::Button(look) => leaf(self.button(look, self.id(path)).small()),
-            Node::Text { text, tone } => leaf(
-                div()
-                    .when_some(self.color(*tone), |this, color| this.text_color(color))
-                    .child(text.clone()),
-            ),
+            Node::Text { text, tone } => {
+                // Alone in its line of a column a text can always wrap. A short one beside
+                // others keeps its width.
+                let shrinks = !in_row || is_long(text);
+                h_flex()
+                    .when(in_row, |this| match shrinks {
+                        true => this.min_w_0(),
+                        false => this.flex_none(),
+                    })
+                    .child(
+                        div()
+                            .when(shrinks, |this| this.min_w_0())
+                            .when_some(self.color(*tone), |this, color| this.text_color(color))
+                            .child(text.clone()),
+                    )
+                    .into_any_element()
+            }
             Node::Badge { label, tone } => {
                 let color = self.color(*tone);
                 leaf(
@@ -320,6 +336,8 @@ impl Drawn<'_> {
                 .h_6()
                 .px_2()
                 .gap_1()
+                // The size of the label of a small button.
+                .text_sm()
                 .child(div().size_3().flex_none())
                 .child(name)
                 .into_any_element()
@@ -369,7 +387,7 @@ impl Drawn<'_> {
             Some(Tone::Warning) => button.warning().outline(),
             Some(Tone::Danger) => button.danger().outline(),
             Some(Tone::Info) => button.info().outline(),
-            Some(Tone::Muted) => button.ghost(),
+            Some(Tone::Muted) => button.ghost().text_color(self.cx.theme().muted_foreground),
             None => button.outline(),
         };
         button
@@ -401,11 +419,30 @@ fn is_area(node: &Node) -> bool {
     )
 }
 
-/// An area of the `width` it asks for, or else of its share of a row.
-fn sized(area: Div, width: Option<f32>, in_row: bool) -> Div {
+fn is_long(text: &str) -> bool {
+    text.chars().count() > SHORT
+}
+
+/// Whether `node` holds a long text, and so may be narrower than what it shows.
+fn wraps(node: &Node) -> bool {
+    match node {
+        Node::Text { text, .. } => is_long(text),
+        Node::Row { children, .. }
+        | Node::Col { children, .. }
+        | Node::Box { children, .. }
+        | Node::Unknown(children) => children.iter().any(wraps),
+        _ => false,
+    }
+}
+
+/// An area of the `width` it asks for, or else of its share of a row. A share that `wraps` has a
+/// floor, so that a long text beside it does not squeeze it away.
+fn sized(area: Div, width: Option<f32>, in_row: bool, wraps: bool) -> Div {
     match width {
         Some(width) => area.w(px(width)).flex_none(),
-        None => area.when(in_row, |this| this.flex_1()),
+        None => area.when(in_row, |this| {
+            this.flex_1().when(wraps, |this| this.min_w(px(120.)))
+        }),
     }
 }
 
