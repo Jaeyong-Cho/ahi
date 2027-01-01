@@ -123,6 +123,20 @@ fn only_coming_to_need_the_user_is_notified() {
     }
 }
 
+fn asks() -> Event {
+    Event::PermissionRequested(PermissionRequest {
+        id: 1,
+        tool_call: ToolCallUpdate {
+            id: "call".into(),
+            title: None,
+            kind: None,
+            status: None,
+            content: None,
+        },
+        choices: Vec::new(),
+    })
+}
+
 #[test]
 fn the_most_urgent_status_of_a_session_and_all_below_it() {
     use Status::{Done, Idle, NeedsYou, Working};
@@ -143,17 +157,6 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
         space.most_urgent_status(registry.session(of).unwrap())
     };
     let prompted = || Event::Prompted("go".into());
-    let asks = Event::PermissionRequested(PermissionRequest {
-        id: 1,
-        tool_call: ToolCallUpdate {
-            id: "call".into(),
-            title: None,
-            kind: None,
-            status: None,
-            content: None,
-        },
-        choices: Vec::new(),
-    });
     assert_eq!(urgent(&registry, parent), Idle);
 
     registry.apply(sibling, prompted());
@@ -167,11 +170,37 @@ fn the_most_urgent_status_of_a_session_and_all_below_it() {
     }
     assert_eq!(urgent(&registry, parent), Working);
 
-    registry.apply(grandchild, asks);
+    registry.apply(grandchild, asks());
     assert_eq!(urgent(&registry, parent), NeedsYou);
     assert_eq!(urgent(&registry, child), NeedsYou);
     // Nothing above or beside counts.
     assert_eq!(urgent(&registry, sibling), Working);
+}
+
+#[test]
+fn the_status_of_a_space_is_the_most_urgent_of_all_its_sessions() {
+    use Status::{Done, Idle, NeedsYou, Working};
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "[]");
+    let mut registry = Registry::default();
+    let space = registry.find_or_add_space(dir.path().into());
+    let status = |registry: &Registry| registry.spaces()[0].status();
+    assert_eq!(status(&registry), None);
+
+    let (first, _events) = registry.open_session(space, &agent);
+    let (second, _events) = registry.open_session(space, &agent);
+    let (child, _events) = registry
+        .open_child(second, &agent, dir.path().into(), None, Default::default())
+        .unwrap();
+    assert_eq!(status(&registry), Some(Idle));
+
+    registry.apply(first, Event::Prompted("go".into()));
+    assert_eq!(status(&registry), Some(Working));
+    registry.apply(second, Event::Prompted("go".into()));
+    registry.apply(second, Event::TurnEnded);
+    assert_eq!(status(&registry), Some(Done));
+    registry.apply(child, asks());
+    assert_eq!(status(&registry), Some(NeedsYou));
 }
 
 #[test]
