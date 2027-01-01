@@ -36,6 +36,17 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "pie",
         "xychart-beta",
         "table",
+        "```mockup",
+        "`row`",
+        "`col`",
+        "`box`",
+        "`separator`",
+        "`tree`",
+        "`button`",
+        "`text`",
+        "`badge`",
+        "`icon`",
+        "success|warning|danger|info|muted",
     ] {
         assert!(instructions.contains(kind), "no {kind}: {instructions}");
     }
@@ -77,5 +88,5 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         }
     }
     // Claude Code cuts off the rest.
-    assert!(instructions.len() <= 4096);
+    assert!(instructions.chars().count() <= 4096);
 }
