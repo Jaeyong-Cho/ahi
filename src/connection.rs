@@ -26,10 +26,12 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::Agent;
 use crate::conversation::{
-    Choice, ChoiceKind, Outcome, ToolCall, ToolCallUpdate, ToolContent, ToolKind, ToolStatus,
+    Choice, ChoiceKind, Outcome, QuestionOutcome, ToolCall, ToolCallUpdate, ToolContent, ToolKind,
+    ToolStatus,
 };
 use crate::guidance::{Guidance, Need};
 use crate::mcp;
+use crate::question::Question;
 use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
@@ -56,6 +58,16 @@ pub enum Event {
     PermissionClosed {
         id: u64,
         outcome: Outcome,
+    },
+    /// The Agent's `ahi ask` waits for the user to answer.
+    QuestionAsked {
+        id: u64,
+        question: Question,
+    },
+    /// The Question of `id` was answered, or nothing waits for its Answers any more.
+    QuestionClosed {
+        id: u64,
+        outcome: QuestionOutcome,
     },
     TurnEnded,
     /// The turn ended because the user stopped it.

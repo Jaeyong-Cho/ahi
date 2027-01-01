@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use ahi::conversation::{Item, Status};
+use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::protocol::{ReadOnly, Request};
+use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -21,7 +22,16 @@ use smol::channel::Sender;
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
 use crate::permission_view::PermissionView;
+use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::tool_call_view::ToolCallView;
+
+/// A card that a key is meant for.
+enum Reveal {
+    /// The permission request that waits.
+    Permission,
+    /// The item at this index.
+    Item(usize),
+}
 
 pub struct SessionView {
     /// Holds the Session: its conversation.
@@ -43,8 +53,14 @@ pub struct SessionView {
     permission_focus: FocusHandle,
     /// The permission request that the keys answer, as last drawn.
     keyed: Option<u64>,
-    /// Set to scroll that card into view.
-    reveal: bool,
+    /// Set to scroll a card into view.
+    reveal: Option<Reveal>,
+    /// What the user has entered for each Question that waits, by its id.
+    forms: HashMap<u64, (Entity<QuestionForm>, Subscription)>,
+    /// The Question that was the oldest to wait, as last drawn.
+    asked: Option<u64>,
+    /// Set while the conversation keeps the top of that Question in view, until the user scrolls.
+    pinned: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -85,7 +101,10 @@ impl SessionView {
             toggled: false,
             permission_focus: cx.focus_handle(),
             keyed: None,
-            reveal: false,
+            reveal: None,
+            forms: HashMap::new(),
+            asked: None,
+            pinned: false,
             _subscriptions: subscriptions,
         };
         // A Session that another window left may have them already.
@@ -130,6 +149,7 @@ impl SessionView {
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
         self.following = true;
+        self.pinned = false;
     }
 
     /// Puts a prompt that the Server did not take back into the input.
@@ -156,7 +176,7 @@ impl SessionView {
             .is_some_and(|session| session.conversation.pending_permission().is_some());
         if pending && self.composer.read(cx).is_empty(cx) {
             self.permission_focus.focus(window, cx);
-            self.reveal = true;
+            self.reveal = Some(Reveal::Permission);
             cx.stop_propagation();
             cx.notify();
         }
@@ -174,10 +194,116 @@ impl SessionView {
                     || top <= view.top() + px(16.))
         });
         if !seen {
-            self.reveal = true;
+            self.reveal = Some(Reveal::Permission);
             cx.notify();
         }
         seen
+    }
+
+    /// Whether the user sees the end of the card at `index`, where its form is sent from, and all
+    /// of it when it fits. Otherwise scrolls it into view, so that the next key press can send.
+    fn see_form(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let view = self.scroll.bounds();
+        let seen = self.scroll.bounds_for_item(index).is_some_and(|card| {
+            let top = card.top() + self.scroll.offset().y;
+            let bottom = top + card.size.height;
+            bottom <= view.bottom() + px(1.)
+                && bottom > view.top()
+                && (top >= view.top() - px(1.) || card.size.height > view.size.height)
+        });
+        if !seen {
+            self.reveal = Some(Reveal::Item(index));
+            cx.notify();
+        }
+        seen
+    }
+
+    /// Makes the form of each Question that waits, and drops those of the others.
+    fn update_forms(
+        &mut self,
+        waiting: &[(usize, u64, Question)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut focused = false;
+        self.forms.retain(|id, (form, _)| {
+            let waits = waiting.iter().any(|(_, waiting, _)| waiting == id);
+            focused |= !waits && form.read(cx).has_focus(window, cx);
+            waits
+        });
+        for (_, id, question) in waiting {
+            let id = *id;
+            if self.forms.contains_key(&id) {
+                continue;
+            }
+            let form = cx.new(|cx| QuestionForm::new(id, question.clone(), window, cx));
+            let subscription = cx.subscribe(&form, move |this, _, event, cx| {
+                let FormEvent::Submit { answers, keyed } = event;
+                let index = this.registry.read(cx).session(this.id).and_then(|session| {
+                    let items = session.conversation.items();
+                    items.iter().position(|item| {
+                        matches!(item, Item::Question { id: asked, outcome: None, .. } if *asked == id)
+                    })
+                });
+                // A key may be meant for something else that the user looks at.
+                if index.is_some_and(|index| !*keyed || this.see_form(index, cx)) {
+                    let _ = this.requests.try_send(Request::Submit {
+                        session: this.id,
+                        question: id,
+                        answers: answers.clone(),
+                    });
+                    this.following = true;
+                    this.pinned = false;
+                }
+            });
+            self.forms.insert(id, (form, subscription));
+        }
+        // The prompt takes the keys back from a form that is gone.
+        if focused {
+            self.composer
+                .update(cx, |composer, cx| composer.focus(window, cx));
+        }
+    }
+
+    fn question(
+        &self,
+        index: usize,
+        id: u64,
+        question: &Question,
+        outcome: Option<&QuestionOutcome>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let heading = match outcome {
+            None => tr("Question", "질문"),
+            Some(QuestionOutcome::Answered(_)) => tr("Answered", "답변함"),
+            Some(QuestionOutcome::Cancelled) => tr("Cancelled", "취소됨"),
+        };
+        v_flex()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(match outcome {
+                None => cx.theme().warning,
+                Some(_) => cx.theme().border,
+            })
+            .child(div().font_weight(FontWeight::BOLD).child(heading))
+            .when(!question.body.trim().is_empty(), |this| {
+                this.child(
+                    TextView::markdown(("question", index), question.body.clone())
+                        .style(reply_style())
+                        .markdown_extensions(
+                            self.diagrams
+                                .extend(MarkdownExtensions::default().raw_html(false), true),
+                        ),
+                )
+            })
+            .map(|this| match outcome {
+                Some(outcome) => this.child(question_view::closed(question, outcome, cx)),
+                None => this.children(self.forms.get(&id).map(|(form, _)| form.clone())),
+            })
+            .into_any_element()
     }
 
     fn answer(&self, request: u64, choice: &str) {
@@ -190,6 +316,11 @@ impl SessionView {
 
     fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
         match item {
+            Item::Question {
+                id,
+                question,
+                outcome,
+            } => self.question(index, *id, question, outcome.as_ref(), cx),
             Item::User(text) => div()
                 .self_end()
                 .max_w_4_5()
@@ -283,6 +414,25 @@ fn reply_style() -> TextViewStyle {
 
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let waiting: Vec<(usize, u64, Question)> = self
+            .registry
+            .read(cx)
+            .session(self.id)
+            .map(|session| {
+                let items = session.conversation.items().iter().enumerate();
+                items
+                    .filter_map(|(index, item)| match item {
+                        Item::Question {
+                            id,
+                            question,
+                            outcome: None,
+                        } => Some((index, *id, question.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.update_forms(&waiting, window, cx);
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return v_flex();
         };
@@ -296,17 +446,25 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.keyed, pending) != pending
             && self.permission_focus.is_focused(window)
         {
-            self.reveal = true;
+            self.reveal = Some(Reveal::Permission);
         }
-        let reveal = std::mem::take(&mut self.reveal)
-            .then(|| {
-                session
-                    .conversation
-                    .items()
-                    .iter()
-                    .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
-            })
-            .flatten();
+        // A new Question is read from its top, unless the user is reading something else.
+        let asked = waiting.first().map(|(_, id, _)| *id);
+        if std::mem::replace(&mut self.asked, asked) != asked {
+            self.pinned = asked.is_some() && self.following;
+        }
+        let pinned = waiting
+            .first()
+            .map(|(index, ..)| *index)
+            .filter(|_| self.pinned);
+        let reveal = self.reveal.take().and_then(|reveal| match reveal {
+            Reveal::Item(index) => Some(index),
+            Reveal::Permission => session
+                .conversation
+                .items()
+                .iter()
+                .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none())),
+        });
         // The card that had the keys is closed: the prompt takes them back.
         let answered = session.conversation.pending_permission().is_none()
             && self.permission_focus.is_focused(window);
@@ -338,15 +496,19 @@ impl Render for SessionView {
         // the layout before it, which was at the end.
         if let Some(index) = reveal {
             self.following = false;
+            self.pinned = false;
             // The least it takes to show all of the card, or its top when it does not fit.
             self.scroll.scroll_to_item(index);
         } else if std::mem::take(&mut self.toggled) {
             self.following = false;
+            self.pinned = false;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
-        if self.following {
+        if let Some(index) = pinned.filter(|_| reveal.is_none()) {
+            self.scroll.scroll_to_top_of_item(index);
+        } else if self.following {
             self.scroll.scroll_to_bottom();
         }
         v_flex()
@@ -362,7 +524,10 @@ impl Render for SessionView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .on_scroll(cx.listener(|this, _, _, _| this.following = false))
+                    .on_scroll(cx.listener(|this, _, _, _| {
+                        this.following = false;
+                        this.pinned = false;
+                    }))
                     .p_4()
                     .gap_4()
                     .children(items)

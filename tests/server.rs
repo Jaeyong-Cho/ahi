@@ -13,8 +13,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ahi::client::{self, Client, Mismatch};
-use ahi::conversation::{ChoiceKind, Item, Status, ToolStatus};
+use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::protocol::{ReadOnly, Request, VERSION};
+use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
 
@@ -1223,4 +1224,245 @@ fn ahi_wait_that_cannot_wait_says_why() {
     for why in ["no Child Session", "nobody", "ahi wait [<session>...]"] {
         assert!(said.contains(why), "no {why:?}: {said}");
     }
+}
+
+/// A Question of one single choice.
+const WHICH: &str = r#"{"body": "Pick one.", "questions": [{"prompt": "Which?", "kind": "single", "options": ["a", "b"]}]}"#;
+
+impl Home {
+    /// `ahi ask` as the Session `from` runs it with `question` on its input, left running.
+    fn asking(&self, from: &str, question: &str) -> std::process::Child {
+        let mut command = self.command(&["ask"]);
+        command.env("AHI_SESSION", from);
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(question.as_bytes()).unwrap();
+        child
+    }
+}
+
+/// A Child that is prompted with the id of its Parent, and a Parent with a turn open that stays.
+fn asker(scenario: &str) -> (Home, Window, SessionId, String) {
+    let home = Home::new(&format!(
+        r#"[{START}, {{"when": ["long", [{{"wait": 60000}}]]}}{scenario}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, key), _] = parent_and_child(&mut window, &home);
+    window.prompt(parent, "long");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    (home, window, parent, key)
+}
+
+/// The id, and the outcome, of each Question of the Session.
+fn questions(window: &Window, id: SessionId) -> Vec<(u64, Option<QuestionOutcome>)> {
+    let items = window.items(id).iter();
+    items
+        .filter_map(|item| match item {
+            Item::Question { id, outcome, .. } => Some((*id, outcome.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ahi_ask_prints_the_answers_that_a_window_submits() {
+    let (home, mut window, session, key) = asker("");
+    let first = home.asking(&key, WHICH);
+    window.until(session, |s| s.conversation.status() == Status::NeedsYou);
+    // Several of one Session may be open.
+    let second = home.asking(
+        &key,
+        r#"{"questions": [{"prompt": "Sure?", "kind": "confirm"}]}"#,
+    );
+    let open = |s: &Session| s.conversation.items().len() == 5;
+    window.until(session, open);
+    let asked = questions(&window, session);
+    let submit = |question, answers| Request::Submit {
+        session,
+        question,
+        answers,
+    };
+
+    // Of no Question: ignored.
+    window
+        .client
+        .send(submit(999, vec![Answer::Confirm(false)]));
+    window
+        .client
+        .send(submit(asked[1].0, vec![Answer::Confirm(true)]));
+    let output = over(second);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"answers\":[true]}\n"
+    );
+    window
+        .client
+        .send(submit(asked[0].0, vec![Answer::Text("b".into())]));
+    let output = over(first);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"answers\":[\"b\"]}\n"
+    );
+    window.until(session, |s| s.conversation.status() == Status::Working);
+    assert_eq!(
+        questions(&window, session)[0].1,
+        Some(QuestionOutcome::Answered(vec![Answer::Text("b".into())]))
+    );
+}
+
+/// What `ahi ask` came to, which is not to wait for ever.
+fn over(mut asking: std::process::Child) -> std::process::Output {
+    for _ in 0..1000 {
+        if asking.try_wait().unwrap().is_some() {
+            return asking.wait_with_output().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    asking.kill().unwrap();
+    panic!("`ahi ask` still waits")
+}
+
+/// What an `ahi ask` that got no Answers said.
+fn refused(asking: std::process::Child) -> String {
+    let output = over(asking);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn needs_you(session: &Session) -> bool {
+    session.conversation.status() == Status::NeedsYou
+}
+
+#[test]
+fn cancelling_the_turn_cancels_its_question() {
+    // Its turn goes on after the cancel, as that of an Agent whose `ahi ask` has yet to return.
+    let (home, mut window, session, key) =
+        asker(r#", {"when": ["stubborn", ["await_cancel", {"wait": 60000}]]}"#);
+    window.client.send(Request::Cancel { session });
+    window.until(session, done);
+    window.prompt(session, "stubborn");
+    let asking = home.asking(&key, WHICH);
+    window.until(session, needs_you);
+    let question = questions(&window, session)[0].0;
+
+    window.client.send(Request::Cancel { session });
+
+    assert!(refused(asking).contains("cancelled"));
+    window.until(session, |s| s.conversation.status() == Status::Working);
+    let cancelled = (question, Some(QuestionOutcome::Cancelled));
+    assert_eq!(
+        questions(&window, session),
+        std::slice::from_ref(&cancelled)
+    );
+    // Too late: ignored.
+    window.client.send(Request::Submit {
+        session,
+        question,
+        answers: vec![Answer::Text("a".into())],
+    });
+    let mut asking = home.asking(&key, WHICH);
+    window.until(session, needs_you);
+    assert_eq!(questions(&window, session)[0], cancelled);
+    asking.kill().unwrap();
+    asking.wait().unwrap();
+}
+
+#[test]
+fn a_question_whose_ahi_ask_is_killed_is_cancelled() {
+    let (home, mut window, session, key) = asker("");
+    let mut asking = home.asking(&key, WHICH);
+    window.until(session, needs_you);
+
+    asking.kill().unwrap();
+    asking.wait().unwrap();
+
+    window.until(session, |s| s.conversation.status() == Status::Working);
+    assert_eq!(
+        questions(&window, session)[0].1,
+        Some(QuestionOutcome::Cancelled)
+    );
+}
+
+#[test]
+fn the_end_of_the_turn_cancels_its_question() {
+    let (home, mut window, session, key) = asker(r#", {"when": ["end", [{"wait": 1500}]]}"#);
+    window.client.send(Request::Cancel { session });
+    window.until(session, done);
+    window.prompt(session, "end");
+    let asking = home.asking(&key, WHICH);
+    window.until(session, needs_you);
+
+    window.until(session, done);
+
+    assert!(refused(asking).contains("turn"));
+    assert_eq!(
+        questions(&window, session)[0].1,
+        Some(QuestionOutcome::Cancelled)
+    );
+    // With no turn open, nothing would end a Question.
+    assert!(refused(home.asking(&key, WHICH)).contains("turn"));
+    assert_eq!(questions(&window, session).len(), 1);
+}
+
+#[test]
+fn a_question_that_waited_as_the_server_stopped_is_restored_as_cancelled() {
+    let (home, mut window, session, key) = asker("");
+    let asking = home.asking(&key, WHICH);
+    window.until(session, needs_you);
+
+    home.stop();
+
+    refused(asking);
+    let window = home.window();
+    let outcomes: Vec<_> = window
+        .sessions()
+        .flat_map(|s| questions(&window, s.id))
+        .map(|(_, outcome)| outcome)
+        .collect();
+    assert_eq!(outcomes, [Some(QuestionOutcome::Cancelled)]);
+}
+
+#[test]
+fn ahi_ask_refuses_a_question_that_cannot_be_answered() {
+    let (home, mut window, session, key) = asker("");
+    let bad = r#"{"questions": [{"prompt": "Which?", "kind": "single"}]}"#;
+
+    assert!(refused(home.asking(&key, bad)).contains("options"));
+    assert!(refused(home.asking(&key, "not JSON")).contains("ahi ask"));
+    assert!(refused(home.asking("nobody", WHICH)).contains("nobody"));
+
+    // What comes after them is the next that the window is told of.
+    window.client.send(Request::Cancel { session });
+    window.until(session, done);
+    assert!(questions(&window, session).is_empty());
+}
+
+#[test]
+fn ahi_wait_of_a_parent_returns_once_a_child_asks() {
+    let home = Home::new(&format!(
+        r#"[{START}, {{"when": ["long", [{{"wait": 60000}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (child, from)] = parent_and_child(&mut window, &home);
+    window.prompt(parent, "long");
+    window.prompt(child, "long");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    let waiting = home.waiting(&to);
+
+    let mut asking = home.asking(&from, WHICH);
+
+    let output = waiting.wait_with_output().unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["reason"], "needs_you", "{printed}");
+    assert_eq!(printed["sessions"][0]["status"], "needs_you", "{printed}");
+    asking.kill().unwrap();
+    asking.wait().unwrap();
 }

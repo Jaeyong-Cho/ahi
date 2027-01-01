@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
+use crate::question::{Answer, Question};
 use crate::registry::SessionId;
 
 /// That of this program, which each side tells the other.
@@ -44,6 +45,19 @@ pub enum Request {
         session: SessionId,
         request: u64,
         choice: String,
+    },
+    /// The user's Answers to the Question of `question`. Ignored once nothing waits for them.
+    Submit {
+        session: SessionId,
+        question: u64,
+        answers: Vec<Answer>,
+    },
+    /// `ahi ask`, which the Agent of the Session `from` runs in a turn of its own. Answered with
+    /// [`Message::Answered`] once the user has, or with why it will not be, which is also how it
+    /// ends with the turn of `from`.
+    Ask {
+        from: String,
+        question: Question,
     },
     /// `ahi start`, which the Agent of the Session `parent` runs: a Child Session is opened and
     /// prompted with `task`. Answered with [`Message::Started`], or why not.
@@ -125,9 +139,11 @@ pub enum Message {
     },
     /// What a [`Request::Wait`] of this client came to.
     Waited(Waited),
+    /// The Answers to the [`Request::Ask`] of this client, in the order of its questions.
+    Answered(Vec<Answer>),
     /// Why the directory of an [`Request::AddSpace`] of this window made no Space, why a
     /// [`Request::Start`] made no Session, why a [`Request::Send`] was not taken, or why a
-    /// [`Request::Wait`] does not go on.
+    /// [`Request::Wait`] or a [`Request::Ask`] does not go on.
     Refused(String),
 }
 

@@ -4,6 +4,7 @@
 mod composer;
 mod diagram_view;
 mod permission_view;
+mod question_view;
 mod session_view;
 mod spaces_view;
 mod theme;
@@ -190,6 +191,7 @@ fn main() -> ExitCode {
         Some("start") => return ahi::cli::start(args),
         Some("send") => return ahi::cli::send(args),
         Some("wait") => return ahi::cli::wait(args),
+        Some("ask") => return ahi::cli::question(args),
         // `ahi --connect <host>`: the window is that of the Server of another machine.
         Some("--connect") => {
             let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {

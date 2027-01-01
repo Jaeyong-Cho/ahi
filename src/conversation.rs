@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
+use crate::question::{Answer, Question};
 
 /// As stored, one on a line of a transcript: a kind that a version does not know is left out of
 /// what it reads.
@@ -22,6 +23,13 @@ pub enum Item {
     },
     ToolCall(ToolCall),
     Permission(Permission),
+    Question {
+        /// Names it to [`Request::Submit`](crate::protocol::Request::Submit).
+        id: u64,
+        question: Question,
+        /// `None` while the Agent waits.
+        outcome: Option<QuestionOutcome>,
+    },
     /// Why a turn, or the Agent itself, failed, in the words of whoever reported it.
     Error(String),
     /// What the user has to do about the error before it.
@@ -138,6 +146,14 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuestionOutcome {
+    /// One Answer for each of its questions.
+    Answered(Vec<Answer>),
+    /// Nothing waits for the Answers any more.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolContent {
     Text(String),
     /// A change of the file at `path`. `old` is `None` for a new file.
@@ -186,6 +202,9 @@ impl Conversation {
                 Item::Permission(permission) if permission.outcome.is_none() => {
                     permission.outcome = Some(Outcome::Cancelled);
                 }
+                Item::Question { outcome, .. } => {
+                    outcome.get_or_insert(QuestionOutcome::Cancelled);
+                }
                 _ => {}
             }
         }
@@ -219,10 +238,15 @@ impl Conversation {
         })
     }
 
+    fn has_open_question(&self) -> bool {
+        let mut items = self.items.iter();
+        items.any(|item| matches!(item, Item::Question { outcome: None, .. }))
+    }
+
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
     /// no answer yet or its Reply has not ended.
     pub fn status(&self) -> Status {
-        if self.pending_permission().is_some() {
+        if self.pending_permission().is_some() || self.has_open_question() {
             Status::NeedsYou
         } else if self.working {
             Status::Working
@@ -303,6 +327,27 @@ impl Conversation {
                     }
                 }
             }
+            Event::QuestionAsked { id, question } => {
+                self.end_reply();
+                self.items.push(Item::Question {
+                    id,
+                    question,
+                    outcome: None,
+                });
+            }
+            Event::QuestionClosed { id, outcome } => {
+                for item in &mut self.items {
+                    if let Item::Question {
+                        id: asked,
+                        outcome: open @ None,
+                        ..
+                    } = item
+                        && *asked == id
+                    {
+                        *open = Some(outcome.clone());
+                    }
+                }
+            }
             Event::TurnEnded => self.end_turn(),
             Event::TurnCancelled => {
                 self.end_turn();
@@ -335,8 +380,14 @@ impl Conversation {
         self.working = false;
         self.end_reply();
         for item in &mut self.items {
-            if let Item::Permission(permission) = item {
-                permission.outcome.get_or_insert(Outcome::Cancelled);
+            match item {
+                Item::Permission(permission) => {
+                    permission.outcome.get_or_insert(Outcome::Cancelled);
+                }
+                Item::Question { outcome, .. } => {
+                    outcome.get_or_insert(QuestionOutcome::Cancelled);
+                }
+                _ => {}
             }
         }
     }

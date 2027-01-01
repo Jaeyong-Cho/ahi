@@ -2,6 +2,7 @@
 //! print what it answers as JSON. Independent of GPUI.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -24,11 +25,17 @@ pub fn wait(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(waited(args))
 }
 
+/// `ahi ask`, with a Question as JSON on its standard input.
+pub fn question(args: impl Iterator<Item = OsString>) -> ExitCode {
+    print(asked(args))
+}
+
 fn print(answer: Result<Message, String>) -> ExitCode {
     let printed = answer.map(|answer| match answer {
         Message::Started { session } => serde_json::json!({ "session": session }),
         Message::Sent { queued } => serde_json::json!({ "queued": queued }),
         Message::Waited(waited) => serde_json::json!(waited),
+        Message::Answered(answers) => serde_json::json!({ "answers": answers }),
         answer => unreachable!("no answer to a command: {answer:?}"),
     });
     match printed {
@@ -132,6 +139,22 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
         all,
         timeout,
     })
+}
+
+fn asked(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
+    let usage = || usage("ahi ask < question.json");
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    // First, so that no one waits at a terminal for input that goes nowhere.
+    let from = caller()?;
+    let mut written = String::new();
+    std::io::stdin()
+        .read_to_string(&mut written)
+        .map_err(|error| error.to_string())?;
+    let question =
+        serde_json::from_str(&written).map_err(|error| format!("{error}\n{}", usage()))?;
+    ask(Request::Ask { from, question })
 }
 
 #[cfg(unix)]
