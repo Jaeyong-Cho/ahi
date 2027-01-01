@@ -74,7 +74,7 @@ impl Home {
         command
             .args(args)
             .env("HOME", self.0.path())
-            .env("SHELL", "/bin/sh")
+            .env("SHELL", "/bin/dash")
             .env(
                 "PATH",
                 format!("{}/bin:{built}:{path}", self.0.path().display()),
@@ -179,9 +179,16 @@ impl Window {
         loop {
             if let Change::TerminalOpened { terminal, yours } = self.next() {
                 assert!(yours);
+                self.until_prompt(terminal);
                 return terminal;
             }
         }
+    }
+
+    /// What is typed before the shell has its prompt shows ahead of it, and shifts the output
+    /// onto the line of the prompt in a shell that does not edit lines, such as `dash`.
+    fn until_prompt(&mut self, terminal: TerminalId) {
+        self.until_screen(terminal, |screen| screen.contains('$'));
     }
 
     fn type_in(&self, terminal: TerminalId, text: &str) {
