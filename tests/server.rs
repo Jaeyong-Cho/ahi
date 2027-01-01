@@ -1947,10 +1947,9 @@ fn a_child_that_ahi_wait_saw_in_the_background_is_still_to_be_told_of() {
     window.prompt(parent, "glance");
     let child = window.child();
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
-    assert_eq!(
-        last_printed(window.reply_of(parent))["sessions"][0]["status"],
-        "working"
-    );
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["reason"], "timeout", "{printed}");
+    assert_eq!(printed["sessions"][0]["status"], "working", "{printed}");
 
     window.until(child, |s| s.status() == Status::Done);
     window.client.send(Request::Close { session: child });
