@@ -11,6 +11,7 @@ pub mod language;
 pub mod machines;
 pub mod mcp;
 pub mod protocol;
+pub mod question;
 pub mod registry;
 pub mod search_path;
 pub mod server;
