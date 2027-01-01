@@ -43,12 +43,15 @@ commit-msg) # git hook: a work branch, and a commit naming a started ticket
   fi
   ;;
 
-post-merge) # git hook: remove the worktree and branch of work that is now in develop
+post-merge) # git hook: remove the worktree and branch of the work just merged into develop
   primary || exit 0
   [[ $(git rev-parse --abbrev-ref HEAD) == develop ]] || exit 0
+  # By name: a new branch without commits of its own is an ancestor of develop too.
+  merged=$(git reflog -1 --format=%gs)
   git worktree list --porcelain | awk '/^worktree /{dir=substr($0,10)} /^branch /{print dir "\t" substr($0,19)}' |
     while IFS=$'\t' read -r dir branch; do
       [[ $dir == "$PWD"/.claude/worktrees/* ]] || continue
+      [[ $merged == "merge $branch: "* ]] || continue
       git merge-base --is-ancestor "$branch" develop || continue
       [[ -z $(git -C "$dir" status --porcelain) ]] || continue
       git worktree remove "$dir" && git branch -d "$branch"
