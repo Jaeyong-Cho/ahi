@@ -87,3 +87,31 @@ fn free_input_answers_only_where_the_agent_allows_it() {
     );
     assert_eq!(question.questions[1].answer(&typed), None);
 }
+
+#[test]
+fn a_question_with_a_mockup_that_cannot_be_read_says_where_in_each() {
+    let body = "```mockup\n{\"type\": \"text\",}\n```\n\n```mockup\n[]\n```";
+    let written = json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]});
+
+    // Read from text, as `ahi ask` does, so that serde_json could add a position of its own.
+    let why = serde_json::from_str::<Question>(&written.to_string())
+        .unwrap_err()
+        .to_string();
+
+    let (first, second) = why.split_once('\n').unwrap();
+    assert!(first.starts_with("Mockup 1: "), "{why}");
+    assert!(first.ends_with(" at line 1 column 17"), "{why}");
+    assert!(second.starts_with("Mockup 2: "), "{why}");
+    // The last line says no more than that: no position of the outer JSON follows it.
+    assert!(second.ends_with("(line 1 column 1)"), "{why}");
+}
+
+#[test]
+fn a_question_with_a_mockup_that_can_be_read_is_accepted() {
+    let body = "```mockup\n{\"type\": \"text\", \"text\": \"Hi\"}\n```";
+
+    let question =
+        parse(json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]}));
+
+    assert_eq!(question.unwrap().body, body);
+}

@@ -2014,6 +2014,9 @@ fn ahi_ask_refuses_a_question_that_cannot_be_answered() {
     assert!(refused(home.asking(&key, bad)).contains("options"));
     assert!(refused(home.asking(&key, "not JSON")).contains("ahi ask"));
     assert!(refused(home.asking("nobody", WHICH)).contains("nobody"));
+    let broken =
+        r#"{"body": "```mockup\n{\n```", "questions": [{"prompt": "Which?", "kind": "text"}]}"#;
+    assert!(refused(home.asking(&key, broken)).contains("Mockup 1: "));
 
     // What comes after them is the next that the window is told of.
     window.client.send(Request::Cancel { session });
