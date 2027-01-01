@@ -2,6 +2,7 @@
 //! print what it answers as JSON. Independent of GPUI.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -24,11 +25,17 @@ pub fn wait(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(waited(args))
 }
 
+/// `ahi ask`, with a Question as JSON on its standard input.
+pub fn ask(args: impl Iterator<Item = OsString>) -> ExitCode {
+    print(asked(args))
+}
+
 fn print(answer: Result<Message, String>) -> ExitCode {
     let printed = answer.map(|answer| match answer {
         Message::Started { session } => serde_json::json!({ "session": session }),
         Message::Sent { queued } => serde_json::json!({ "queued": queued }),
         Message::Waited(waited) => serde_json::json!(waited),
+        Message::Answered(answers) => serde_json::json!({ "answers": answers }),
         answer => unreachable!("no answer to a command: {answer:?}"),
     });
     match printed {
@@ -90,7 +97,7 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
     let task = task
         .filter(|task| !task.trim().is_empty())
         .ok_or_else(usage)?;
-    ask(Request::Start {
+    ask_server(Request::Start {
         parent: caller()?,
         task,
         agent,
@@ -107,7 +114,7 @@ fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
         return Err(usage());
     }
     let from = caller()?;
-    ask(Request::Send { from, to, text })
+    ask_server(Request::Send { from, to, text })
 }
 
 fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
@@ -126,7 +133,7 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
             _ => return Err(usage()),
         }
     }
-    ask(Request::Wait {
+    ask_server(Request::Wait {
         from: caller()?,
         sessions,
         all,
@@ -134,15 +141,31 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
     })
 }
 
+fn asked(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
+    let usage = || usage("ahi ask < question.json");
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    // First, so that no one waits at a terminal for input that goes nowhere.
+    let from = caller()?;
+    let mut written = String::new();
+    std::io::stdin()
+        .read_to_string(&mut written)
+        .map_err(|error| error.to_string())?;
+    let question =
+        serde_json::from_str(&written).map_err(|error| format!("{error}\n{}", usage()))?;
+    ask_server(Request::Ask { from, question })
+}
+
 #[cfg(unix)]
-fn ask(request: Request) -> Result<Message, String> {
+fn ask_server(request: Request) -> Result<Message, String> {
     let directory = crate::config::directory()
         .ok_or_else(|| tr("no home directory", "홈 디렉터리가 없습니다"))?;
     crate::client::ask(&directory, request).map_err(|error| error.to_string())
 }
 
 #[cfg(not(unix))]
-fn ask(_: Request) -> Result<Message, String> {
+fn ask_server(_: Request) -> Result<Message, String> {
     Err(tr(
         "this command is not available on this system",
         "이 시스템에서는 이 명령을 사용할 수 없습니다",

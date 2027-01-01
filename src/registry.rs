@@ -290,7 +290,10 @@ impl Registry {
             Message::Problem(problem) => Change::Problem(problem),
             Message::Unsent { session, text } => Change::Unsent { session, text },
             // Only for `ahi`.
-            Message::Started { .. } | Message::Sent { .. } | Message::Waited(_) => Change::Nothing,
+            Message::Started { .. }
+            | Message::Sent { .. }
+            | Message::Waited(_)
+            | Message::Answered(_) => Change::Nothing,
             Message::Refused(why) => {
                 self.refused = Some(why);
                 Change::Nothing

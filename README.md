@@ -24,6 +24,14 @@ args = ["--experimental-acp"]
 ahi gives each conversation an MCP server of its own, `ahi mcp`, whose instructions have the Agent
 explain with diagrams, charts and tables. It adds nothing to the files of your project.
 
+An Agent that ahi runs can also use these commands in its shell, which the instructions name. They
+are not available on Windows.
+
+- `ahi ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
+- `ahi start`: hands a task to another Agent, in a Session under its own.
+- `ahi send`: says something to another Session.
+- `ahi wait`: waits for the Sessions it started.
+
 When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
 

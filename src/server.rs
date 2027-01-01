@@ -16,9 +16,10 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::Event;
-use crate::conversation::Status;
+use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
+use crate::question::{Answer, Question};
 use crate::registry::{Registry, SessionId};
 use crate::store::Store;
 
@@ -142,6 +143,11 @@ struct Server {
     inboxes: HashMap<SessionId, VecDeque<Letter>>,
     /// By the client that waits. They end with the turn of the Session they are of.
     waiters: HashMap<ClientId, Waiter>,
+    /// By the client that asks, the Session and the Question it waits with. They end with the
+    /// turn of the Session.
+    askers: HashMap<ClientId, (SessionId, u64)>,
+    /// The id of the latest Question.
+    asked: u64,
     clients: HashMap<ClientId, AttachedClient>,
     /// To itself, for what the Agents say.
     inputs: Sender<Input>,
@@ -161,6 +167,8 @@ async fn serve(
         problems,
         inboxes: HashMap::new(),
         waiters: HashMap::new(),
+        askers: HashMap::new(),
+        asked: 0,
         clients: HashMap::new(),
         inputs,
     };
@@ -214,6 +222,9 @@ impl Server {
             Input::Gone(id) => {
                 self.clients.remove(&id);
                 self.waiters.remove(&id);
+                if let Some((session, question)) = self.askers.remove(&id) {
+                    self.cancel_question(session, question);
+                }
             }
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
@@ -296,8 +307,11 @@ impl Server {
                     && open.conversation.status() != Status::Done
                 {
                     connection.cancel();
-                    // Its Agent may not end the turn before its `ahi wait` returns.
+                    // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
                     self.end_waits(session);
+                    for question in self.end_asks(session) {
+                        self.cancel_question(session, question);
+                    }
                 }
             }
             Request::Answer {
@@ -311,6 +325,12 @@ impl Server {
                     connection.answer(request, choice);
                 }
             }
+            Request::Submit {
+                session,
+                question,
+                answers,
+            } => self.submit(session, question, answers),
+            Request::Ask { from, question } => self.ask(client, &from, question),
             Request::Stop => unreachable!("handled as it arrives"),
         }
     }
@@ -493,6 +513,53 @@ impl Server {
         }
     }
 
+    fn ask(&mut self, client: ClientId, from: &str, question: Question) {
+        let Some(asking) = self.registry.keyed(from) else {
+            return self.tell(client, Message::Refused(no_session(from)));
+        };
+        // Else no turn would end the Question.
+        if asking.conversation.status() == Status::Done {
+            return self.tell(client, Message::Refused(question_cancelled()));
+        }
+        let session = asking.id;
+        self.asked += 1;
+        let id = self.asked;
+        self.askers.insert(client, (session, id));
+        self.record(session, Event::QuestionAsked { id, question });
+    }
+
+    fn submit(&mut self, session: SessionId, id: u64, answers: Vec<Answer>) {
+        let mut askers = self.askers.iter();
+        // Another window may have answered first.
+        let Some((&client, _)) = askers.find(|(_, asked)| **asked == (session, id)) else {
+            return;
+        };
+        self.askers.remove(&client);
+        self.tell(client, Message::Answered(answers.clone()));
+        let outcome = QuestionOutcome::Answered(answers);
+        self.record(session, Event::QuestionClosed { id, outcome });
+    }
+
+    /// Refuses every `ahi ask` of `session`, and returns the ids of their Questions.
+    fn end_asks(&mut self, session: SessionId) -> Vec<u64> {
+        let ended: Vec<(ClientId, u64)> = self
+            .askers
+            .iter()
+            .filter(|(_, (asking, _))| *asking == session)
+            .map(|(&client, &(_, id))| (client, id))
+            .collect();
+        for &(client, _) in &ended {
+            self.askers.remove(&client);
+            self.tell(client, Message::Refused(question_cancelled()));
+        }
+        ended.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn cancel_question(&mut self, session: SessionId, id: u64) {
+        let outcome = QuestionOutcome::Cancelled;
+        self.record(session, Event::QuestionClosed { id, outcome });
+    }
+
     /// The prompt that delivers `letter`, which tells the Agent who says it.
     fn wrapped(&self, letter: &Letter) -> String {
         let Letter { from, text } = letter;
@@ -623,6 +690,8 @@ impl Server {
         if was_open && !open(&self.registry) {
             // First, so that no dead wait takes what was sent.
             self.end_waits(session);
+            // The conversation has closed their Questions with the turn.
+            self.end_asks(session);
             self.deliver(session);
         }
         // After the delivery, as a Session with a letter goes on working.
@@ -659,6 +728,14 @@ fn wait_ended() -> String {
     tr(
         "The turn is over, and the wait with it.",
         "turn이 끝나 wait도 끝났습니다.",
+    )
+    .to_owned()
+}
+
+fn question_cancelled() -> String {
+    tr(
+        "The question was cancelled, as its turn is over or was cancelled.",
+        "turn이 끝났거나 취소되어 질문이 취소됐습니다.",
     )
     .to_owned()
 }
