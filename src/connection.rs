@@ -1,7 +1,7 @@
 //! The one place that speaks ACP: it runs the process of an Agent, passes it the prompts and turns
 //! what it says into [`Event`]s. Independent of GPUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,9 @@ use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a first prompt that names a command waits for the Agent to list them.
+const LIST_WAIT: Duration = Duration::from_secs(5);
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -274,6 +277,8 @@ async fn run(
         events,
         permissions,
     } = channels;
+    // The names of the skills, from each list of commands.
+    let (listed, lists) = channel::unbounded();
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     Client
@@ -298,16 +303,19 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
-                        SessionUpdate::AvailableCommandsUpdate(update) => Some(Event::Commands(
-                            update
+                        SessionUpdate::AvailableCommandsUpdate(update) => {
+                            let mut commands: Vec<Command> = update
                                 .available_commands
                                 .into_iter()
                                 .map(|command| Command {
                                     name: command.name,
                                     description: command.description,
                                 })
-                                .collect(),
-                        )),
+                                .collect();
+                            // Sent first, so that whoever has the commands can run them.
+                            let _ = listed.try_send(name_skills(&mut commands));
+                            Some(Event::Commands(commands))
+                        }
                         SessionUpdate::ToolCall(call) => Some(Event::ToolCalled(ToolCall {
                             id: call.tool_call_id.to_string(),
                             title: call.title,
@@ -397,6 +405,9 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
+            // The name the Agent takes for each skill, by the name it is shown by.
+            let mut skills = HashMap::new();
+            let mut first = true;
             loop {
                 let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
                 // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
@@ -410,6 +421,21 @@ async fn run(
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
                 };
+                // The first prompt may be here before the commands it names one of.
+                if std::mem::take(&mut first) && text.starts_with('/') && lists.is_empty() {
+                    let list = async { lists.recv().await.ok() };
+                    let late = async {
+                        smol::Timer::after(LIST_WAIT).await;
+                        None
+                    };
+                    if let Some(list) = smol::future::or(list, late).await {
+                        skills = list;
+                    }
+                }
+                while let Ok(list) = lists.try_recv() {
+                    skills = list;
+                }
+                let text = as_sent(text, &skills);
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task();
@@ -444,6 +470,39 @@ async fn run(
             }
         })
         .await
+}
+
+/// Takes the `$` off the name of each skill, as `codex-acp` lists them, unless another command
+/// has the name without it. Returns the name the Agent takes by the name each skill now has.
+fn name_skills(commands: &mut [Command]) -> HashMap<String, String> {
+    let taken: HashSet<String> = commands
+        .iter()
+        .map(|command| command.name.clone())
+        .collect();
+    let mut skills = HashMap::new();
+    for command in commands {
+        let Some(name) = command.name.strip_prefix('$') else {
+            continue;
+        };
+        let sent = command.name.clone();
+        if !taken.contains(name) {
+            command.name = name.to_owned();
+        }
+        skills.insert(command.name.clone(), sent);
+    }
+    skills
+}
+
+/// The prompt `text` as the Agent takes it: one that runs a skill starts with its own name.
+fn as_sent(text: String, skills: &HashMap<String, String>) -> String {
+    let Some(rest) = text.strip_prefix('/') else {
+        return text;
+    };
+    let (name, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    match skills.get(name) {
+        Some(sent) => format!("{sent}{rest}"),
+        None => text,
+    }
 }
 
 /// ACP has a cancelled turn answer all that it asked with `Cancelled`.
