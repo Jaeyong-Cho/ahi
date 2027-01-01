@@ -56,7 +56,7 @@ commit-msg) # git hook: a work branch, and a commit naming a started ticket
   fi
   ;;
 
-post-merge) # git hook: remove the worktree and branch of the work just merged into develop
+post-merge) # git hook: for work just merged into develop, hand over its compiled dependencies, remove its worktree and branch
   primary || exit 0
   [[ $(git rev-parse --abbrev-ref HEAD) == develop ]] || exit 0
   # By name: a new branch without commits of its own is an ancestor of develop too.
