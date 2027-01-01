@@ -30,8 +30,8 @@ use crate::diagram_view::{frame, placeholder, unreadable};
 /// the path of the node down to it.
 type Key = (usize, usize, Vec<usize>);
 
-/// A text of more characters than this is long: in a row, it wraps to make room for the rest.
-const SHORT: usize = 24;
+/// The least that wrapped words narrow to, unless one of them is wider.
+const FLOOR: Pixels = px(120.);
 
 /// What draws the Mockups of a Session.
 #[derive(Clone, Default)]
@@ -155,16 +155,9 @@ struct Drawn<'a> {
 }
 
 impl Drawn<'_> {
-    /// `root` at the width of the conversation, or at its own when that is wider, which scrolls
-    /// sideways.
+    /// `root` at the width of the conversation, or at the least it can narrow to when that is
+    /// wider, which scrolls sideways.
     fn whole(&self, root: &Node) -> impl IntoElement {
-        let width = match root {
-            Node::Row { width, .. }
-            | Node::Col { width, .. }
-            | Node::Box { width, .. }
-            | Node::Window { width, .. } => *width,
-            _ => None,
-        };
         let mut scroll = div()
             .id(SharedString::from(self.id(&[])))
             .flex()
@@ -175,8 +168,6 @@ impl Drawn<'_> {
         scroll.child(
             v_flex()
                 .flex_1()
-                .when_some(width, |this, width| this.min_w(px(width)))
-                .when(width.is_none() && wraps(root), |this| this.min_w_0())
                 .child(self.node(root, &mut Vec::new(), false)),
         )
     }
@@ -198,31 +189,31 @@ impl Drawn<'_> {
                     .flex_row()
                     .gap_2()
                     .when(!areas, |this| this.items_center());
-                sized(row, *width, in_row, wraps(node))
+                sized(row, *width, in_row)
                     .children(self.children(children, path, true))
                     .into_any_element()
             }
-            Node::Col { width, children } => sized(v_flex().gap_2(), *width, in_row, wraps(node))
+            Node::Col { width, children } => sized(v_flex().gap_2(), *width, in_row)
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Box { width, children } => sized(v_flex().gap_2(), *width, in_row, wraps(node))
+            Node::Box { width, children } => sized(v_flex().gap_2(), *width, in_row)
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
                 .border_color(theme.border)
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Unknown(children) => sized(v_flex().gap_2(), None, in_row, wraps(node))
+            Node::Unknown(children) => sized(v_flex().gap_2(), None, in_row)
                 .children(self.children(children, path, false))
                 .into_any_element(),
-            Node::Tree(items) => sized(v_flex(), None, in_row, false)
+            Node::Tree(items) => sized(v_flex(), None, in_row)
                 .children(self.items(items, path))
                 .into_any_element(),
             Node::Window {
                 title,
                 width,
                 children,
-            } => sized(v_flex(), *width, in_row, wraps(node))
+            } => sized(v_flex(), *width, in_row)
                 .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(theme.border)
@@ -234,7 +225,7 @@ impl Drawn<'_> {
                         .border_color(theme.border)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.clone()),
+                        .child(Words(title.clone().into())),
                 )
                 .child(
                     v_flex()
@@ -265,7 +256,7 @@ impl Drawn<'_> {
                         .collect::<Vec<_>>()
                 });
                 path.pop();
-                sized(v_flex().gap_2(), None, in_row, wraps(node))
+                sized(v_flex().gap_2(), None, in_row)
                     .child(bar)
                     .children(shown.into_iter().flatten())
                     .into_any_element()
@@ -289,24 +280,24 @@ impl Drawn<'_> {
             }
             Node::Checkbox { label, checked } => {
                 let look = Checkbox::new(SharedString::from(self.id(path)))
-                    .label(label.clone())
+                    .accessibility_label(label.clone())
                     .checked(*checked)
                     .tab_stop(false);
-                worded(inert(look), label, in_row)
+                worded(inert(look), label)
             }
             Node::Radio { label, checked } => {
                 let look = Radio::new(SharedString::from(self.id(path)))
-                    .label(label.clone())
+                    .accessibility_label(label.clone())
                     .checked(*checked)
                     .tab_stop(false);
-                worded(inert(look), label, in_row)
+                worded(inert(look), label)
             }
             Node::Switch { label, checked } => {
                 let look = Switch::new(SharedString::from(self.id(path)))
-                    .label(label.clone())
+                    .accessibility_label(label.clone())
                     .checked(*checked)
                     .tab_stop(false);
-                worded(inert(look), label, in_row)
+                worded(inert(look), label)
             }
             Node::Separator => div()
                 .flex_none()
@@ -317,12 +308,10 @@ impl Drawn<'_> {
                 })
                 .into_any_element(),
             Node::Button(look) => leaf(self.button(look, self.id(path)).small()),
-            Node::Text { text, tone } => {
-                let look = div()
-                    .when_some(self.color(*tone), |this, color| this.text_color(color))
-                    .child(text.clone());
-                worded(look, text, in_row)
-            }
+            Node::Text { text, tone } => div()
+                .when_some(self.color(*tone), |this, color| this.text_color(color))
+                .child(Words(text.clone().into()))
+                .into_any_element(),
             Node::Badge { label, tone } => {
                 let color = self.color(*tone);
                 leaf(
@@ -478,11 +467,12 @@ impl Drawn<'_> {
             .border_color(theme.input)
             .bg(theme.input_background())
             .text_sm()
-            .child(text.min_w_0().truncate())
+            // No width of its own, so that a long value widens nothing.
+            .child(text.w_0().flex_grow(1.).truncate())
             .children(end);
-        sized(v_flex().gap_1(), None, in_row, true)
+        sized(v_flex().gap_1().min_w(FLOOR), None, in_row)
             .when(!label.is_empty(), |this| {
-                this.child(div().text_sm().child(label.to_string()))
+                this.child(div().text_sm().child(Words(label.to_string().into())))
             })
             .child(field)
             .into_any_element()
@@ -534,59 +524,124 @@ fn is_area(node: &Node) -> bool {
     )
 }
 
-fn is_long(text: &str) -> bool {
-    text.chars().count() > SHORT
-}
-
-/// Whether `node` holds a long text, in a field too, and so may be narrower than what it shows.
-fn wraps(node: &Node) -> bool {
-    match node {
-        Node::Text { text, .. }
-        | Node::Checkbox { label: text, .. }
-        | Node::Radio { label: text, .. }
-        | Node::Switch { label: text, .. } => is_long(text),
-        Node::Input {
-            label,
-            value,
-            placeholder,
-        } => [label, value, placeholder].iter().any(|text| is_long(text)),
-        Node::Select { label, value } => is_long(label) || is_long(value),
-        Node::Window {
-            title, children, ..
-        } => is_long(title) || children.iter().any(wraps),
-        Node::Tabs { tabs, selected } => tabs
-            .get(*selected)
-            .is_some_and(|tab| tab.children.iter().any(wraps)),
-        Node::Row { children, .. }
-        | Node::Col { children, .. }
-        | Node::Box { children, .. }
-        | Node::Unknown(children) => children.iter().any(wraps),
-        _ => false,
-    }
-}
-
-/// An area of the `width` it asks for, or else of its share of a row. A share that `wraps` has a
-/// floor, so that a long text beside it does not squeeze it away.
-fn sized(area: Div, width: Option<f32>, in_row: bool, wraps: bool) -> Div {
+/// An area of the `width` it asks for, or else of its share of a row.
+fn sized(area: Div, width: Option<f32>, in_row: bool) -> Div {
     match width {
         Some(width) => area.w(px(width)).flex_none(),
-        None => area.when(in_row, |this| {
-            this.flex_1().when(wraps, |this| this.min_w(px(120.)))
-        }),
+        None => area.when(in_row, |this| this.flex_1()),
     }
 }
 
-/// A `look` with the words `text`. Alone in its line of a column it can always wrap. A short one
-/// beside others keeps its width.
-fn worded(look: impl IntoElement, text: &str, in_row: bool) -> AnyElement {
-    let shrinks = !in_row || is_long(text);
+/// A `look` with `words` beside it.
+fn worded(look: impl IntoElement, words: &str) -> AnyElement {
     h_flex()
-        .when(in_row, |this| match shrinks {
-            true => this.min_w_0(),
-            false => this.flex_none(),
-        })
-        .child(div().when(shrinks, |this| this.min_w_0()).child(look))
+        .gap_2()
+        .items_start()
+        .child(look)
+        .child(
+            div()
+                .text_sm()
+                .line_height(relative(1.25))
+                .child(Words(words.to_string().into())),
+        )
         .into_any_element()
+}
+
+/// Words that wrap to the room they have. To flexbox, the least width of GPUI text is its whole
+/// line, which would keep what holds it from ever narrowing: that of these is `FLOOR`, or their
+/// longest word when that is wider.
+struct Words(SharedString);
+
+impl Element for Words {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, ()) {
+        // The measure is called outside the elements, so it takes their text style with it.
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.pixel_snap(
+            style
+                .line_height
+                .to_pixels(font_size.into(), window.rem_size()),
+        );
+        let text = self.0.clone();
+        let layout =
+            window.request_measured_layout(Style::default(), move |known, available, window, _| {
+                let shape = |text: SharedString, wrap: Option<Pixels>| {
+                    let runs = [style.to_run(text.len())];
+                    let lines = window
+                        .text_system()
+                        .shape_text(text, font_size, &runs, wrap, None)
+                        .unwrap_or_default();
+                    lines
+                        .iter()
+                        .fold(Size::default(), |all: Size<Pixels>, line| {
+                            let line = line.size(line_height);
+                            size(all.width.max(line.width).ceil(), all.height + line.height)
+                        })
+                };
+                match (known.width, available.width) {
+                    (Some(width), _) | (None, AvailableSpace::Definite(width)) => {
+                        shape(text.clone(), Some(width))
+                    }
+                    (None, AvailableSpace::MaxContent) => shape(text.clone(), None),
+                    (None, AvailableSpace::MinContent) => {
+                        let longest = text
+                            .split_whitespace()
+                            .map(|word| shape(word.to_string().into(), None).width)
+                            .fold(FLOOR, Pixels::max);
+                        let width = shape(text.clone(), None).width.min(longest);
+                        size(width, shape(text.clone(), Some(width)).height)
+                    }
+                }
+            });
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        // GPUI text draws them, wrapped at the width they got.
+        let mut text = self.0.clone().into_any_element();
+        let room = size(bounds.size.width.into(), AvailableSpace::MinContent);
+        text.layout_as_root(room, window, cx);
+        text.prepaint_at(bounds.origin, window, cx);
+        text
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        text: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        text.paint(window, cx);
+    }
 }
 
 /// A control that the mouse cannot reach, so that it neither changes nor takes the focus. The
