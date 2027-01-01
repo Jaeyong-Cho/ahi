@@ -34,6 +34,10 @@ To show a screen you propose, such as a sidebar or a dialog, never draw it in AS
 ```mockup fenced block of one JSON object. ahi draws it with its own UI; only its trees fold. \
 Each node has a `type`:
 - `row`, `col`, `box` (bordered) hold `children`, with an optional `width` in pixels. `separator`.
+- `window` {title, width, children}. `tabs`: its `children` are tabs {\"label\", \"active\": true, \
+\"children\"}; only the active one, else the first, shows.
+- `input` {label, value, placeholder}, `select` {label, value}, `checkbox`, `radio`, `switch` \
+{label, checked}.
 - `tree`: its `children` are items {\"label\", \"icon\", \"status\", \"tone\", \"open\": false, \
 \"actions\": [{\"icon\", \"label\"}], \"children\": [items]}.
 - `button` {label, icon, tone}, `text` {text, tone}, `badge` {label, tone}, `icon` {name, tone}.

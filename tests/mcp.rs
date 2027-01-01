@@ -46,6 +46,13 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "`text`",
         "`badge`",
         "`icon`",
+        "`window`",
+        "`tabs`",
+        "`input`",
+        "`select`",
+        "`checkbox`",
+        "`radio`",
+        "`switch`",
         "success|warning|danger|info|muted",
     ] {
         assert!(instructions.contains(kind), "no {kind}: {instructions}");
