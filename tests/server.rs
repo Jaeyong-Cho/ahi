@@ -4496,3 +4496,21 @@ fn a_restored_shell_whose_directory_is_gone_starts_at_home() {
     window.until_prompt(restored);
     assert_eq!(window.pwd(restored), home.0.path().canonicalize().unwrap());
 }
+
+#[test]
+fn a_new_tab_ignores_a_session_that_was_closed_after_it_was_in_front() {
+    let home = Home::new(CWD);
+    let mut window = home.window();
+    let shell = window.open_terminal(&home);
+    let [one, two] = ["one", "two"].map(|name| home.0.path().join(name));
+    cd(&mut window, shell, &one);
+    let space = window.space_of_tab(Tab::Terminal(shell));
+    window.agent_directory_from(space, Some(Tab::Terminal(shell)));
+    let closed = window.registry.latest().unwrap();
+    cd(&mut window, shell, &two);
+    window.close(closed);
+
+    let new = window.terminal_from(space, Some(Tab::Session(closed)));
+
+    assert_eq!(window.pwd(new), two.canonicalize().unwrap());
+}
