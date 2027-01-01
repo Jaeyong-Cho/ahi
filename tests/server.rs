@@ -61,10 +61,13 @@ impl Home {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
         let path = std::env::var("PATH").unwrap();
-        command
-            .args(args)
-            .env("HOME", self.0.path())
-            .env("PATH", format!("{}/bin:{path}", self.0.path().display()));
+        // So that an Agent runs this `ahi`, not one that is installed.
+        let built = std::path::Path::new(env!("CARGO_BIN_EXE_ahi"));
+        let built = built.parent().unwrap().display();
+        command.args(args).env("HOME", self.0.path()).env(
+            "PATH",
+            format!("{}/bin:{built}:{path}", self.0.path().display()),
+        );
         command
     }
 
