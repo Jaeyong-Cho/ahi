@@ -296,6 +296,18 @@ impl Server {
                 all,
                 timeout,
             } => self.wait(client, &from, &sessions, all, Duration::from_secs(timeout)),
+            Request::Inspect { session } => self.resume(client, session),
+            Request::Select { session, id, value } => {
+                if let Some(s) = self.registry.session(session)
+                    && let Some(connection) = &s.connection
+                    && s.conversation
+                        .settings
+                        .iter()
+                        .any(|o| o.id == id && o.choices.iter().any(|(v, _)| v == &value))
+                {
+                    connection.select(id, value);
+                }
+            }
             Request::Prompt { session, text } => {
                 if !self.prompt(client, session, &text) {
                     self.tell(client, Message::Unsent { session, text });
@@ -580,8 +592,22 @@ impl Server {
         }
     }
 
-    /// One turn at a time. The Agent of a restored Session starts with the first prompt for it.
-    /// Whether a turn started.
+    fn resume(&mut self, client: ClientId, id: SessionId) {
+        let Some(session) = self.registry.session(id) else {
+            return;
+        };
+        if session.resumable() {
+            let name = session.agent.clone();
+            let Some(agent) = self.agent(client, &name) else {
+                return;
+            };
+            if let Some(events) = self.registry.resume(id, &agent) {
+                self.forward(id, events);
+            }
+        }
+    }
+
+    /// One turn at a time.
     fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
         let Some(session) = self.registry.session(id) else {
             return false;
@@ -589,15 +615,7 @@ impl Server {
         if session.conversation.status() != Status::Done {
             return false;
         }
-        if session.resumable() {
-            let name = session.agent.clone();
-            let Some(agent) = self.agent(client, &name) else {
-                return false;
-            };
-            if let Some(events) = self.registry.resume(id, &agent) {
-                self.forward(id, events);
-            }
-        }
+        self.resume(client, id);
         self.start_turn(id, text)
     }
 

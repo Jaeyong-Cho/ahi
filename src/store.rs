@@ -31,6 +31,7 @@ pub struct AcpSession {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
+    pub tokens: Option<crate::connection::Tokens>,
     /// The directory of the Space.
     pub directory: PathBuf,
     /// Where the Agent works. `None`, as in a record of before there was one, is `directory`.

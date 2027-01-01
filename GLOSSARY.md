@@ -24,6 +24,18 @@ _Avoid_: Host, remote
 One conversation with one **Agent** in a **Space**.
 _Avoid_: Chat, thread, pane, tab
 
+**Session Model**:
+The model the **Agent** uses to answer the next prompt in a **Session**.
+
+**Context Usage**:
+The percentage of the model’s context window currently occupied in a **Session**.
+
+**Session Usage**:
+The cumulative input tokens, output tokens and cost of a **Session**.
+
+**Account Usage**:
+The share of an account’s allowance consumed across its **Sessions** and other activity during a given period.
+
 **Child Session**:
 A **Session** that the **Agent** of another **Session** started.
 _Avoid_: subagent, helper, worker

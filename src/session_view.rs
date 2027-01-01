@@ -39,6 +39,7 @@ pub struct SessionView {
     id: SessionId,
     /// To the Server, which has its Agent.
     requests: Sender<Request>,
+    expanded: bool,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -93,6 +94,7 @@ impl SessionView {
             registry,
             id,
             requests,
+            expanded: false,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -412,6 +414,143 @@ fn reply_style() -> TextViewStyle {
     TextViewStyle::default().table(table)
 }
 
+fn status_line(
+    c: &ahi::conversation::Conversation,
+    expanded: bool,
+    cx: &Context<SessionView>,
+) -> Div {
+    let context = c
+        .context
+        .map(|(used, size)| format!("{:.0}%", 100.0 * used as f64 / size as f64))
+        .unwrap_or("—".into());
+    let count = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or("—".into());
+    let tokens = c.tokens.as_ref();
+    let models = c
+        .settings
+        .iter()
+        .map(|s| {
+            s.choices
+                .iter()
+                .find(|(v, _)| v == &s.current)
+                .map(|(_, n)| n.as_str())
+                .unwrap_or(&s.current)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let models = if models.is_empty() {
+        tr("Model —", "모델 —").to_owned()
+    } else {
+        format!("{models} ▾")
+    };
+    let meters = c
+        .quota
+        .iter()
+        .map(|m| {
+            format!(
+                "{} {}",
+                m.name,
+                m.percent.map(|p| format!("{p:.0}%")).unwrap_or("—".into())
+            )
+        })
+        .collect::<Vec<_>>();
+    let quota = if meters.is_empty() {
+        tr("Account —", "계정 —").to_owned()
+    } else {
+        meters.join(" · ")
+    };
+    let total = count(tokens.map(|t| t.total));
+    let summary = tr(
+        format!("{models}     Context {context}     Session {total} tokens     {quota}"),
+        format!("{models}     컨텍스트 {context}     세션 {total} 토큰     {quota}"),
+    );
+    let mut line = v_flex()
+        .px_4()
+        .pb_2()
+        .gap_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(
+            div()
+                .id("usage")
+                .cursor_pointer()
+                .hover(|s| s.text_color(cx.theme().foreground))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = !this.expanded;
+                    if this.expanded {
+                        let _ = this
+                            .requests
+                            .try_send(Request::Inspect { session: this.id });
+                    }
+                    cx.notify();
+                }))
+                .child(summary),
+        );
+    if let Some(error) = &c.setting_error {
+        line = line.child(error.clone());
+    }
+    if !expanded {
+        return line;
+    }
+    let input = count(tokens.and_then(|t| t.input));
+    let output = count(tokens.and_then(|t| t.output));
+    let cost = c.cost.as_deref().unwrap_or("—");
+    let mut details = v_flex()
+        .id("usage-details")
+        .max_h(px(190.))
+        .overflow_y_scroll()
+        .gap_1()
+        .child(tr(
+            format!("Input {input}   Output {output}   Cost {cost}"),
+            format!("입력 {input}   출력 {output}   비용 {cost}"),
+        ));
+    for (meter, label) in c.quota.iter().zip(meters) {
+        let reset = meter.reset.as_deref().unwrap_or("—");
+        details = details.child(tr(
+            format!("{label}   Resets {reset}"),
+            format!("{label}   초기화 {reset}"),
+        ));
+    }
+    for (index, s) in c.settings.iter().enumerate() {
+        details = details.child(match s.name.as_str() {
+            "Model" => tr("Model", "모델").to_owned(),
+            "Reasoning Effort" | "Reasoning effort" | "Effort" => {
+                tr("Reasoning effort", "추론 강도").to_owned()
+            }
+            _ => s.name.clone(),
+        });
+        for (i, (value, name)) in s.choices.iter().enumerate() {
+            let id = s.id.clone();
+            let value = value.clone();
+            let label = if value == s.current {
+                format!("✓ {name}")
+            } else {
+                format!("   {name}")
+            };
+            details = details.child(
+                div()
+                    .id((SharedString::from(format!("setting-{index}")), i))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(cx.theme().foreground)
+                    .hover(|s| s.bg(cx.theme().secondary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.requests.try_send(Request::Select {
+                            session: this.id,
+                            id: id.clone(),
+                            value: value.clone(),
+                        });
+                        this.expanded = false;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+    }
+    line.child(details)
+}
+
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting: Vec<(usize, u64, Question)> = self
@@ -487,6 +626,7 @@ impl Render for SessionView {
             .enumerate()
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
+        let line = status_line(&session.conversation, self.expanded, cx);
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             if answered {
@@ -557,7 +697,7 @@ impl Render for SessionView {
                         .text_color(cx.theme().muted_foreground)
                         .child(why),
                 ),
-                None => this.child(self.composer.clone()),
+                None => this.child(self.composer.clone()).child(line),
             })
     }
 }

@@ -8,15 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StopReason,
-    SystemPrompt, ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate,
-    ToolKind as AcpToolKind,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock, EnvVariable,
+    ErrorCode, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
+    QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory as Category, SessionConfigSelectOptions, SessionConfigValueId,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+    SystemPrompt, TokenUsageCapabilities, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
@@ -60,6 +63,15 @@ pub enum Event {
     ToolCallUpdated(ToolCallUpdate),
     /// The commands the Agent has now, in place of any it had.
     Commands(Vec<Command>),
+    Settings(Vec<Setting>),
+    SettingFailed(String),
+    Usage {
+        context: Option<(u64, u64)>,
+        cost: Option<String>,
+    },
+    Tokens(Option<Tokens>),
+    CallTokens(Tokens),
+    Quota(Vec<Meter>),
     /// The Agent waits for the user to choose.
     PermissionRequested(PermissionRequest),
     /// The request of `id` was answered, and the Agent waits no more.
@@ -118,9 +130,87 @@ pub struct Command {
     pub description: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Setting {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub choices: Vec<(String, String)>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tokens {
+    pub total: u64,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Meter {
+    pub name: String,
+    pub percent: Option<f64>,
+    pub reset: Option<String>,
+}
+
+fn settings(options: Vec<SessionConfigOption>) -> Event {
+    Event::Settings(
+        options
+            .into_iter()
+            .filter_map(|o| {
+                if !matches!(
+                    o.category,
+                    Some(Category::Model | Category::ThoughtLevel | Category::ModelConfig)
+                ) && !matches!(
+                    &*o.id.0,
+                    "model" | "reasoning_effort" | "effort" | "thought_level"
+                ) {
+                    return None;
+                }
+                let SessionConfigKind::Select(select) = o.kind else {
+                    return None;
+                };
+                let values = match select.options {
+                    SessionConfigSelectOptions::Ungrouped(v) => v,
+                    SessionConfigSelectOptions::Grouped(groups) => {
+                        groups.into_iter().flat_map(|g| g.options).collect()
+                    }
+                    _ => return None,
+                };
+                Some(Setting {
+                    id: o.id.to_string(),
+                    name: o.name,
+                    current: select.current_value.to_string(),
+                    choices: values
+                        .into_iter()
+                        .map(|v| (v.value.to_string(), v.name))
+                        .collect(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn quota(pools: Vec<QuotaPool>) -> Event {
+    Event::Quota(
+        pools
+            .into_iter()
+            .flat_map(|p| {
+                p.meters.into_iter().map(|m| Meter {
+                    name: m.label.unwrap_or_else(|| m.meter_id.0.to_string()),
+                    percent: m.used_percent,
+                    reset: m.resets_at,
+                })
+            })
+            .collect(),
+    )
+}
+
+enum Operation {
+    Prompt(String),
+    Select(String, String),
+}
+
 /// The ends that the thread of a Connection holds.
 struct Channels {
-    prompts: Receiver<String>,
+    prompts: Receiver<Operation>,
     cancels: Receiver<()>,
     events: Sender<Event>,
     permissions: Permissions,
@@ -128,7 +218,7 @@ struct Channels {
 
 /// A running Agent. Dropping it kills the process.
 pub struct Connection {
-    prompts: Sender<String>,
+    prompts: Sender<Operation>,
     cancels: Sender<()>,
     /// The other end of `cancels`, to drop what a new prompt makes stale.
     stale_cancels: Receiver<()>,
@@ -149,7 +239,10 @@ impl Connection {
         // Sent from here, so that it shows while the Agent is still starting.
         let _ = self.events.try_send(Event::Prompted(text.clone()));
         while self.stale_cancels.try_recv().is_ok() {}
-        let _ = self.prompts.try_send(text);
+        let _ = self.prompts.try_send(Operation::Prompt(text));
+    }
+    pub fn select(&self, id: String, value: String) {
+        let _ = self.prompts.try_send(Operation::Select(id, value));
     }
 
     /// Gives the Agent the user's choice for the request of `id`. Nothing happens if it no longer
@@ -287,24 +380,82 @@ async fn run(
     let (listed, lists) = channel::unbounded();
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
+    if let Some(id) = &resumed {
+        let _ = active.set(SessionId::new(id.clone()));
+    }
     Client
         .v1()
         .name("ahi")
         .on_receive_notification(
             {
                 let events = events.clone();
+                async move |update: QuotaStatusUpdateNotification, _| {
+                    let _ = events.try_send(quota(update.pools));
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let events = events.clone();
                 let replaying = replaying.clone();
+                let active = active.clone();
                 async move |notification: SessionNotification, _| {
-                    // The commands are not history, and may follow the replay at once.
+                    if active
+                        .get()
+                        .is_some_and(|id| id != &notification.session_id)
+                        && matches!(
+                            notification.update,
+                            SessionUpdate::UsageUpdate(_)
+                                | SessionUpdate::TokenUsage(_)
+                                | SessionUpdate::ConfigOptionUpdate(_)
+                        )
+                    {
+                        return Ok(());
+                    }
+                    // Current settings and usage may arrive during replay.
                     if replaying.load(Ordering::Relaxed)
                         && !matches!(
                             notification.update,
                             SessionUpdate::AvailableCommandsUpdate(_)
+                                | SessionUpdate::ConfigOptionUpdate(_)
+                                | SessionUpdate::UsageUpdate(_)
                         )
                     {
                         return Ok(());
                     }
                     let event = match notification.update {
+                        SessionUpdate::ConfigOptionUpdate(u) => Some(settings(u.config_options)),
+                        SessionUpdate::TokenUsage(u) => {
+                            let t = u.usage;
+                            Some(Event::CallTokens(Tokens {
+                                total: t.total_tokens,
+                                input: t.input_tokens,
+                                output: t.output_tokens,
+                            }))
+                        }
+                        SessionUpdate::UsageUpdate(u) => {
+                            match u.cumulative_usage {
+                                MaybeUndefined::Value(c) => {
+                                    let t = c.usage;
+                                    let _ = events.try_send(Event::Tokens(Some(Tokens {
+                                        total: t.total_tokens,
+                                        input: t.input_tokens,
+                                        output: t.output_tokens,
+                                    })));
+                                }
+                                MaybeUndefined::Null => {
+                                    let _ = events.try_send(Event::Tokens(None));
+                                }
+                                _ => {}
+                            }
+                            Some(Event::Usage {
+                                context: (u.size > 0).then_some((u.used, u.size)),
+                                cost: u.cost.map(|c| format!("{} {}", c.amount, c.currency)),
+                            })
+                        }
                         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
@@ -378,7 +529,14 @@ async fn run(
         )
         .connect_with(process, async |connection: ConnectionTo<Peer>| {
             let initialized = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new().session(
+                            ClientSessionCapabilities::new()
+                                .token_usage(TokenUsageCapabilities::new()),
+                        ),
+                    ),
+                )
                 .block_task()
                 .await?;
             let loads = initialized.agent_capabilities.load_session;
@@ -391,22 +549,25 @@ async fn run(
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
             let session = match resumed {
                 None => {
-                    connection
+                    let result = connection
                         .send_request(
                             NewSessionRequest::new(directory)
                                 .mcp_servers(servers)
                                 .system_prompt(system_prompt),
                         )
                         .block_task()
-                        .await?
-                        .session_id
+                        .await?;
+                    if let Some(opts) = result.config_options {
+                        let _ = events.try_send(settings(opts));
+                    }
+                    result.session_id
                 }
                 Some(id) => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
-                    connection
+                    let result = connection
                         .send_request(
                             LoadSessionRequest::new(id.clone(), directory)
                                 .mcp_servers(servers)
@@ -414,15 +575,33 @@ async fn run(
                         )
                         .block_task()
                         .await?;
+                    if let Some(opts) = result.config_options {
+                        let _ = events.try_send(settings(opts));
+                    }
                     replaying.store(false, Ordering::Relaxed);
                     id
                 }
             };
+            let _ = active.set(session.clone());
             *session_loads = Some(loads);
             let _ = events.try_send(Event::Started(AcpSession {
                 id: session.to_string(),
                 loads,
             }));
+            if initialized.agent_capabilities.quota.is_some() {
+                let agent = connection.clone();
+                let events = events.clone();
+                connection.spawn(async move {
+                    if let Ok(q) = agent
+                        .send_request(QuotaStatusRequest::new())
+                        .block_task()
+                        .await
+                    {
+                        let _ = events.try_send(quota(q.pools));
+                    }
+                    Ok(())
+                })?;
+            }
             let mut skills = Skills {
                 lists,
                 sent: HashMap::new(),
@@ -441,7 +620,22 @@ async fn run(
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
                 };
-                let text = skills.as_sent(text).await;
+                let text = match text {
+                    Operation::Prompt(text) => skills.as_sent(text).await,
+                    Operation::Select(id, value) => {
+                        let request = SetSessionConfigOptionRequest::new(
+                            session.clone(),
+                            id,
+                            SessionConfigValueId::new(value),
+                        );
+                        let event = match connection.send_request(request).block_task().await {
+                            Ok(r) => settings(r.config_options),
+                            Err(e) => Event::SettingFailed(describe(&e)),
+                        };
+                        let _ = events.try_send(event);
+                        continue;
+                    }
+                };
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task();
