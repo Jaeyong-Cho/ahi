@@ -54,10 +54,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// Whether it has no Agent running and one can be started to go on with it. One that is neither
-    /// this nor connected can only be read.
+    /// Whether it has no Agent running and one can be started to go on with it: to load its
+    /// session, or to make the one that none ever made. One that is neither this nor connected can
+    /// only be read.
     pub fn resumable(&self) -> bool {
-        self.connection.is_none() && self.acp.as_ref().is_some_and(|acp| acp.loads)
+        self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
     }
 
     /// As a window is to hold it.
@@ -396,9 +397,14 @@ impl Registry {
     pub fn resume(&mut self, id: SessionId, agent: &Agent) -> Option<Receiver<Event>> {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         let session = sessions.find(|session| session.id == id)?;
-        let acp = session.acp.as_ref().filter(|_| session.resumable())?;
-        let (connection, events) =
-            connection::resume(agent, &session.directory, &session.key, &acp.id);
+        if !session.resumable() {
+            return None;
+        }
+        let (directory, key) = (&session.directory, &session.key);
+        let (connection, events) = match &session.acp {
+            Some(acp) => connection::resume(agent, directory, key, &acp.id),
+            None => connection::connect(agent, directory, key),
+        };
         session.connection = Some(connection);
         Some(events)
     }
@@ -520,6 +526,17 @@ impl Registry {
             }
             // Not stored.
             Event::Commands(_) => {}
+            // That of a failed Agent is dropped, for the next prompt to start another.
+            Event::Failed(_)
+                if session
+                    .connection
+                    .as_ref()
+                    .is_some_and(Connection::is_closed) =>
+            {
+                session.connection = None;
+                session.changed = now();
+                session.unsaved = true;
+            }
             _ => {
                 session.changed = now();
                 session.unsaved = true;

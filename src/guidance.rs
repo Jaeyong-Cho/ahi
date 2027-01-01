@@ -41,11 +41,11 @@ impl Guidance {
             Need::Setup => tr(
                 format!(
                     "Make sure that `{command}`, the command of {name} in `config.toml`, is \
-                     installed and runs in a terminal. Then restart ahi."
+                     installed and runs in a terminal. Then send your message again."
                 ),
                 format!(
                     "`config.toml`에 있는 {name}의 명령 `{command}`가 설치되어 있고 터미널에서 \
-                     실행되는지 확인한 뒤 ahi를 다시 시작하세요."
+                     실행되는지 확인한 뒤 메시지를 다시 보내세요."
                 ),
             ),
             Need::Login => tr(

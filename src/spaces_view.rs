@@ -230,8 +230,12 @@ impl SpacesView {
         }
         // The current directory is one of this computer.
         match self.machine.is_none().then(std::env::current_dir) {
-            // An app opened from Finder runs in `/`, which is no project.
-            Some(Ok(directory)) if directory.parent().is_some() => {
+            // An app opened from Finder runs in `/`, and one from a launcher of Windows or Linux
+            // in the home directory. Neither is a project.
+            Some(Ok(directory))
+                if directory.parent().is_some()
+                    && dirs::home_dir().as_ref() != Some(&directory) =>
+            {
                 self.add_space(directory, window, cx)
             }
             Some(Err(error)) => self.problems.push(error.to_string()),

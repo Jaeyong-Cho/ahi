@@ -1,8 +1,8 @@
 # ahi
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
-visually. It is in early development: for now it holds one conversation with one Agent, in the
-directory it is started in.
+visually. It is in early development. The sidebar lists your project directories, and each holds as
+many conversations as you open there, each with an Agent of its own, running at once.
 
 ## Agent
 
@@ -24,8 +24,8 @@ args = ["--experimental-acp"]
 ahi gives each conversation an MCP server of its own, `ahi mcp`, whose instructions have the Agent
 explain with diagrams, charts and tables. It adds nothing to the files of your project.
 
-An Agent that ahi runs can also use these commands in its shell, which the instructions name. They
-are not available on Windows.
+An Agent that ahi runs can also use these commands in its shell. They are not available on Windows,
+so an Agent there cannot ask you Questions with `ahi ask`.
 
 - `ahi ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
 - `ahi start`: hands a task to another Agent, in a Session under its own.
@@ -40,7 +40,7 @@ Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en
 name = "Gemini CLI"
 command = "gemini"
 args = ["--experimental-acp"]
-setup = "Install it with `npm install -g @google/gemini-cli`, then restart ahi."
+setup = "Install it with `npm install -g @google/gemini-cli`, then send your message again."
 login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 
@@ -85,7 +85,12 @@ On Windows, run this in PowerShell. It installs for your user, without administr
 curl.exe -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.ps1 | Out-String | iex
 ```
 
-Each release also has a `.dmg` for macOS and a setup program for Windows.
+Each release also has a `.dmg` for macOS and a setup program for Windows. Neither is signed by a
+registered developer, so a downloaded one is warned about:
+
+- macOS Gatekeeper blocks the first start. Allow it under System Settings, Privacy & Security, with
+  Open Anyway.
+- Windows SmartScreen shows "Windows protected your PC". Choose More info, then Run anyway.
 
 ## Update
 

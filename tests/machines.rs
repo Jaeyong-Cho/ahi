@@ -49,6 +49,20 @@ fn lists_the_hosts_of_ssh_and_those_of_config_toml() {
 }
 
 #[test]
+fn ssh_notices_a_link_that_dropped_or_never_comes_up() {
+    let ssh = Machine::of("box".into()).ssh();
+
+    let args: Vec<_> = ssh.get_args().filter_map(|arg| arg.to_str()).collect();
+
+    for option in ["ServerAliveInterval=15", "ConnectTimeout=15"] {
+        assert!(
+            args.windows(2).any(|pair| pair == ["-o", option]),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn remembers_the_chosen_machine_and_forgets_it_for_this_computer() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");

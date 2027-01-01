@@ -30,14 +30,13 @@ use crate::conversation::{
     ToolStatus,
 };
 use crate::guidance::{Guidance, Need};
+use crate::language::tr;
 use crate::mcp;
 use crate::question::Question;
 use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
-
-const EXITED: &str = "the Agent process exited";
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +130,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Whether it takes no more prompts, as its Agent failed and another can load the session.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.prompts.is_closed()
+    }
+
     /// Its Reply, or why there is none, arrives as events.
     pub fn prompt(&self, text: String) {
         // Sent from here, so that it shows while the Agent is still starting.
@@ -218,22 +222,27 @@ fn spawn(
     let agent = agent.clone();
     let thread = thread::spawn(move || {
         let work = async {
-            let mut started = false;
+            // Whether the Agent can load its session. `None` until it has one.
+            let mut loads = None;
             let outcome = run(
                 &agent,
                 process,
                 (directory, servers, resumed),
                 &channels,
-                &mut started,
+                &mut loads,
             );
             let Err(error) = outcome.await else {
                 return;
             };
             // An Agent that never had a session is not set up.
-            let need = need(&error).or((!started).then_some(Need::Setup));
+            let need = need(&error).or(loads.is_none().then_some(Need::Setup));
+            // Closed before the report, so that whoever reads it sees that it is.
+            if loads != Some(false) {
+                channels.prompts.close();
+            }
             report(&channels.events, &agent, describe(&error), need);
-            // Whatever is sent to a dead Agent fails the same way.
-            while channels.prompts.recv().await.is_ok() {
+            // No other Agent can go on with its session, so each prompt fails the same way.
+            while loads == Some(false) && channels.prompts.recv().await.is_ok() {
                 report(&channels.events, &agent, describe(&error), need);
             }
         };
@@ -257,7 +266,7 @@ async fn run(
     process: AcpAgent,
     (directory, servers, resumed): (PathBuf, Vec<McpServer>, Option<String>),
     channels: &Channels,
-    started: &mut bool,
+    session_loads: &mut Option<bool>,
 ) -> Result<(), Error> {
     let Channels {
         prompts,
@@ -370,7 +379,7 @@ async fn run(
                 }
                 Some(id) => {
                     // It was set up well enough to have had the session.
-                    *started = true;
+                    *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
                     connection
@@ -383,7 +392,7 @@ async fn run(
                     id
                 }
             };
-            *started = true;
+            *session_loads = Some(loads);
             let _ = events.try_send(Event::Started(AcpSession {
                 id: session.to_string(),
                 loads,
@@ -396,7 +405,7 @@ async fn run(
                     // Stdout closes before the exit is seen. A failed exit ends the connection
                     // meanwhile, with its status and what the Agent wrote to stderr.
                     smol::Timer::after(EXIT_WAIT).await;
-                    Err(Error::internal_error().data(EXITED))
+                    Err(Error::internal_error().data(exited()))
                 };
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
@@ -557,10 +566,18 @@ fn tool_content(content: Vec<ToolCallContent>) -> Vec<ToolContent> {
         .collect()
 }
 
+fn exited() -> String {
+    tr(
+        "The Agent process exited.",
+        "Agent 프로세스가 종료됐습니다.",
+    )
+    .to_owned()
+}
+
 /// The error without the JSON around it.
 fn describe(error: &Error) -> String {
     if is_incoming_transport_closed(error) {
-        return EXITED.to_owned();
+        return exited();
     }
     match error.data.as_ref().and_then(|data| data.as_str()) {
         Some(data) => data.to_owned(),

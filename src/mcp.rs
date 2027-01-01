@@ -13,8 +13,9 @@ pub const COMMAND: &str = "mcp";
 /// Names the Session that a server, or the Agent itself, is of, in its environment.
 pub const SESSION: &str = "AHI_SESSION";
 
-/// Claude Code keeps 4096 characters of it, and before 2.1.296 only 2048.
-const INSTRUCTIONS: &str = "\
+/// How to write Blocks. With [`COMMANDS`], Claude Code keeps 4096 characters of it, and before
+/// 2.1.296 only 2048.
+const BLOCKS: &str = "\
 The user reads your replies in ahi, a desktop app that draws Markdown. When you describe structure, \
 flow, interaction, comparison or numbers, draw it without being asked, in the reply, not in a file, \
 with few sentences around it:
@@ -28,7 +29,10 @@ with few sentences around it:
 
 Other mermaid types are not drawn. Keep labels short and diagrams small. Short factual answers \
 need none.
+";
 
+/// What an Agent can run in its shell, which is nothing on Windows.
+const COMMANDS: &str = "
 To ask the user, run `ahi ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
 can. It prints {\"answers\": [...]} in order; wait for them before dependent work.
 {\"body\": \"<markdown>\", \"questions\": [{\"prompt\": \"..\", \"kind\": \"single|multi|text|confirm\", \
@@ -54,7 +58,8 @@ struct Server;
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::default().with_instructions(INSTRUCTIONS)
+        let commands = if cfg!(unix) { COMMANDS } else { "" };
+        ServerConfig::default().with_instructions(format!("{BLOCKS}{commands}"))
     }
 }
 

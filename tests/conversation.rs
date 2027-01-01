@@ -259,7 +259,7 @@ fn a_dying_agent_ends_the_reply_with_an_error() {
         }
         assert_eq!(session.conversation.status(), Status::Done);
 
-        // A later prompt is not left waiting.
+        // It cannot load its session, so a later prompt fails too, and is not left waiting.
         assert!(!failure(&mut session).is_empty(), "exit {status}");
     }
 }
@@ -377,11 +377,6 @@ fn an_agent_that_does_not_start_says_how_to_set_it_up() {
     session.until(|c| c.items().len() == 2);
     assert_eq!(guidance(&session).need, Need::Setup);
     assert_eq!(guidance(&session).text(), "install it");
-
-    // A later prompt is answered with both again, each once.
-    session.prompt_and_finish("hi");
-    session.until(|c| c.items().len() == 5);
-    assert_eq!(guidance(&session).need, Need::Setup);
 }
 
 #[test]

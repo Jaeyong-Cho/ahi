@@ -1466,3 +1466,91 @@ fn ahi_wait_of_a_parent_returns_once_a_child_asks() {
     asking.kill().unwrap();
     asking.wait().unwrap();
 }
+
+/// Prompts, and returns the items once the turn is over.
+fn turn(window: &mut Window, id: SessionId, text: &str) -> Vec<Item> {
+    let before = window.items(id).len();
+    window.prompt(id, text);
+    window.until(id, |s| s.conversation.items().len() > before && done(s));
+    window.items(id)[before..].to_vec()
+}
+
+fn replied(items: &[Item]) -> &str {
+    match items {
+        [Item::User(_), Item::Reply { text, .. }] => text,
+        items => panic!("no reply: {items:?}"),
+    }
+}
+
+#[test]
+fn the_prompt_after_an_agent_died_starts_another_that_loads_the_session() {
+    let scenario = r#"[{"load_session": []}, {"when": ["die", [{"exit": 1}]]}, "pid"]"#;
+    let home = Home::new(scenario);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let first = replied(&turn(&mut window, id, "one")).to_owned();
+    turn(&mut window, id, "die");
+    let kept = window.items(id).to_vec();
+
+    let second = turn(&mut window, id, "two");
+
+    assert_ne!(replied(&second), first);
+    assert_eq!(window.items(id)[..kept.len()], kept);
+}
+
+#[test]
+fn the_prompt_after_an_agent_failed_to_start_tries_again() {
+    let home = Home::new(r#"[{"reply": "yes"}]"#);
+    std::fs::write(
+        home.directory().join("config.toml"),
+        "[[agents]]\nname = \"Fake\"\ncommand = \"ahi-no-such-agent\"\n",
+    )
+    .unwrap();
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let guided = |s: &Session| matches!(s.conversation.items().last(), Some(Item::Guidance(_)));
+    window.until(id, guided);
+    // Nothing starts it again by itself, and another failure says so again.
+    window.prompt(id, "one");
+    window.until(id, |s| s.conversation.items().len() == 5);
+
+    // Set up, in a Server that has only the transcript of the Session.
+    home.stop();
+    home.play(r#"[{"reply": "yes"}]"#);
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+
+    assert_eq!(replied(&turn(&mut window, id, "two")), "yes");
+}
+
+#[test]
+fn the_prompt_after_a_session_failed_to_load_loads_it_again() {
+    let home = Home::new(r#"[{"load_session": [{"fail": "gone"}]}, {"reply": "yes"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    turn(&mut window, id, "one");
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    let failed = turn(&mut window, id, "two");
+    assert_eq!(failed.last(), Some(&Item::Error("gone".into())));
+
+    home.play(r#"[{"load_session": []}, {"reply": "back"}]"#);
+
+    assert_eq!(replied(&turn(&mut window, id, "three")), "back");
+}
+
+#[test]
+fn an_agent_that_exited_is_told_of_in_the_language_of_config_toml() {
+    let home = Home::new(r#"[{"exit": 0}]"#);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let items = turn(&mut window, id, "hi");
+
+    let why = "Agent 프로세스가 종료됐습니다.".into();
+    assert_eq!(items, [user("hi"), Item::Error(why)]);
+}

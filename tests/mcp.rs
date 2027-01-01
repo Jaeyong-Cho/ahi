@@ -39,23 +39,30 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
     ] {
         assert!(instructions.contains(kind), "no {kind}: {instructions}");
     }
-    // Else the shell ends `ahi wait` before it returns.
-    assert!(instructions.contains("longer timeout"), "{instructions}");
-    assert!(instructions.contains("still working"), "{instructions}");
-    // How to ask, as no tool says what `ahi ask` takes.
-    for part in [
-        "ahi ask",
-        "stdin",
-        "\"body\"",
-        "\"questions\"",
-        "\"prompt\"",
-        "single|multi|text|confirm",
-        "\"options\"",
-        "allow_other",
-        "\"answers\"",
-        "longest shell timeout",
-    ] {
-        assert!(instructions.contains(part), "no {part}: {instructions}");
+    if cfg!(unix) {
+        // Else the shell ends `ahi wait` before it returns.
+        assert!(instructions.contains("longer timeout"), "{instructions}");
+        assert!(instructions.contains("still working"), "{instructions}");
+        // How to ask, as no tool says what `ahi ask` takes.
+        for part in [
+            "ahi ask",
+            "stdin",
+            "\"body\"",
+            "\"questions\"",
+            "\"prompt\"",
+            "single|multi|text|confirm",
+            "\"options\"",
+            "allow_other",
+            "\"answers\"",
+            "longest shell timeout",
+        ] {
+            assert!(instructions.contains(part), "no {part}: {instructions}");
+        }
+    } else {
+        // `ahi` has no such commands on Windows.
+        for part in ["ahi ask", "ahi start", "ahi send", "ahi wait"] {
+            assert!(!instructions.contains(part), "{part}: {instructions}");
+        }
     }
     // Claude Code before 2.1.296 cuts off the rest.
     assert!(instructions.len() <= 2048);
