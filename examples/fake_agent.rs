@@ -33,6 +33,10 @@ enum Step {
     /// The commands the Agent has, each a name and a description. Sent once the session starts,
     /// not in a turn.
     Commands(Vec<(String, String)>),
+    /// Milliseconds from the start of the session until the commands are sent.
+    CommandsAfter(u64),
+    /// Replies with the prompt as received.
+    Prompt,
     /// Milliseconds.
     Wait(u64),
     /// The process dies with this status. What it has not flushed by then is lost.
@@ -49,6 +53,10 @@ enum Step {
     McpServers,
     /// Replies with the id of the session.
     Session,
+    /// Says it is the Agent of this name, and that it takes a system prompt. Not in a turn.
+    Named(String),
+    /// Replies with the system prompt of the session, as ACP writes it.
+    SystemPrompt,
     /// Plays these steps, only for a prompt of this text.
     When(String, Vec<Step>),
     /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
@@ -76,11 +84,20 @@ fn main() -> Result<()> {
         .flatten()
         .map(|(name, description)| AvailableCommand::new(name.clone(), description.clone()))
         .collect();
+    let commands_after = steps.iter().find_map(|step| match step {
+        Step::CommandsAfter(milliseconds) => Some(Duration::from_millis(*milliseconds)),
+        _ => None,
+    });
     let history: Option<Vec<Step>> = steps.iter().find_map(|step| match step {
         Step::LoadSession(history) => Some(history.clone()),
         _ => None,
     });
     let loads = history.is_some();
+    let named = steps.iter().find_map(|step| match step {
+        Step::Named(name) => Some(name.clone()),
+        _ => None,
+    });
+    let system_prompt = Arc::new(Mutex::new(String::new()));
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
@@ -90,10 +107,16 @@ fn main() -> Result<()> {
             .name("fake")
             .on_receive_request(
                 async move |request: InitializeRequest, responder, _| {
-                    responder.respond(
-                        InitializeResponse::new(request.protocol_version)
-                            .agent_capabilities(AgentCapabilities::new().load_session(loads)),
-                    )
+                    let mut capabilities = AgentCapabilities::new().load_session(loads);
+                    let mut response = InitializeResponse::new(request.protocol_version);
+                    if let Some(name) = named.clone() {
+                        capabilities = capabilities.session_capabilities(
+                            SessionCapabilities::new()
+                                .system_prompt(SessionSystemPromptCapabilities::new()),
+                        );
+                        response = response.agent_info(Implementation::new(name, "0"));
+                    }
+                    responder.respond(response.agent_capabilities(capabilities))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -102,12 +125,15 @@ fn main() -> Result<()> {
                     let directory = directory.clone();
                     let servers = servers.clone();
                     let commands = commands.clone();
+                    let system_prompt = system_prompt.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
+                        *system_prompt.lock().unwrap() =
+                            serde_json::to_string(&request.system_prompt)?;
                         let session = format!("session-{}", std::process::id());
                         responder.respond(NewSessionResponse::new(session.clone()))?;
-                        announce(&cx, session, &commands)
+                        announce(&cx, session, &commands, commands_after)
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -116,9 +142,12 @@ fn main() -> Result<()> {
                 {
                     let directory = directory.clone();
                     let servers = servers.clone();
+                    let system_prompt = system_prompt.clone();
                     async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
+                        *system_prompt.lock().unwrap() =
+                            serde_json::to_string(&request.system_prompt)?;
                         let id = request.session_id.to_string();
                         for step in history.iter().flatten() {
                             let update = match step.clone() {
@@ -135,7 +164,7 @@ fn main() -> Result<()> {
                             cx.send_notification(SessionNotification::new(id.clone(), update))?;
                         }
                         responder.respond(LoadSessionResponse::new())?;
-                        announce(&cx, id, &commands)
+                        announce(&cx, id, &commands, commands_after)
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -149,6 +178,7 @@ fn main() -> Result<()> {
                     let cancelled = cancelled.clone();
                     let directory = directory.lock().unwrap().display().to_string();
                     let servers = servers.lock().unwrap().clone();
+                    let system_prompt = system_prompt.lock().unwrap().clone();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
                         let update = |update: SessionUpdate| {
@@ -218,7 +248,12 @@ fn main() -> Result<()> {
                                 Step::AwaitCancel => {
                                     let _ = cancelled.recv().await;
                                 }
-                                Step::Commands(_) | Step::LoadSession(_) | Step::When(..) => {}
+                                Step::Commands(_)
+                                | Step::CommandsAfter(_)
+                                | Step::LoadSession(_)
+                                | Step::Named(_)
+                                | Step::When(..) => {}
+                                Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")
                                         .args(args.iter().map(|arg| {
@@ -248,6 +283,7 @@ fn main() -> Result<()> {
                                 Step::Cwd => reply(directory.clone())?,
                                 Step::Pid => reply(std::process::id().to_string())?,
                                 Step::McpServers => reply(servers.clone())?,
+                                Step::SystemPrompt => reply(system_prompt.clone())?,
                             }
                         }
                         responder.respond(PromptResponse::new(StopReason::EndTurn))
@@ -270,12 +306,21 @@ fn announce(
     client: &ConnectionTo<Client>,
     session: String,
     commands: &[AvailableCommand],
+    after: Option<Duration>,
 ) -> Result<()> {
     if commands.is_empty() {
         return Ok(());
     }
-    client.send_notification(SessionNotification::new(
+    let notification = SessionNotification::new(
         session,
         SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands.to_vec())),
-    ))
+    );
+    let Some(after) = after else {
+        return client.send_notification(notification);
+    };
+    let connection = client.clone();
+    client.spawn(async move {
+        smol::Timer::after(after).await;
+        connection.send_notification(notification)
+    })
 }

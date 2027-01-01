@@ -31,6 +31,10 @@ _Avoid_: subagent, helper, worker
 **Parent**:
 The **Session** whose **Agent** started a **Child Session**.
 
+**Command**:
+What an **Agent** lists as runnable by a prompt that starts with `/` and its name, such as one of its own or a skill. A skill that the **Agent** names `$name` is the **Command** `name`, or `$name` when another **Command** has that name.
+_Avoid_: slash command, action
+
 **Status**:
 Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), or done (the **Agent** finished its turn).
 _Avoid_: State, activity

@@ -1,7 +1,7 @@
 //! The one place that speaks ACP: it runs the process of an Agent, passes it the prompts and turns
 //! what it says into [`Event`]s. Independent of GPUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +15,8 @@ use agent_client_protocol::v1::schema::{
     LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StopReason,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
+    SystemPrompt, ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate,
+    ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
@@ -32,11 +33,19 @@ use crate::conversation::{
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
 use crate::mcp;
+use crate::protocol::{Letter, Split};
 use crate::question::Question;
 use crate::store::AcpSession;
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a first prompt that names a command waits for the Agent to list them.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// The name by which `codex-acp` says what it is. It does not give its model the instructions of
+/// an MCP server that has no tools, as that of ahi is.
+const CODEX: &str = "@agentclientprotocol/codex-acp";
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -274,6 +283,8 @@ async fn run(
         events,
         permissions,
     } = channels;
+    // The names of the skills, from each list of commands.
+    let (listed, lists) = channel::unbounded();
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     Client
@@ -298,16 +309,19 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
-                        SessionUpdate::AvailableCommandsUpdate(update) => Some(Event::Commands(
-                            update
+                        SessionUpdate::AvailableCommandsUpdate(update) => {
+                            let mut commands: Vec<Command> = update
                                 .available_commands
                                 .into_iter()
                                 .map(|command| Command {
                                     name: command.name,
                                     description: command.description,
                                 })
-                                .collect(),
-                        )),
+                                .collect();
+                            // Sent first, so that whoever has the commands can run them.
+                            let _ = listed.try_send(name_skills(&mut commands));
+                            Some(Event::Commands(commands))
+                        }
                         SessionUpdate::ToolCall(call) => Some(Event::ToolCalled(ToolCall {
                             id: call.tool_call_id.to_string(),
                             title: call.title,
@@ -363,16 +377,26 @@ async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(process, async |connection: ConnectionTo<Peer>| {
-            let loads = connection
+            let initialized = connection
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
-                .await?
-                .agent_capabilities
-                .load_session;
+                .await?;
+            let loads = initialized.agent_capabilities.load_session;
+            let session_capabilities = initialized.agent_capabilities.session_capabilities;
+            // Codex gets them here instead, after the developer instructions of its user.
+            let system_prompt = (session_capabilities.system_prompt.is_some()
+                && initialized
+                    .agent_info
+                    .is_some_and(|info| info.name == CODEX))
+            .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
             let session = match resumed {
                 None => {
                     connection
-                        .send_request(NewSessionRequest::new(directory).mcp_servers(servers))
+                        .send_request(
+                            NewSessionRequest::new(directory)
+                                .mcp_servers(servers)
+                                .system_prompt(system_prompt),
+                        )
                         .block_task()
                         .await?
                         .session_id
@@ -384,7 +408,9 @@ async fn run(
                     let id = SessionId::new(id);
                     connection
                         .send_request(
-                            LoadSessionRequest::new(id.clone(), directory).mcp_servers(servers),
+                            LoadSessionRequest::new(id.clone(), directory)
+                                .mcp_servers(servers)
+                                .system_prompt(system_prompt),
                         )
                         .block_task()
                         .await?;
@@ -397,6 +423,11 @@ async fn run(
                 id: session.to_string(),
                 loads,
             }));
+            let mut skills = Skills {
+                lists,
+                sent: HashMap::new(),
+                first: true,
+            };
             loop {
                 let prompt = async { Ok::<_, Error>(prompts.recv().await.ok()) };
                 // An Agent that exits between turns, with status 0, would otherwise go unnoticed.
@@ -410,6 +441,7 @@ async fn run(
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
                 };
+                let text = skills.as_sent(text).await;
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task();
@@ -444,6 +476,72 @@ async fn run(
             }
         })
         .await
+}
+
+/// Takes the `$` off the name of each skill, as `codex-acp` lists them, unless another command
+/// has the name without it. Returns the name the Agent takes by the name each skill now has.
+fn name_skills(commands: &mut [Command]) -> HashMap<String, String> {
+    let taken: HashSet<String> = commands
+        .iter()
+        .map(|command| command.name.clone())
+        .collect();
+    let mut skills = HashMap::new();
+    for command in commands {
+        let Some(name) = command.name.strip_prefix('$') else {
+            continue;
+        };
+        let sent = command.name.clone();
+        if !taken.contains(name) {
+            command.name = name.to_owned();
+        }
+        skills.insert(command.name.clone(), sent);
+    }
+    skills
+}
+
+/// The skills of an Agent, as its lists of commands name them.
+struct Skills {
+    /// What [`name_skills`] returned for each list.
+    lists: Receiver<HashMap<String, String>>,
+    /// That of the last list taken.
+    sent: HashMap<String, String>,
+    /// Whether no prompt was sent yet.
+    first: bool,
+}
+
+impl Skills {
+    /// The prompt `text` as the Agent takes it: one that runs a skill, or delivers a letter that
+    /// does, names it by its own name.
+    async fn as_sent(&mut self, text: String) -> String {
+        let Split {
+            head,
+            text: body,
+            tail,
+        } = Letter::split(&text);
+        let command = body.strip_prefix('/');
+        // The first prompt may be here before the commands it names one of.
+        if std::mem::take(&mut self.first) && command.is_some() && self.lists.is_empty() {
+            let list = async { self.lists.recv().await.ok() };
+            let late = async {
+                smol::Timer::after(LIST_WAIT).await;
+                None
+            };
+            if let Some(list) = smol::future::or(list, late).await {
+                self.sent = list;
+            }
+        }
+        while let Ok(list) = self.lists.try_recv() {
+            self.sent = list;
+        }
+        let Some(rest) = command else {
+            return text;
+        };
+        let (name, rest) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        match self.sent.get(name) {
+            Some(sent) => format!("{head}{sent}{rest}{tail}"),
+            None => text,
+        }
+    }
 }
 
 /// ACP has a cancelled turn answer all that it asked with `Cancelled`.

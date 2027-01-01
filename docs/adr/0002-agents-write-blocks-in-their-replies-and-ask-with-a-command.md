@@ -2,6 +2,8 @@
 
 An agent shows a diagram, chart or table by writing it as a fenced block in its ordinary Markdown reply, in Mermaid syntax for diagrams and charts, and the app draws every reply with its blocks. There is no tool for showing things, because one would split the same explanation between the reply and the tool call, and LLMs already write Markdown and Mermaid reliably. Only a question needs more than the reply: the agent runs `ahi ask` in its shell with the question as JSON on standard input, and the command waits for the user's answer and prints it. The app gives each session its own MCP server, which has no tools: its instructions teach the agent the block syntax and the commands, so the user's project files stay untouched.
 
+Codex does not give its model the instructions of an MCP server that has no tools. It gets the same text as the system prompt of its ACP session, which codex-acp appends to the developer instructions of the user.
+
 ## Considered Options
 
 - **A `show` tool for visuals**: the agent would have to choose between prose in the reply and visuals in a tool call.

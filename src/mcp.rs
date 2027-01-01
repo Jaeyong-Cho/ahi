@@ -54,12 +54,17 @@ you, or after `--timeout <s>`, 180 by default: give the shell command a longer t
 shorter one. After `done` or `timeout`, wait again for those still working.
 ";
 
+/// How the user's reply is drawn and what ahi lets an Agent run, as the server says it.
+pub fn instructions() -> String {
+    let commands = if cfg!(unix) { COMMANDS } else { "" };
+    format!("{BLOCKS}{commands}")
+}
+
 struct Server;
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        let commands = if cfg!(unix) { COMMANDS } else { "" };
-        ServerConfig::default().with_instructions(format!("{BLOCKS}{commands}"))
+        ServerConfig::default().with_instructions(instructions())
     }
 }
 

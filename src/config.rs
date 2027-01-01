@@ -53,13 +53,14 @@ impl Hint {
     }
 }
 
+/// Windows finds no `npx` without the extension.
+const NPX: &str = if cfg!(windows) { "npx.cmd" } else { "npx" };
+
 impl Agent {
-    /// What runs when `config.toml` lists no Agent.
     fn claude_code() -> Agent {
         Agent {
             name: "Claude Code".into(),
-            // Windows finds no `npx` without the extension.
-            command: if cfg!(windows) { "npx.cmd" } else { "npx" }.into(),
+            command: NPX.into(),
             args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
             setup: Some(Hint::Each {
                 en: "Claude Code needs Node.js 22 or later. Install it from \
@@ -79,6 +80,30 @@ impl Agent {
             }),
         }
     }
+
+    fn codex() -> Agent {
+        Agent {
+            name: "Codex".into(),
+            command: NPX.into(),
+            args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()],
+            setup: Some(Hint::Each {
+                en: "Codex needs Node.js 20 or later. Install it from <https://nodejs.org>, then \
+                     restart ahi."
+                    .into(),
+                ko: "Codex를 실행하려면 Node.js 20 이상이 필요합니다. <https://nodejs.org>에서 \
+                     설치한 뒤 ahi를 다시 시작하세요."
+                    .into(),
+            }),
+            login: Some(Hint::Each {
+                en: "Sign in to Codex, then send your message again. In a terminal, run:\n\n\
+                     ```sh\nnpx @agentclientprotocol/codex-acp cli login\n```"
+                    .into(),
+                ko: "Codex에 로그인한 뒤 메시지를 다시 보내세요. 터미널에서 다음을 실행하세요.\n\n\
+                     ```sh\nnpx @agentclientprotocol/codex-acp cli login\n```"
+                    .into(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -89,7 +114,8 @@ pub struct Config {
     pub machine: Option<String>,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
-    /// Empty only when the file is there and lists none that can be read.
+    /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
+    /// read, or lists none that can be.
     pub agents: Vec<Agent>,
     /// What in the file could not be read, for the user to fix.
     pub problems: Vec<String>,
@@ -159,7 +185,7 @@ impl Config {
                 }
             }
             Some(Err(error)) => config.problems.push(format!("agents: {error}")),
-            _ => config.agents.push(Agent::claude_code()),
+            _ => config.agents = vec![Agent::claude_code(), Agent::codex()],
         }
         config
     }

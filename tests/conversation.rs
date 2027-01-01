@@ -40,6 +40,17 @@ impl Session {
         }
     }
 
+    /// As [`Self::of`], with the session the Agent knows as `earlier`.
+    fn resumed(agent: Agent, dir: tempfile::TempDir) -> Self {
+        let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier");
+        Self {
+            connection,
+            events,
+            conversation: Conversation::default(),
+            _dir: dir,
+        }
+    }
+
     /// Applies events until the Conversation is as `reached` says.
     fn until(&mut self, reached: impl Fn(&Conversation) -> bool) {
         while !reached(&self.conversation) {
@@ -734,4 +745,145 @@ fn a_restored_request_is_closed_and_a_later_one_of_the_same_id_leaves_it_so() {
         outcomes,
         [Outcome::Cancelled, Outcome::Chosen("once".into())]
     );
+}
+
+/// The commands of `codex-acp`: its own, then its skills as `$name`.
+const CODEX_COMMANDS: &str = r#"{"commands": [["review", "Review changes"],
+    ["$commit", "Commit"], ["$review", "My review"]]}"#;
+
+fn command(name: &str, description: &str) -> Command {
+    Command {
+        name: name.into(),
+        description: description.into(),
+    }
+}
+
+#[test]
+fn a_skill_is_listed_and_run_by_its_name_without_the_dollar() {
+    let mut session = Session::start(&format!(r#"[{CODEX_COMMANDS}, "prompt"]"#));
+    session.until(|c| !c.commands().is_empty());
+
+    assert_eq!(
+        session.conversation.commands(),
+        [
+            command("review", "Review changes"),
+            command("commit", "Commit"),
+            command("$review", "My review"),
+        ]
+    );
+
+    for (typed, received) in [
+        ("/commit a note", "$commit a note"),
+        ("/commit\na note", "$commit\na note"),
+        ("/commit", "$commit"),
+        ("/review", "/review"),
+        ("/$review", "$review"),
+        ("/commits", "/commits"),
+        ("run /commit", "run /commit"),
+    ] {
+        session.prompt_and_finish(typed);
+        let items = session.conversation.items();
+        assert_eq!(
+            items[items.len() - 2..],
+            [user(typed), reply(received, true)]
+        );
+    }
+}
+
+#[test]
+fn a_first_prompt_sent_before_the_commands_still_runs_its_skill() {
+    let scenario = format!(r#"[{CODEX_COMMANDS}, {{"commands_after": 300}}, "prompt"]"#);
+    let mut session = Session::start(&scenario);
+
+    session.prompt_and_finish("/commit");
+
+    assert_eq!(
+        session.conversation.items(),
+        [user("/commit"), reply("$commit", true)]
+    );
+}
+
+#[test]
+fn a_first_prompt_from_another_session_sent_before_the_commands_still_runs_its_skill() {
+    let scenario = format!(r#"[{CODEX_COMMANDS}, {{"commands_after": 300}}, "prompt"]"#);
+    let mut session = Session::start(&scenario);
+
+    session.prompt_and_finish(r#"<ahi from="7 one">/commit</ahi>"#);
+
+    assert_eq!(
+        session.conversation.items(),
+        [
+            user(r#"<ahi from="7 one">/commit</ahi>"#),
+            reply(r#"<ahi from="7 one">$commit</ahi>"#, true),
+        ]
+    );
+}
+
+#[test]
+fn a_resumed_session_runs_a_skill_of_its_first_prompt() {
+    for delay in [0, 300] {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = format!(
+            r#"[{CODEX_COMMANDS}, {{"commands_after": {delay}}}, {{"load_session": []}}, "prompt"]"#
+        );
+        let agent = fake(dir.path(), &scenario);
+        let mut session = Session::resumed(agent, dir);
+
+        session.prompt_and_finish("/commit");
+
+        assert_eq!(
+            session.conversation.items(),
+            [user("/commit"), reply("$commit", true)],
+            "after {delay} ms"
+        );
+    }
+}
+
+#[test]
+fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
+    let mut session = Session::start(r#"["prompt"]"#);
+
+    session.prompt_and_finish("/commit");
+
+    assert_eq!(
+        session.conversation.items(),
+        [user("/commit"), reply("/commit", true)]
+    );
+}
+
+/// What the Agent of the scenario was given as its system prompt, new or resumed.
+fn system_prompt(named: &str, resumed: bool) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "system_prompt"]"#);
+    let agent = fake(dir.path(), &scenario);
+    let mut session = if resumed {
+        Session::resumed(agent, dir)
+    } else {
+        Session::of(agent, dir)
+    };
+    session.prompt_and_finish("hi");
+    let Item::Reply { text, .. } = &session.conversation.items()[1] else {
+        panic!("no reply: {:?}", session.conversation.items());
+    };
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn codex_gets_the_instructions_of_the_mcp_server_as_its_system_prompt() {
+    for resumed in [false, true] {
+        let prompt = system_prompt("@agentclientprotocol/codex-acp", resumed);
+
+        assert_eq!(prompt["mode"], "append", "resumed: {resumed}");
+        let text = prompt["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("```mermaid"), "resumed {resumed}: {prompt}");
+    }
+}
+
+#[test]
+fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
+    for resumed in [false, true] {
+        let prompt = system_prompt("@agentclientprotocol/claude-agent-acp", resumed);
+
+        assert_eq!(prompt, serde_json::Value::Null, "resumed: {resumed}");
+    }
 }

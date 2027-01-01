@@ -21,6 +21,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,6 +30,9 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::session_view::SessionView;
 use crate::update_button::{restart, warning};
+
+/// Which of `agents` a Session starts with when the user is not asked.
+const FIRST_AGENT: usize = 0;
 
 pub struct SpacesView {
     /// The machine of the Server. `None` is this computer.
@@ -46,7 +50,7 @@ pub struct SpacesView {
     registry: Entity<Registry>,
     /// To the Server.
     requests: Sender<Request>,
-    /// The names of those that the Server has. A new Session starts the first one.
+    /// The names of those that the Server has. A new Space starts a Session of the first one.
     agents: Vec<String>,
     /// What went wrong that belongs to no Session.
     problems: Vec<String>,
@@ -308,7 +312,7 @@ impl SpacesView {
         let found = spaces.iter().position(|s| s.directory == directory);
         match found.map(|space| (space, spaces[space].sessions.last().map(|s| s.id))) {
             Some((_, Some(id))) => self.select(id, window, cx),
-            Some((space, None)) => self.open_session(space, cx),
+            Some((space, None)) => self.open_session(space, FIRST_AGENT, cx),
             // Comes back here once the Server has it.
             None => self.send(Request::AddSpace { directory }),
         }
@@ -380,8 +384,9 @@ impl SpacesView {
         .detach();
     }
 
-    fn open_session(&self, space: usize, cx: &App) {
-        let Some(agent) = self.agents.first() else {
+    /// Starts a Session of the Agent at `agent` of `agents`, in the Space at `space`.
+    fn open_session(&self, space: usize, agent: usize, cx: &App) {
+        let Some(agent) = self.agents.get(agent) else {
             return;
         };
         self.send(Request::OpenSession {
@@ -543,23 +548,41 @@ impl SpacesView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.clone()),
                     )
-                    .child(
-                        Button::new(("new-session", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .disabled(self.agents.is_empty())
-                            .accessibility_label(tr(
-                                format!("New Session in {name}"),
-                                format!("{name}에 새 Session"),
-                            ))
-                            .tooltip(tr("New Session", "새 Session"))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open_session(index, cx)),
-                            ),
-                    ),
+                    .child(self.new_session_button(index, &name, cx)),
             )
             .children(rows)
+            .into_any_element()
+    }
+
+    /// The `+` of the Space at `index`. It asks which Agent, when there is more than one.
+    fn new_session_button(&self, index: usize, name: &str, cx: &Context<Self>) -> AnyElement {
+        let button = Button::new(("new-session", index))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Plus)
+            .disabled(self.agents.is_empty())
+            .accessibility_label(tr(
+                format!("New Session in {name}"),
+                format!("{name}에 새 Session"),
+            ))
+            .tooltip(tr("New Session", "새 Session"));
+        if self.agents.len() < 2 {
+            return button
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.open_session(index, FIRST_AGENT, cx)),
+                )
+                .into_any_element();
+        }
+        let (view, agents) = (cx.entity(), self.agents.clone());
+        button
+            .dropdown_menu(move |menu, window, _| {
+                agents.iter().enumerate().fold(menu, |menu, (agent, name)| {
+                    let open = window.listener_for(&view, move |this, _, _, cx| {
+                        this.open_session(index, agent, cx)
+                    });
+                    menu.item(PopupMenuItem::new(name.clone()).on_click(open))
+                })
+            })
             .into_any_element()
     }
 
