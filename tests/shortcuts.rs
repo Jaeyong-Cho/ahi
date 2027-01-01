@@ -1,7 +1,11 @@
 //! What the chords and the `Ctrl+A` prefix of the window ask for.
 
+use std::time::{Duration, Instant};
+
 use ahi::keys::Key;
-use ahi::shortcuts::{Command, ListPress, Prefix, Press, list_press};
+use ahi::shortcuts::{
+    Command, CtrlC, Interrupt, Interrupted, ListPress, Prefix, Press, list_press,
+};
 
 fn key(name: &str) -> Key<'_> {
     Key {
@@ -167,4 +171,97 @@ fn a_list_is_walked_and_picked_from_by_keys() {
     assert_eq!(list_press("escape", 0, 3), ListPress::Cancel);
     assert_eq!(list_press("q", 0, 3), ListPress::Cancel);
     assert_eq!(list_press("x", 0, 3), ListPress::Ignore);
+}
+
+/// `Ctrl+C` with an empty prompt and no turn, on Linux or Windows.
+fn idle() -> CtrlC {
+    CtrlC::default()
+}
+
+#[test]
+fn ctrl_c_clears_the_prompt_ahead_of_the_turn() {
+    let typing = CtrlC {
+        prompt: true,
+        turn_open: true,
+        ..idle()
+    };
+    let now = Instant::now();
+    assert_eq!(
+        Interrupt::default().press(typing, now),
+        Interrupted::ClearPrompt
+    );
+}
+
+#[test]
+fn ctrl_c_cancels_an_open_turn_however_often_it_is_pressed() {
+    let working = CtrlC {
+        turn_open: true,
+        ..idle()
+    };
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    for _ in 0..3 {
+        assert_eq!(interrupt.press(working, now), Interrupted::Cancel);
+    }
+    // None of them counts towards closing.
+    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
+}
+
+#[test]
+fn ctrl_c_copies_the_selection_except_on_macos() {
+    let selected = CtrlC {
+        selection: true,
+        prompt: true,
+        ..idle()
+    };
+    let now = Instant::now();
+    assert_eq!(Interrupt::default().press(selected, now), Interrupted::Copy);
+    let mac = CtrlC {
+        mac: true,
+        ..selected
+    };
+    assert_eq!(
+        Interrupt::default().press(mac, now),
+        Interrupted::ClearPrompt
+    );
+}
+
+#[test]
+fn a_second_ctrl_c_within_two_seconds_closes() {
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
+    let later = now + Duration::from_millis(1900);
+    assert_eq!(interrupt.press(idle(), later), Interrupted::Close);
+}
+
+#[test]
+fn a_ctrl_c_after_two_seconds_starts_over() {
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    interrupt.press(idle(), now);
+    let late = now + Duration::from_millis(2100);
+    assert_eq!(interrupt.press(idle(), late), Interrupted::Hint);
+    assert_eq!(interrupt.press(idle(), late), Interrupted::Close);
+}
+
+#[test]
+fn a_held_ctrl_c_counts_once() {
+    let held = CtrlC {
+        held: true,
+        ..idle()
+    };
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    interrupt.press(idle(), now);
+    assert_eq!(interrupt.press(held, now), Interrupted::Ignore);
+    assert_eq!(interrupt.press(idle(), now), Interrupted::Close);
+}
+
+#[test]
+fn clearing_the_prompt_takes_back_the_first_closing_press() {
+    let typing = CtrlC {
+        prompt: true,
+        ..idle()
+    };
+    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
+    interrupt.press(idle(), now);
+    interrupt.press(typing, now);
+    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
 }
