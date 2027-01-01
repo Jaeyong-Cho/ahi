@@ -148,7 +148,7 @@ impl TryFrom<Written> for Question {
         if written.questions.is_empty() {
             return Err(tr("`questions` is empty", "`questions`가 비어 있습니다").into());
         }
-        let unreadable = unreadable_mockups(&written.body);
+        let unreadable = unreadable_mockups([written.body.as_str()]);
         if !unreadable.is_empty() {
             return Err(unreadable.join("\n"));
         }

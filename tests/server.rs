@@ -4848,7 +4848,10 @@ fn two_windows_see_one_correction_and_a_session_at_work_until_it_is_made() {
         assert_eq!(window.status(id), Status::Working);
         // One of the first turn's `go` too.
         window.until(id, |s| s.conversation.items().len() == 4 && done(s));
-        assert_eq!(window.items(id)[2], Item::Correction(correction(&[UNCLOSED])));
+        assert_eq!(
+            window.items(id)[2],
+            Item::Correction(correction(&[UNCLOSED]))
+        );
     }
 }
 
@@ -4869,7 +4872,7 @@ fn one_correction_lists_every_mockup_of_the_turn_that_cannot_be_read() {
 
     let errors = [
         "Mockup 2: The top level is not an object (line 1 column 1)",
-        UNCLOSED,
+        "Mockup 3: EOF while parsing an object at line 1 column 1",
     ];
     assert_eq!(window.items(id)[4], Item::Correction(correction(&errors)));
 }

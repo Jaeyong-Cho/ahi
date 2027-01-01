@@ -731,12 +731,12 @@ fn json_that_cannot_be_read_says_where() {
 fn the_mockups_that_cannot_be_read_are_listed_in_order() {
     let markdown = "```mockup\n{}\n```\n\n```mockup\n[]\n```\n\n```json\n{\n```\n\n\
                     - one\n\n  ```mockup\n  {\"type\": }\n  ```\n\n```mockup\n{\"type\": \"row\"";
-    let found = unreadable_mockups(markdown);
+    let found = unreadable_mockups([markdown]);
     assert_eq!(found.len(), 3, "{found:?}");
     assert!(found[0].starts_with("Mockup 2: "), "{found:?}");
     assert!(found[1].starts_with("Mockup 3: "), "{found:?}");
     assert!(found[1].contains("line 1 column 10"), "{found:?}");
     // The Agent never closed this one.
     assert!(found[2].starts_with("Mockup 4: "), "{found:?}");
-    assert!(unreadable_mockups("```mockup\n{}").is_empty());
+    assert!(unreadable_mockups(["```mockup\n{}"]).is_empty());
 }

@@ -62,11 +62,12 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
     found
 }
 
-/// For each Mockup of `markdown` that cannot be read, in order: which one it is, and where in it
-/// and why. A fence left open counts as ended.
-pub fn unreadable_mockups(markdown: &str) -> Vec<String> {
-    blocks(markdown)
+/// For each Mockup of `replies` that cannot be read, in order: which one of all of theirs it is,
+/// and where in it and why. A fence left open counts as ended with its Reply.
+pub fn unreadable_mockups<'a>(replies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    replies
         .into_iter()
+        .flat_map(blocks)
         .filter_map(|block| match block {
             Block::Mockup { source, .. } => Some(source),
             Block::Diagram { .. } => None,

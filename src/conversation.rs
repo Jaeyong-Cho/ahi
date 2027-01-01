@@ -268,14 +268,16 @@ impl Conversation {
     pub fn correction_due(&self) -> Option<String> {
         let mut turns = self.items.rsplit(|item| matches!(item, Item::User(_)));
         let since_user = turns.next()?;
-        let mut errors = Vec::new();
-        for item in since_user {
-            match item {
-                Item::Correction(_) => return None,
-                Item::Reply { text, .. } => errors.extend(unreadable_mockups(text)),
-                _ => {}
-            }
+        if since_user
+            .iter()
+            .any(|item| matches!(item, Item::Correction(_)))
+        {
+            return None;
         }
+        let errors = unreadable_mockups(since_user.iter().filter_map(|item| match item {
+            Item::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        }));
         (!errors.is_empty()).then(|| {
             format!(
                 "{CORRECTION}\nahi could not read a Mockup that you wrote. Write each one below \
