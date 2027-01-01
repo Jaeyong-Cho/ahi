@@ -8,7 +8,8 @@ if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
   exit 1
 fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-if gh release view "v$version" >/dev/null 2>&1; then
+# A draft is a release under way, see scripts/release.sh.
+if [[ $(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null) == false ]]; then
   echo "v$version is already released. Raise the version in Cargo.toml on develop." >&2
   exit 1
 fi

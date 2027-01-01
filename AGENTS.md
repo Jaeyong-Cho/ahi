@@ -81,6 +81,7 @@ once in a clone to turn the hooks on. Tickets follow the global ticket gate.
 
 ### Release
 
-Raise the version in `Cargo.toml`, merge that into `develop`, then `git push origin develop:release`.
-CI builds the assets and publishes them as `v<version>`. The update button runs the install script of
-that tag.
+Raise the version in `Cargo.toml`, merge that into `develop`, then run `scripts/release.sh` in the main
+checkout on a Mac with Apple silicon. It tests, builds the dmg into a draft release and pushes
+`release`. CI builds the Linux and Windows assets and publishes `v<version>`. The update button runs
+the install script of that tag.

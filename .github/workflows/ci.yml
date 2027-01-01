@@ -2,8 +2,8 @@ name: CI
 
 # The build takes up to 25 minutes, so it runs only for `release`. Run
 # `scripts/test.sh` locally before merging into `develop`.
-# To release: raise the version in Cargo.toml on `develop`, then
-# `git push origin develop:release`.
+# To release: raise the version in Cargo.toml on `develop`, then run scripts/release.sh on a Mac,
+# which builds the dmg itself. No job here runs on macOS, whose runners are scarce.
 on:
   push:
     branches: [develop, release]
@@ -68,12 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest Ubuntu the runners offer, for a binary that runs on older glibc.
-        # A work branch leaves out macOS: its runners are scarce, and the tests run on a Mac
-        # before a merge.
-        os: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/release'
-          && '["windows-latest", "ubuntu-22.04"]'
-          || '["macos-latest", "windows-latest", "ubuntu-22.04"]') }}
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -84,8 +79,6 @@ jobs:
           # again on an exact hit, so change this key when the cargo command below starts
           # building something else.
           shared-key: release-tests
-      - if: runner.os == 'macOS'
-        run: brew install task # for the tests of the ticket gate
       - if: runner.os == 'Linux'
         run: | # GPUI's libraries, and `task` for the tests of the ticket gate
           sudo apt-get update
@@ -103,14 +96,6 @@ jobs:
           path: |
             target/release/ahi.exe
             target/release/ahi-windows-x64-setup.exe
-          if-no-files-found: error
-      - if: runner.os == 'macOS'
-        run: scripts/bundle-macos.sh target
-      - if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ahi-macos
-          path: target/ahi-macos-arm64.dmg
           if-no-files-found: error
       - if: runner.os == 'Linux'
         run: |
@@ -140,6 +125,14 @@ jobs:
       - run: |
           version=$(scripts/release-check.sh)
           mv dist/ahi.exe dist/ahi-windows-x64.exe
-          gh release create "v$version" dist/* --target "$GITHUB_SHA" --title "v$version" --generate-notes
+          # The draft that scripts/release.sh made, with the dmg built from this commit.
+          draft=$(gh release view "v$version" --json targetCommitish,assets \
+            --jq '.targetCommitish + " " + ([.assets[].name] | join(" "))')
+          if [[ "$draft " != "$GITHUB_SHA "*"ahi-macos-arm64.dmg "* ]]; then
+            echo "v$version has no dmg of $GITHUB_SHA: release with scripts/release.sh." >&2
+            exit 1
+          fi
+          gh release upload "v$version" dist/* --clobber
+          gh release edit "v$version" --draft=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
