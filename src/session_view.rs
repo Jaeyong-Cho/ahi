@@ -143,7 +143,7 @@ impl SessionView {
             return;
         };
         if text.trim().is_empty()
-            || session.conversation.status() != Status::Done
+            || session.conversation.status().turn_open()
             || session.read_only.is_some()
         {
             return;
@@ -170,7 +170,7 @@ impl SessionView {
 
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
-            && session.conversation.status() != Status::Done
+            && session.conversation.status().turn_open()
         {
             let session = self.id;
             let _ = self.requests.try_send(Request::Cancel { session });

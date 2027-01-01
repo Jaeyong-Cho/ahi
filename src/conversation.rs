@@ -170,7 +170,17 @@ pub enum ToolContent {
 pub enum Status {
     Working,
     NeedsYou,
+    /// The turn is over and the user has not seen it.
     Done,
+    /// Nothing to see: the user has, or there was no turn yet.
+    Idle,
+}
+
+impl Status {
+    /// Whether the Agent has a turn open, waiting for the user or not.
+    pub fn turn_open(self) -> bool {
+        matches!(self, Status::Working | Status::NeedsYou)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -190,6 +200,8 @@ pub struct Conversation {
     pub quota: Vec<crate::connection::Meter>,
     /// A turn is open from its prompt until its end or failure.
     working: bool,
+    /// Whether the user has yet to see how its latest turn went.
+    unseen: bool,
 }
 
 impl Conversation {
@@ -249,15 +261,22 @@ impl Conversation {
     }
 
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
-    /// no answer yet or its Reply has not ended.
+    /// no answer yet or its Reply has not ended. A turn that is over is done until it is seen.
     pub fn status(&self) -> Status {
         if self.pending_permission().is_some() || self.has_open_question() {
             Status::NeedsYou
         } else if self.working {
             Status::Working
-        } else {
+        } else if self.unseen {
             Status::Done
+        } else {
+            Status::Idle
         }
+    }
+
+    /// What a restored one was saved with.
+    pub(crate) fn set_unseen(&mut self, unseen: bool) {
+        self.unseen = unseen;
     }
 
     pub fn apply(&mut self, event: Event) {
@@ -292,8 +311,10 @@ impl Conversation {
             Event::Commands(commands) => self.commands = commands,
             // The Registry's to keep.
             Event::Started(_) => {}
+            Event::Seen => self.unseen = false,
             Event::Prompted(text) => {
                 self.working = true;
+                self.unseen = true;
                 self.items.push(Item::User(text));
             }
             Event::ReplyChunk(chunk) => match self.items.last_mut() {

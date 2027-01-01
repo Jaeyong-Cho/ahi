@@ -105,6 +105,8 @@ pub enum Event {
     Failed(String),
     /// The user has to do something about that failure.
     Needs(Guidance),
+    /// The user saw how the turn went. From the Server, not the Agent.
+    Seen,
 }
 
 /// What the Agent wants to do, and the answers it takes.

@@ -328,7 +328,7 @@ impl Server {
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
                     && let Some(connection) = &open.connection
-                    && open.conversation.status() != Status::Done
+                    && open.conversation.status().turn_open()
                 {
                     connection.cancel();
                     // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
@@ -336,6 +336,14 @@ impl Server {
                     for question in self.end_asks(session) {
                         self.cancel_question(session, question);
                     }
+                }
+            }
+            Request::Close { session } => self.close(session),
+            Request::Seen { session } => {
+                let shown = self.registry.session(session);
+                // A turn that is open now is yet to be seen.
+                if shown.is_some_and(|s| s.conversation.status() == Status::Done) {
+                    self.record(session, Event::Seen);
                 }
             }
             Request::Answer {
@@ -410,6 +418,17 @@ impl Server {
         );
     }
 
+    fn close(&mut self, session: SessionId) {
+        for id in self.registry.close(session) {
+            self.inboxes.remove(&id);
+            self.end_waits(id);
+            self.end_asks(id);
+            self.broadcast(|_| Message::SessionClosed { session: id });
+        }
+        // Those that await one of them are told where it stands.
+        self.settle();
+    }
+
     /// Tells the windows of the new Session of `id`, which `client` asked for.
     fn opened(&self, client: ClientId, id: SessionId) {
         let space = self.registry.space_of(id).expect("just opened");
@@ -431,7 +450,7 @@ impl Server {
         title: Option<String>,
         directory: Option<PathBuf>,
     ) {
-        let Some(parent) = self.registry.keyed(parent) else {
+        let Some(parent) = self.registry.keyed(parent).filter(|parent| parent.open) else {
             return self.tell(client, Message::Refused(no_session(parent)));
         };
         let name = agent.unwrap_or_else(|| parent.agent.clone());
@@ -459,7 +478,14 @@ impl Server {
         let Some(receiver) = self.registry.keyed(to) else {
             return self.tell(client, Message::Refused(no_session(to)));
         };
-        let (id, queued) = (receiver.id, receiver.conversation.status() != Status::Done);
+        if !receiver.open {
+            let why = tr(
+                format!("The Session {to} is closed."),
+                format!("{to} Session은 닫혔습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        }
+        let (id, queued) = (receiver.id, receiver.conversation.status().turn_open());
         let letter = Letter { from, text };
         if queued {
             self.inboxes.entry(id).or_default().push_back(letter);
@@ -486,13 +512,14 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else it would stay to take what is sent to a later turn.
-        if waiting.conversation.status() == Status::Done {
+        if !waiting.conversation.status().turn_open() {
             return self.tell(client, Message::Refused(wait_ended()));
         }
         let from = waiting.id;
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
-            let children = space.sessions.iter().filter(|s| s.parent == Some(from));
+            let children = space.sessions.iter();
+            let children = children.filter(|s| s.open && s.parent == Some(from));
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -593,7 +620,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else no turn would end the Question.
-        if asking.conversation.status() == Status::Done {
+        if !asking.conversation.status().turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
         let session = asking.id;
@@ -675,7 +702,7 @@ impl Server {
         let Some(session) = self.registry.session(id) else {
             return false;
         };
-        if session.conversation.status() != Status::Done {
+        if session.conversation.status().turn_open() {
             return false;
         }
         self.resume(client, id);
@@ -746,7 +773,7 @@ impl Server {
     fn record(&mut self, session: SessionId, event: Event) {
         let open = |registry: &Registry| {
             let session = registry.session(session);
-            session.is_some_and(|session| session.conversation.status() != Status::Done)
+            session.is_some_and(|session| session.conversation.status().turn_open())
         };
         let was_open = open(&self.registry);
         let needs_you = self.registry.apply(session, event.clone());

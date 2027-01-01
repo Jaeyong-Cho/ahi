@@ -54,6 +54,14 @@ pub enum Request {
     Cancel {
         session: SessionId,
     },
+    /// Ends the Agent of the Session and of all below it. Their records are kept.
+    Close {
+        session: SessionId,
+    },
+    /// The user has the Session in front of them, with its turn over: it is idle, in every window.
+    Seen {
+        session: SessionId,
+    },
     /// The user's choice for the permission request of `request`.
     Answer {
         session: SessionId,
@@ -134,6 +142,10 @@ pub enum Message {
     Event {
         session: SessionId,
         event: Event,
+    },
+    /// A window is to hold the Session no longer.
+    SessionClosed {
+        session: SessionId,
     },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
@@ -250,6 +262,7 @@ enum StatusName {
     Working,
     NeedsYou,
     Done,
+    Idle,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

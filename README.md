@@ -1,8 +1,10 @@
 # ahi
 
 Human AI Interface: a desktop app that runs AI coding agents and draws each conversation with them
-visually. It is in early development. The sidebar lists your project directories, and each holds as
-many conversations as you open there, each with an Agent of its own, running at once.
+visually. It is in early development. You open as many conversations as you like in your project
+directories, each with an Agent of its own, running at once. The sidebar lists the directories that
+have an open one, and below them the open conversations of all of them. A conversation stays open
+until you close it, which ends its Agent and those it started, and keeps its record.
 
 ## Agent
 

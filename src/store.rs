@@ -55,6 +55,9 @@ pub struct Record {
     pub title: Option<String>,
     /// The last one. A restored Session has no turn open, whatever it says.
     pub status: Status,
+    /// Whether the user has yet to close it. A record of before there was closing is of a closed one.
+    #[serde(default)]
+    pub open: bool,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,
