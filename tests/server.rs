@@ -738,6 +738,17 @@ fn a_server_of_another_version_is_stopped() {
     assert_eq!(server.join().unwrap(), [r#""stop""#]);
 }
 
+/// The line that answers a hello.
+fn hello(home: &Home) -> String {
+    let mut stream = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
+    stream
+        .write_all(b"{\"hello\":{\"version\":\"0.0.0\"}}\n")
+        .unwrap();
+    let mut said = String::new();
+    BufReader::new(stream).read_line(&mut said).unwrap();
+    said
+}
+
 #[test]
 fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 60000}]"#);
@@ -748,12 +759,7 @@ fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     window.prompt(working, "hi");
     window.until(working, |s| s.conversation.items().len() == 2);
 
-    let mut stream = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
-    stream
-        .write_all(b"{\"hello\":{\"version\":\"0.0.0\"}}\n")
-        .unwrap();
-    let mut said = String::new();
-    BufReader::new(stream).read_line(&mut said).unwrap();
+    let said = hello(&home);
 
     assert_eq!(
         said,
@@ -2721,6 +2727,130 @@ fn ahi_send_opens_a_closed_child_again_under_its_parent() {
         // The Agent goes on with its session, which had the Role.
         assert_eq!(window.reply_of(child), "reviewer/ba/Medium/32K");
     }
+}
+
+/// A Parent with a Child that the user closed, each as [`parent_and_child`] gives it. The Agents
+/// can load what they had.
+fn closed_child() -> (Home, Window, [(SessionId, String); 2]) {
+    let home = Home::new(&format!(r#"[{{"load_session": []}}, {START}]"#));
+    let mut window = home.window();
+    let both = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: both[1].0 });
+    while window.sessions().count() > 1 {
+        window.next();
+    }
+    (home, window, both)
+}
+
+/// An Agent that takes a while to load a session, and then replies with each prompt.
+const SLOW_LOAD: &str = r#"[{"load_session": [{"wait": 2000}]}, "prompt"]"#;
+
+impl Home {
+    /// `ahi send` as the Session `from` runs it, left running.
+    fn sending(&self, from: &str, to: &str, text: &str) -> std::process::Child {
+        let mut command = self.command(&["send", to, text]);
+        command.env("AHI_SESSION", from);
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        // No one is told that the Server has taken it.
+        std::thread::sleep(Duration::from_millis(500));
+        child.unwrap()
+    }
+}
+
+#[test]
+fn what_is_sent_while_a_child_reopens_starts_its_turns_in_order() {
+    let (home, mut window, [(parent, from), (child, to)]) = closed_child();
+    assert_eq!(conversations(&mut window, parent).len(), 1);
+    home.play(SLOW_LOAD);
+
+    let mut one = home.sending(&from, &to, "one");
+    // Its sender is gone, and what it sent is not.
+    one.kill().unwrap();
+    one.wait().unwrap();
+    let two = home.sending(&from, &to, "two");
+    let three = home.sending(&from, &to, "three");
+
+    // Nothing of it is there until its Agent is.
+    assert_eq!(home.window().sessions().count(), 1);
+    assert!(hello(&home).contains("\"sessions\":1,"));
+    assert_eq!(conversations(&mut window, parent), []);
+    for sent in [two, three] {
+        assert_eq!(over(sent).stdout, b"{\"queued\":true}\n");
+    }
+    assert_eq!(window.child(), child);
+    window.until(child, |s| done(s) && s.conversation.items().len() == 7);
+    let said: Vec<String> = window.items(child)[1..]
+        .iter()
+        .filter_map(|item| match item {
+            Item::User(text) => Some(text.split(['>', '<']).nth(2).unwrap().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["one", "two", "three"]);
+}
+
+#[test]
+fn ahi_send_to_a_closed_session_without_an_open_parent_is_refused() {
+    let (home, mut window, [(parent, from), (_, to)]) = closed_child();
+    window.client.send(Request::Close { session: parent });
+    while window.sessions().count() > 0 {
+        window.next();
+    }
+
+    for (from, to) in [(&from, &to), (&to, &from)] {
+        let said = home.send(from, to, "more");
+        assert!(said.contains("is closed"), "{said}");
+    }
+
+    assert_eq!(home.window().sessions().count(), 0);
+}
+
+#[test]
+fn a_child_whose_agent_cannot_start_again_stays_closed_and_ahi_send_says_why() {
+    let (home, mut window, [(_, from), (child, to)]) = closed_child();
+
+    home.play(r#"[{"load_session": [{"fail": "boom"}]}]"#);
+    let said = home.send(&from, &to, "lost");
+    assert!(said.contains("boom"), "{said}");
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+    let said = home.send(&from, &to, "lost");
+    assert!(said.contains("no Agent named Fake"), "{said}");
+    assert_eq!(home.window().sessions().count(), 1);
+
+    // Nothing of either is in what it had.
+    home.play(r#"[{"load_session": []}, "prompt"]"#);
+    assert_eq!(home.send(&from, &to, "again"), "{\"queued\":false}\n");
+    assert_eq!(window.child(), child);
+    window.until(child, |s| done(s) && s.conversation.items().len() >= 3);
+    assert_eq!(window.items(child).len(), 3, "{:?}", window.items(child));
+}
+
+#[test]
+fn closing_the_parent_of_a_child_that_is_reopening_refuses_what_was_sent() {
+    let (home, mut window, [(parent, from), (_, to)]) = closed_child();
+    home.play(SLOW_LOAD);
+    let sent = home.sending(&from, &to, "more");
+
+    window.client.send(Request::Close { session: parent });
+
+    let said = refused(sent);
+    assert!(said.contains("closed before it started"), "{said}");
+    home.stop();
+    assert_eq!(home.window().sessions().count(), 0);
+}
+
+#[test]
+fn a_child_that_was_reopening_as_the_server_stopped_stays_closed() {
+    let (home, _window, [(_, from), (_, to)]) = closed_child();
+    home.play(SLOW_LOAD);
+    let _sent = home.sending(&from, &to, "more");
+
+    home.stop();
+
+    assert_eq!(home.window().sessions().count(), 1);
 }
 
 #[test]

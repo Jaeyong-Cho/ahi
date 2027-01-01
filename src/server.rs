@@ -281,6 +281,12 @@ async fn serve(
     for id in terminals {
         server.locate(id);
     }
+    // A Child that is not yet reopened stays closed.
+    for (&id, starting) in &server.starting {
+        if matches!(starting, Starting::Reopened(_)) {
+            server.registry.close(id);
+        }
+    }
     server.follow_first_tabs();
     server.save();
     server.registry.disconnect();
@@ -416,7 +422,9 @@ impl Server {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let ending = self.registry.ending();
+                    let mut ending = self.registry.ending();
+                    // What is yet to start is no Session to the user.
+                    ending.sessions -= self.starting.len();
                     let _ = window.messages.try_send(Message::Hello { version, ending });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
@@ -678,7 +686,8 @@ impl Server {
         // It is what the user would leave.
         conversations.retain(|past| {
             let of = self.registry.conversation(&open.agent, &past.id);
-            of.is_none_or(|of| of.id != session)
+            // Nor can one that is being reopened be picked.
+            of.is_none_or(|of| of.id != session && !self.starting.contains_key(&of.id))
         });
         let message = Message::Conversations {
             session,
@@ -696,6 +705,10 @@ impl Server {
         let (name, directory) = (session.agent.clone(), session.directory.clone());
         let place = session.place;
         let known = self.registry.conversation(&name, conversation);
+        // One listed before its reopening began: the Child shows once its Agent is ready.
+        if known.is_some_and(|s| self.starting.contains_key(&s.id)) {
+            return;
+        }
         if let Some(open) = known.filter(|s| s.open) {
             let session = open.id;
             return self.tell(client, Message::Resumed { session });
