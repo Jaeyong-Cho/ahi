@@ -100,17 +100,39 @@ fn reads_the_agents_in_their_order() {
 }
 
 #[test]
-fn claude_code_is_the_agent_when_none_is_listed() {
+fn claude_code_and_codex_are_the_agents_when_none_is_listed() {
     let missing = Config::load(&tempfile::tempdir().unwrap().path().join("config.toml"));
     for config in [missing, load("language = \"ko\"\n"), load("agents = []\n")] {
-        assert_eq!(names(&config), ["Claude Code"]);
+        assert_eq!(names(&config), ["Claude Code", "Codex"]);
         assert_eq!(
             config.agents[0].args,
             ["-y", "@agentclientprotocol/claude-agent-acp"]
         );
-        assert!(config.agents[0].setup.is_some() && config.agents[0].login.is_some());
+        assert_eq!(
+            config.agents[1].args,
+            ["-y", "@agentclientprotocol/codex-acp"]
+        );
         assert!(config.problems.is_empty(), "{:?}", config.problems);
     }
+}
+
+#[test]
+fn a_default_agent_says_in_both_languages_how_to_set_it_up_and_sign_in() {
+    let config = load("");
+    for agent in &config.agents {
+        for hint in [&agent.setup, &agent.login] {
+            let Some(Hint::Each { en, ko }) = hint else {
+                panic!("{}: {hint:?}", agent.name);
+            };
+            assert!(en.contains(&agent.name), "{en}");
+            assert!(ko.contains(&agent.name), "{ko}");
+        }
+    }
+    let Some(Hint::Each { en, ko }) = &config.agents[1].login else {
+        panic!("{:?}", config.agents[1].login);
+    };
+    let command = "npx @agentclientprotocol/codex-acp cli login";
+    assert!(en.contains(command) && ko.contains(command), "{en}\n{ko}");
 }
 
 #[test]

@@ -7,12 +7,19 @@ many conversations as you open there, each with an Agent of its own, running at 
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured it runs Claude Code through
-[`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp), which needs Node.js 22
-or later and a signed-in Claude Code. The first start downloads it and takes a while.
+configured, the `+` of a project offers two, and a newly added project starts with Claude Code:
 
-To run another Agent, list it in `config.toml`, under `~/.ahi` on macOS and Linux and
-`%APPDATA%\ahi` on Windows. ahi starts the first one:
+- Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
+  It needs Node.js 22 or later and a signed-in Claude Code.
+- Codex, through [`codex-acp`](https://github.com/agentclientprotocol/codex-acp). It needs Node.js 20
+  or later and a signed-in Codex.
+
+The first start of each downloads it and takes a while.
+
+To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
+`%APPDATA%\ahi` on Windows. The list replaces the two above. With one Agent, `+` opens a
+conversation with it at once. With more, it asks which, and a newly added project starts with the
+first:
 
 ```toml
 [[agents]]
