@@ -1,6 +1,7 @@
 //! What outlives the app, in the directory of ahi. Independent of GPUI.
 //!
 //! - `spaces.json`: the directories of the Spaces.
+//! - `agent-model-defaults.json`: the confirmed settings for new Sessions, by Agent name.
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
 //!   they are the index and a damaged one costs only its Session.
 //! - `sessions/<key>/transcript.jsonl`: its items, one on a line.
@@ -8,6 +9,7 @@
 //! A file is written beside itself and then renamed over itself, so that it is whole whenever the
 //! app dies.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,8 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::conversation::{Item, Status};
 
 const SPACES: &str = "spaces.json";
+const AGENT_DEFAULTS: &str = "agent-model-defaults.json";
 const RECORD: &str = "session.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
+
+pub(crate) type ModelDefaults = Vec<(String, String)>;
+pub(crate) type AgentDefaults = BTreeMap<String, ModelDefaults>;
 
 /// The session that the Agent knows a Session by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +49,9 @@ pub struct Record {
     /// The name of the Agent in `config.toml`.
     pub agent: String,
     pub acp: Option<AcpSession>,
+    /// The model settings its Agent is to hold when it is reopened, as ids and values.
+    #[serde(default)]
+    pub settings: Vec<(String, String)>,
     pub title: Option<String>,
     /// The last one. A restored Session has no turn open, whatever it says.
     pub status: Status,
@@ -61,6 +70,7 @@ pub struct StoredSession {
 #[derive(Default)]
 pub struct Stored {
     pub spaces: Vec<PathBuf>,
+    pub(crate) agent_defaults: AgentDefaults,
     /// The oldest first.
     pub sessions: Vec<StoredSession>,
     /// What could not be read, for the user to know.
@@ -83,6 +93,11 @@ impl Store {
         let spaces = self.directory.join(SPACES);
         if let Some(spaces) = read_json(&spaces, &mut stored.problems) {
             stored.spaces = spaces;
+        }
+        if let Some(defaults) =
+            read_json(&self.directory.join(AGENT_DEFAULTS), &mut stored.problems)
+        {
+            stored.agent_defaults = defaults;
         }
         let sessions = self.directory.join("sessions");
         let entries = match fs::read_dir(&sessions) {
@@ -115,6 +130,13 @@ impl Store {
 
     pub fn save_spaces(&self, spaces: &[&Path]) -> io::Result<()> {
         write(&self.directory.join(SPACES), &serde_json::to_vec(spaces)?)
+    }
+
+    pub(crate) fn save_agent_defaults(&self, defaults: &AgentDefaults) -> io::Result<()> {
+        write(
+            &self.directory.join(AGENT_DEFAULTS),
+            &serde_json::to_vec(defaults)?,
+        )
     }
 
     pub fn save_session(&self, key: &str, record: &Record, items: &[Item]) -> io::Result<()> {

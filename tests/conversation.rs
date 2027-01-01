@@ -31,7 +31,7 @@ impl Session {
     }
 
     fn of(agent: Agent, dir: tempfile::TempDir) -> Self {
-        let (connection, events) = connection::connect(&agent, dir.path(), "7");
+        let (connection, events) = connection::connect(&agent, dir.path(), "7", Vec::new());
         Self {
             connection,
             events,
@@ -42,7 +42,8 @@ impl Session {
 
     /// As [`Self::of`], with the session the Agent knows as `earlier`.
     fn resumed(agent: Agent, dir: tempfile::TempDir) -> Self {
-        let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier");
+        let (connection, events) =
+            connection::resume(&agent, dir.path(), "7", "earlier", Vec::new());
         Self {
             connection,
             events,
@@ -886,6 +887,47 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 
         assert_eq!(prompt, serde_json::Value::Null, "resumed: {resumed}");
     }
+}
+
+#[test]
+fn changing_model_refreshes_dependent_choices_before_the_next_prompt() {
+    let mut s = Session::start(r#"["status","model"]"#);
+    s.until(|c| !c.settings.is_empty());
+    assert_eq!(s.conversation.settings.len(), 1);
+    s.connection.select("model".into(), "b".into());
+    s.prompt_and_finish("hi");
+    assert!(s.conversation.items().contains(&reply("b", true)));
+    let settings = &s.conversation.settings;
+    assert_eq!(settings[1].current, "Medium");
+    assert!(settings.iter().any(|o| o.id == "context_window_size"
+        && o.current == "32K"
+        && o.choices.iter().any(|(v, _)| v == "64K")));
+    s.connection.select("effort".into(), "High".into());
+    s.until(|c| c.setting_error.is_some());
+    assert_eq!(s.conversation.settings[1].current, "Medium");
+}
+
+#[test]
+fn defaults_are_checked_against_choices_told_by_an_update_during_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(
+        dir.path(),
+        r#"["status","load_options_by_update",{"load_session":[]},"model"]"#,
+    );
+    let defaults = vec![("model".into(), "b".into())];
+    let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier", defaults);
+    let mut s = Session {
+        connection,
+        events,
+        conversation: Conversation::default(),
+        _dir: dir,
+    };
+
+    s.prompt_and_finish("hi");
+
+    assert!(s.conversation.items().contains(&reply("b", true)));
+    assert_eq!(s.conversation.settings[0].current, "b");
+    assert_eq!(s.conversation.default_failures, Vec::<String>::new());
 }
 
 #[test]

@@ -27,6 +27,9 @@ _Avoid_: Chat, thread, pane, tab
 **Session Model**:
 The model the **Agent** uses to answer the next prompt in a **Session**.
 
+**Agent Model Defaults**:
+The confirmed model settings saved for one configured **Agent** on a **Machine**. New **Sessions**, including **Child Sessions**, use them on their first prompt. Reopened **Sessions** keep their own confirmed settings.
+
 **Context Usage**:
 The percentage of the model’s context window currently occupied in a **Session**.
 

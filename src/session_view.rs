@@ -10,7 +10,9 @@ use ahi::protocol::{ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::IndentInline,
     text::{MarkdownExtensions, TextView, TextViewStyle},
     v_flex,
@@ -33,13 +35,19 @@ enum Reveal {
     Form(usize),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Model,
+    Usage,
+}
+
 pub struct SessionView {
     /// Holds the Session: its conversation.
     registry: Entity<Registry>,
     id: SessionId,
     /// To the Server, which has its Agent.
     requests: Sender<Request>,
-    expanded: bool,
+    panel: Option<Panel>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -94,7 +102,7 @@ impl SessionView {
             registry,
             id,
             requests,
-            expanded: false,
+            panel: None,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -416,7 +424,7 @@ fn reply_style() -> TextViewStyle {
 
 fn status_line(
     c: &ahi::conversation::Conversation,
-    expanded: bool,
+    panel: Option<Panel>,
     cx: &Context<SessionView>,
 ) -> Div {
     let context = c
@@ -429,11 +437,17 @@ fn status_line(
         .settings
         .iter()
         .map(|s| {
-            s.choices
+            let current = s
+                .choices
                 .iter()
                 .find(|(v, _)| v == &s.current)
                 .map(|(_, n)| n.as_str())
-                .unwrap_or(&s.current)
+                .unwrap_or(&s.current);
+            if s.toggle {
+                format!("{}: {current}", s.name)
+            } else {
+                current.to_owned()
+            }
         })
         .collect::<Vec<_>>()
         .join(" · ");
@@ -460,36 +474,64 @@ fn status_line(
     };
     let total = count(tokens.map(|t| t.total));
     let summary = tr(
-        format!("{models}     Context {context}     Session {total} tokens     {quota}"),
-        format!("{models}     컨텍스트 {context}     세션 {total} 토큰     {quota}"),
+        format!("Context {context}     Session {total} tokens     {quota}"),
+        format!("컨텍스트 {context}     세션 {total} 토큰     {quota}"),
     );
+    let mut buttons = h_flex().flex_wrap().gap_1();
+    for (kind, id, label, name) in [
+        (
+            Panel::Model,
+            "model",
+            models,
+            tr("Model settings", "모델 설정"),
+        ),
+        (Panel::Usage, "usage", summary, tr("Usage", "사용량")),
+    ] {
+        buttons = buttons.child(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .label(label)
+                .accessibility_label(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.panel = (this.panel != Some(kind)).then_some(kind);
+                    if this.panel.is_some() {
+                        let _ = this
+                            .requests
+                            .try_send(Request::Inspect { session: this.id });
+                    }
+                    cx.notify();
+                })),
+        );
+    }
     let mut line = v_flex()
         .px_4()
         .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(
-            div()
-                .id("usage")
-                .cursor_pointer()
-                .hover(|s| s.text_color(cx.theme().foreground))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.expanded = !this.expanded;
-                    if this.expanded {
-                        let _ = this
-                            .requests
-                            .try_send(Request::Inspect { session: this.id });
-                    }
-                    cx.notify();
-                }))
-                .child(summary),
-        );
+        .child(buttons);
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
     }
-    if !expanded {
-        return line;
+    if !c.default_failures.is_empty() {
+        line = line
+            .child(tr(
+                "Some Agent Model Defaults or Session settings could not be applied.",
+                "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
+            ))
+            .child(
+                v_flex()
+                    .id("agent-default-failures")
+                    .max_h(px(72.))
+                    .overflow_y_scroll()
+                    .children(c.default_failures.iter().cloned()),
+            );
+    }
+    match panel {
+        None => return line,
+        Some(Panel::Model) => return line.child(model_settings(c, cx)),
+        Some(Panel::Usage) => {}
     }
     let input = count(tokens.and_then(|t| t.input));
     let output = count(tokens.and_then(|t| t.output));
@@ -510,45 +552,94 @@ fn status_line(
             format!("{label}   초기화 {reset}"),
         ));
     }
+    line.child(details)
+}
+
+fn model_settings(
+    c: &ahi::conversation::Conversation,
+    cx: &Context<SessionView>,
+) -> impl IntoElement {
+    let mut details = v_flex()
+        .id("model-settings")
+        .max_h(px(190.))
+        .overflow_y_scroll()
+        .gap_1();
+    if c.settings.is_empty() {
+        details = details.child(tr(
+            "No model settings available.",
+            "사용 가능한 모델 설정이 없습니다.",
+        ));
+    }
     for (index, s) in c.settings.iter().enumerate() {
         details = details.child(match s.name.as_str() {
             "Model" => tr("Model", "모델").to_owned(),
             "Reasoning Effort" | "Reasoning effort" | "Effort" => {
                 tr("Reasoning effort", "추론 강도").to_owned()
             }
+            "Context window size" | "Context Window Size" => {
+                tr("Context window size", "컨텍스트 창 크기").to_owned()
+            }
             _ => s.name.clone(),
         });
+        let mut choices = h_flex().flex_wrap().gap_1();
         for (i, (value, name)) in s.choices.iter().enumerate() {
             let id = s.id.clone();
             let value = value.clone();
             let label = if value == s.current {
                 format!("✓ {name}")
             } else {
-                format!("   {name}")
+                name.clone()
             };
-            details = details.child(
-                div()
-                    .id((SharedString::from(format!("setting-{index}")), i))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(cx.theme().foreground)
-                    .hover(|s| s.bg(cx.theme().secondary))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+            choices = choices.child(
+                Button::new((SharedString::from(format!("setting-{index}")), i))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .accessibility_label(name.clone())
+                    .on_click(cx.listener(move |this, _, _, _| {
                         let _ = this.requests.try_send(Request::Select {
                             session: this.id,
                             id: id.clone(),
                             value: value.clone(),
                         });
-                        this.expanded = false;
-                        cx.notify();
-                    }))
-                    .child(label),
+                    })),
             );
         }
+        details = details.child(choices);
     }
-    line.child(details)
+    let actions = h_flex()
+        .gap_1()
+        .child(
+            Button::new("save-agent-defaults")
+                .ghost()
+                .xsmall()
+                .label(tr(
+                    "Save as Agent Model Defaults",
+                    "Agent Model Defaults로 저장",
+                ))
+                .disabled(c.settings.is_empty())
+                .on_click(cx.listener(|this, _, _, _| {
+                    let _ = this
+                        .requests
+                        .try_send(Request::SaveAgentDefaults { session: this.id });
+                })),
+        )
+        .child(
+            Button::new("clear-agent-defaults")
+                .ghost()
+                .xsmall()
+                .label(tr(
+                    "Clear Agent Model Defaults",
+                    "Agent Model Defaults 해제",
+                ))
+                .on_click(cx.listener(|this, _, _, _| {
+                    let _ = this
+                        .requests
+                        .try_send(Request::ClearAgentDefaults { session: this.id });
+                })),
+        );
+    let picker = v_flex().gap_1().child(details).child(actions);
+    picker.children(c.defaults_feedback.iter().cloned())
 }
 
 impl Render for SessionView {
@@ -626,7 +717,7 @@ impl Render for SessionView {
             .enumerate()
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
-        let line = status_line(&session.conversation, self.expanded, cx);
+        let line = status_line(&session.conversation, self.panel, cx);
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             if answered {

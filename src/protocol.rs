@@ -28,6 +28,12 @@ pub enum Request {
         id: String,
         value: String,
     },
+    SaveAgentDefaults {
+        session: SessionId,
+    },
+    ClearAgentDefaults {
+        session: SessionId,
+    },
     Hello {
         version: String,
     },

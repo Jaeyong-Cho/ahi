@@ -4,18 +4,28 @@
 //! The file is a JSON list of [`Step`]s, played for each prompt.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::*;
 use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
     Status,
+    Model,
+    ModelSettings,
+    /// Milliseconds until a setting is confirmed.
+    SlowSelect(u64),
+    /// Adds the boolean setting `fast`, for a client that takes one.
+    Toggle,
+    /// A loaded session tells its settings only by an update, not in the response.
+    LoadOptionsByUpdate,
+    ModelId(String),
     /// A chunk of the Reply.
     Reply(String),
     /// A call of a tool, as ACP writes its `tool_call`.
@@ -69,13 +79,33 @@ enum Step {
     LoadSession(Vec<Step>),
 }
 
-fn models(current: &str) -> Vec<SessionConfigOption> {
-    vec![
+#[derive(Clone, Serialize, Deserialize)]
+struct ModelSettings {
+    model: String,
+    effort: String,
+    context: String,
+    #[serde(default)]
+    fast: bool,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            model: "a".into(),
+            effort: "Medium".into(),
+            context: "32K".into(),
+            fast: false,
+        }
+    }
+}
+
+fn models(id: &str, current: &ModelSettings, toggle: bool) -> Vec<SessionConfigOption> {
+    let mut options = vec![
         SessionConfigOption::new(
-            "model",
+            id.to_owned(),
             "Model",
             SessionConfigKind::Select(SessionConfigSelect::new(
-                current.to_owned(),
+                current.model.clone(),
                 vec![
                     SessionConfigSelectOption::new("a", "Atlas"),
                     SessionConfigSelectOption::new("b", "Birch"),
@@ -83,7 +113,46 @@ fn models(current: &str) -> Vec<SessionConfigOption> {
             )),
         )
         .category(SessionConfigOptionCategory::Model),
-    ]
+    ];
+    if current.model == "b" {
+        let large = if current.effort == "High" {
+            "128K"
+        } else {
+            "64K"
+        };
+        for (id, name, value, choices) in [
+            ("effort", "Effort", &current.effort, ["Medium", "High"]),
+            (
+                "context_window_size",
+                "Context window size",
+                &current.context,
+                ["32K", large],
+            ),
+        ] {
+            options.push(SessionConfigOption::new(
+                id,
+                name,
+                SessionConfigKind::Select(SessionConfigSelect::new(
+                    value.clone(),
+                    choices
+                        .into_iter()
+                        .map(|v| SessionConfigSelectOption::new(v, v))
+                        .collect::<Vec<_>>(),
+                )),
+            ));
+        }
+    }
+    if toggle {
+        options.push(
+            SessionConfigOption::new(
+                "fast",
+                "Fast mode",
+                SessionConfigKind::Boolean(SessionConfigBoolean::new(current.fast)),
+            )
+            .category(SessionConfigOptionCategory::ModelConfig),
+        );
+    }
+    options
 }
 
 fn main() -> Result<()> {
@@ -120,31 +189,99 @@ fn main() -> Result<()> {
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
+    let model = Arc::new(Mutex::new(ModelSettings::default()));
+    let tunable = steps.iter().any(|step| matches!(step, Step::ModelSettings));
+    let model_id = steps
+        .iter()
+        .find_map(|step| match step {
+            Step::ModelId(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .unwrap_or("model")
+        .to_owned();
+    let delay = steps.iter().find_map(|step| match step {
+        Step::SlowSelect(milliseconds) => Some(Duration::from_millis(*milliseconds)),
+        _ => None,
+    });
+    let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
+    let by_update = steps
+        .iter()
+        .any(|step| matches!(step, Step::LoadOptionsByUpdate));
+    // Whether to offer `fast`, as the client takes a boolean setting.
+    let toggle = Arc::new(AtomicBool::new(false));
+    let profile =
+        |dir: &std::path::Path, session: &SessionId| dir.join(format!("fake-model-{session}.json"));
     smol::block_on(
         Agent
             .v1()
+            .name("fake")
             .on_receive_request(
-                async move |r: SetSessionConfigOptionRequest, responder, _| {
-                    let SessionConfigOptionValue::ValueId { value } = r.value else {
-                        unreachable!()
-                    };
-                    responder.respond(SetSessionConfigOptionResponse::new(models(&value.0)))
+                {
+                    let model = model.clone();
+                    let model_id = model_id.clone();
+                    let toggle = toggle.clone();
+                    async move |r: SetSessionConfigOptionRequest, responder, _| {
+                        if let Some(delay) = delay {
+                            smol::Timer::after(delay).await;
+                        }
+                        let id = r.config_id.to_string();
+                        let mut current = model.lock().unwrap();
+                        match r.value {
+                            SessionConfigOptionValue::Boolean { value } if id == "fast" => {
+                                current.fast = value;
+                            }
+                            SessionConfigOptionValue::ValueId { value } if id == model_id => {
+                                *current = ModelSettings {
+                                    model: value.to_string(),
+                                    fast: current.fast,
+                                    ..ModelSettings::default()
+                                };
+                            }
+                            SessionConfigOptionValue::ValueId { value }
+                                if tunable && id == "effort" =>
+                            {
+                                current.effort = value.to_string();
+                                current.context = "32K".into();
+                            }
+                            SessionConfigOptionValue::ValueId { value }
+                                if tunable && id == "context_window_size" =>
+                            {
+                                current.context = value.to_string();
+                            }
+                            _ => {
+                                return responder
+                                    .respond_with_error(Error::new(-32603, "Setting unavailable"));
+                            }
+                        }
+                        let toggle = toggle.load(Ordering::Relaxed);
+                        responder.respond(SetSessionConfigOptionResponse::new(models(
+                            &model_id, &current, toggle,
+                        )))
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
-            .name("fake")
             .on_receive_request(
-                async move |request: InitializeRequest, responder, _| {
-                    let mut capabilities = AgentCapabilities::new().load_session(loads);
-                    let mut response = InitializeResponse::new(request.protocol_version);
-                    if let Some(name) = named.clone() {
-                        capabilities = capabilities.session_capabilities(
-                            SessionCapabilities::new()
-                                .system_prompt(SessionSystemPromptCapabilities::new()),
-                        );
-                        response = response.agent_info(Implementation::new(name, "0"));
+                {
+                    let toggle = toggle.clone();
+                    async move |request: InitializeRequest, responder, _| {
+                        let takes_boolean = request
+                            .client_capabilities
+                            .session
+                            .and_then(|session| session.config_options)
+                            .is_some_and(|options| options.boolean.is_some());
+                        toggle.store(toggles && takes_boolean, Ordering::Relaxed);
+                        let mut capabilities = AgentCapabilities::new().load_session(loads);
+                        let mut response = InitializeResponse::new(request.protocol_version);
+                        if let Some(name) = named.clone() {
+                            capabilities = capabilities.session_capabilities(
+                                SessionCapabilities::new()
+                                    .system_prompt(SessionSystemPromptCapabilities::new()),
+                            );
+                            response = response.agent_info(Implementation::new(name, "0"));
+                        }
+                        responder.respond(response.agent_capabilities(capabilities))
                     }
-                    responder.respond(response.agent_capabilities(capabilities))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -154,6 +291,8 @@ fn main() -> Result<()> {
                     let servers = servers.clone();
                     let commands = commands.clone();
                     let system_prompt = system_prompt.clone();
+                    let model_id = model_id.clone();
+                    let toggle = toggle.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
@@ -162,7 +301,12 @@ fn main() -> Result<()> {
                         let session = format!("session-{}", std::process::id());
                         let mut response = NewSessionResponse::new(session.clone());
                         if status {
-                            response = response.config_options(models("a"));
+                            let toggle = toggle.load(Ordering::Relaxed);
+                            response = response.config_options(models(
+                                &model_id,
+                                &ModelSettings::default(),
+                                toggle,
+                            ));
                         }
                         responder.respond(response)?;
                         announce(&cx, session, &commands, commands_after)
@@ -175,6 +319,9 @@ fn main() -> Result<()> {
                     let directory = directory.clone();
                     let servers = servers.clone();
                     let system_prompt = system_prompt.clone();
+                    let model = model.clone();
+                    let model_id = model_id.clone();
+                    let toggle = toggle.clone();
                     async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
@@ -195,7 +342,27 @@ fn main() -> Result<()> {
                             };
                             cx.send_notification(SessionNotification::new(id.clone(), update))?;
                         }
-                        responder.respond(LoadSessionResponse::new())?;
+                        let mut response = LoadSessionResponse::new();
+                        if status {
+                            let file = profile(&directory.lock().unwrap(), &request.session_id);
+                            let mut current = model.lock().unwrap();
+                            if let Ok(contents) = std::fs::read(file) {
+                                *current = serde_json::from_slice(&contents)?;
+                            }
+                            let toggle = toggle.load(Ordering::Relaxed);
+                            let options = models(&model_id, &current, toggle);
+                            if by_update {
+                                cx.send_notification(SessionNotification::new(
+                                    id.clone(),
+                                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                        options,
+                                    )),
+                                ))?;
+                            } else {
+                                response = response.config_options(options);
+                            }
+                        }
+                        responder.respond(response)?;
                         announce(&cx, id, &commands, commands_after)
                     }
                 },
@@ -204,6 +371,12 @@ fn main() -> Result<()> {
             .on_receive_request(
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let steps = steps.clone();
+                    let model = model.lock().unwrap().clone();
+                    if loads {
+                        let file = profile(&directory.lock().unwrap(), &request.session_id);
+                        std::fs::write(file, serde_json::to_vec(&model)?)
+                            .map_err(Error::into_internal_error)?;
+                    }
                     let connection = cx.clone();
                     // A cancel from before this turn is not for it.
                     while cancelled.try_recv().is_ok() {}
@@ -302,7 +475,19 @@ fn main() -> Result<()> {
                                 | Step::CommandsAfter(_)
                                 | Step::LoadSession(_)
                                 | Step::Named(_)
+                                | Step::ModelId(_)
+                                | Step::SlowSelect(_)
+                                | Step::Toggle
+                                | Step::LoadOptionsByUpdate
                                 | Step::When(..) => {}
+                                Step::Model => reply(model.model.clone())?,
+                                Step::ModelSettings => {
+                                    let fast = if model.fast { "/fast" } else { "" };
+                                    reply(format!(
+                                        "{}/{}/{}{fast}",
+                                        model.model, model.effort, model.context
+                                    ))?
+                                }
                                 Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")

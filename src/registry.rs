@@ -13,7 +13,7 @@ use crate::connection::{self, Connection, Event};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
 use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
-use crate::store::{AcpSession, Record, Store};
+use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub struct Session {
     pub connection: Option<Connection>,
     /// `None` until the Agent has one.
     acp: Option<AcpSession>,
+    /// The model settings its Agent is to hold: the Agent Model Defaults it was opened with, until
+    /// the Agent confirms its own. Empty in a mirror.
+    settings: ModelDefaults,
     /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
     key: String,
     /// That of `parent`. Empty in a mirror.
@@ -167,6 +170,7 @@ pub struct Registry {
     opened: u64,
     /// Where it outlives the app. Without one it does not.
     store: Option<Store>,
+    agent_defaults: AgentDefaults,
     /// Whether the Store is behind on the Spaces.
     spaces_unsaved: bool,
     /// Of a mirror: see [`Registry::refused`].
@@ -204,6 +208,7 @@ impl Registry {
                 name: record.name,
                 connection: None,
                 acp: record.acp,
+                settings: record.settings,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
@@ -213,6 +218,7 @@ impl Registry {
         }
         registry.link_parents();
         registry.store = Some(store);
+        registry.agent_defaults = stored.agent_defaults;
         (registry, stored.problems)
     }
 
@@ -324,6 +330,7 @@ impl Registry {
             name: session.name,
             connection: None,
             acp: None,
+            settings: Vec::new(),
             key: String::new(),
             parent_key: None,
             created: 0,
@@ -361,6 +368,7 @@ impl Registry {
                     name: session.name.clone(),
                     agent: session.agent.clone(),
                     acp: session.acp.clone(),
+                    settings: session.settings.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
                     created: session.created,
@@ -373,6 +381,25 @@ impl Registry {
             }
         }
         problems
+    }
+
+    pub(crate) fn set_agent_defaults(
+        &mut self,
+        agent: &str,
+        settings: Option<ModelDefaults>,
+    ) -> std::io::Result<()> {
+        let mut defaults = self.agent_defaults.clone();
+        if let Some(settings) = settings {
+            defaults.insert(agent.to_owned(), settings);
+        } else if defaults.remove(agent).is_none() {
+            return Ok(());
+        }
+        self.store
+            .as_ref()
+            .expect("only the Server sets defaults")
+            .save_agent_defaults(&defaults)?;
+        self.agent_defaults = defaults;
+        Ok(())
     }
 
     /// Whether [`Registry::save`] has anything to write.
@@ -406,9 +433,10 @@ impl Registry {
             return None;
         }
         let (directory, key) = (&session.directory, &session.key);
+        let settings = session.settings.clone();
         let (connection, events) = match &session.acp {
-            Some(acp) => connection::resume(agent, directory, key, &acp.id),
-            None => connection::connect(agent, directory, key),
+            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
+            None => connection::connect(agent, directory, key, settings),
         };
         session.connection = Some(connection);
         Some(events)
@@ -467,7 +495,12 @@ impl Registry {
         let now = now();
         // Unlike the id, never that of an earlier run, or of another window of the app.
         let key = format!("{now}-{}-{}", std::process::id(), id);
-        let (connection, events) = connection::connect(agent, &directory, &key);
+        let defaults = self
+            .agent_defaults
+            .get(&agent.name)
+            .cloned()
+            .unwrap_or_default();
+        let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
         space.sessions.push(Session {
             id,
             agent: agent.name.clone(),
@@ -478,6 +511,7 @@ impl Registry {
             name,
             connection: Some(connection),
             acp: None,
+            settings: defaults,
             key,
             created: now,
             changed: now,
@@ -529,10 +563,19 @@ impl Registry {
                 session.acp = Some(acp.clone());
                 session.unsaved = true;
             }
+            Event::Settings(settings) => {
+                let confirmed = connection::values(settings);
+                if session.settings != confirmed {
+                    session.settings = confirmed;
+                    session.unsaved = true;
+                }
+            }
             // Not stored.
             Event::Commands(_)
-            | Event::Settings(_)
+            | Event::DefaultsRequested { .. }
             | Event::SettingFailed(_)
+            | Event::DefaultsFeedback(_)
+            | Event::DefaultsFailed(_)
             | Event::Usage { .. }
             | Event::Quota(_) => {}
             // That of a failed Agent is dropped, for the next prompt to start another.
