@@ -1,6 +1,7 @@
 //! The Blocks of a Reply, and what is in them. Independent of GPUI.
 
 pub mod diagram;
+pub mod mockup;
 
 use markdown::{ParseOptions, mdast::Node};
 
@@ -9,16 +10,20 @@ use markdown::{ParseOptions, mdast::Node};
 pub enum Block {
     /// A mermaid diagram. Until its fence is `closed`, the Agent is still writing it.
     Diagram { source: String, closed: bool },
+    /// A proposed screen as JSON, which [`mockup::parse`] reads.
+    Mockup { source: String, closed: bool },
 }
 
 impl Block {
     /// The Block of a fenced block in the language `lang` with the content `code`, written as
     /// `fence`, fence lines included. `None` when it is an ordinary code block.
     pub fn from_fence(lang: Option<&str>, code: &str, fence: &str) -> Option<Self> {
-        (lang == Some("mermaid")).then(|| Self::Diagram {
-            source: code.to_string(),
-            closed: is_closed(fence),
-        })
+        let (source, closed) = (code.to_string(), is_closed(fence));
+        match lang? {
+            "mermaid" => Some(Self::Diagram { source, closed }),
+            "mockup" => Some(Self::Mockup { source, closed }),
+            _ => None,
+        }
     }
 }
 
@@ -55,4 +60,21 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
         walk(&tree, markdown, &mut found);
     }
     found
+}
+
+/// For each Mockup of `markdown` that cannot be read, in order: which one it is, and where in it
+/// and why. A fence left open counts as ended.
+pub fn unreadable_mockups(markdown: &str) -> Vec<String> {
+    blocks(markdown)
+        .into_iter()
+        .filter_map(|block| match block {
+            Block::Mockup { source, .. } => Some(source),
+            Block::Diagram { .. } => None,
+        })
+        .zip(1..)
+        .filter_map(|(source, number)| {
+            let why = mockup::parse(&source).err()?;
+            Some(format!("Mockup {number}: {why}"))
+        })
+        .collect()
 }

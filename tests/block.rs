@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use ahi::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
-use ahi::block::{Block, blocks};
+use ahi::block::mockup::{self, Button, Item, Mockup, Node as Part, Tone};
+use ahi::block::{Block, blocks, unreadable_mockups};
 
 /// Every character is a fixed share of the size wide, Hangul twice that of the rest.
 fn measure() -> Measure {
@@ -489,4 +490,172 @@ fn what_is_no_diagram_that_ahi_draws_is_an_error() {
         let error = diagram::build(source, measure()).unwrap_err();
         assert!(!error.is_empty(), "{source:?}");
     }
+}
+
+/// The node that `json` reads as.
+fn read(json: &str) -> Part {
+    mockup::parse(json).unwrap().0
+}
+
+fn item(label: &str) -> Item {
+    Item {
+        label: label.into(),
+        icon: None,
+        status: None,
+        tone: None,
+        actions: Vec::new(),
+        open: true,
+        children: Vec::new(),
+    }
+}
+
+#[test]
+fn a_mockup_fence_is_a_block() {
+    assert_eq!(
+        blocks("```mockup\n{}\n```\n\n```mockup\n{"),
+        [
+            Block::Mockup {
+                source: "{}".into(),
+                closed: true
+            },
+            Block::Mockup {
+                source: "{".into(),
+                closed: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_mockup_has_the_nodes_of_its_json() {
+    let mockup = read(
+        r#"{"type": "col", "width": 240, "children": [
+            {"type": "row", "children": [
+                {"type": "icon", "name": "bot", "tone": "info"},
+                {"type": "text", "text": "Spaces", "tone": "muted"},
+                {"type": "badge", "label": "3", "tone": "warning"},
+                {"type": "button", "label": "New", "icon": "plus", "tone": "success"}
+            ]},
+            {"type": "separator"},
+            {"type": "box", "children": [{"type": "tree", "children": [
+                {"label": "ahi", "icon": "folder", "status": "needs you", "tone": "danger",
+                 "actions": [{"icon": "x", "label": "Close"}], "open": false,
+                 "children": [{"label": "Claude"}]}
+            ]}]}
+        ]}"#,
+    );
+    let head = Part::Row {
+        width: None,
+        children: vec![
+            Part::Icon {
+                name: "bot".into(),
+                tone: Some(Tone::Info),
+            },
+            Part::Text {
+                text: "Spaces".into(),
+                tone: Some(Tone::Muted),
+            },
+            Part::Badge {
+                label: "3".into(),
+                tone: Some(Tone::Warning),
+            },
+            Part::Button(Button {
+                label: "New".into(),
+                icon: Some("plus".into()),
+                tone: Some(Tone::Success),
+            }),
+        ],
+    };
+    let space = Item {
+        icon: Some("folder".into()),
+        status: Some("needs you".into()),
+        tone: Some(Tone::Danger),
+        actions: vec![Button {
+            label: "Close".into(),
+            icon: Some("x".into()),
+            tone: None,
+        }],
+        open: false,
+        children: vec![item("Claude")],
+        ..item("ahi")
+    };
+    assert_eq!(
+        mockup,
+        Part::Col {
+            width: Some(240.),
+            children: vec![
+                head,
+                Part::Separator,
+                Part::Box {
+                    width: None,
+                    children: vec![Part::Tree(vec![space])]
+                },
+            ],
+        }
+    );
+}
+
+#[test]
+fn an_unknown_type_keeps_only_its_children() {
+    let text = Part::Text {
+        text: "in".into(),
+        tone: None,
+    };
+    for json in [
+        r#"{"type": "carousel", "label": "no", "children": [{"type": "text", "text": "in"}]}"#,
+        r#"{"children": [{"type": "text", "text": "in"}]}"#,
+    ] {
+        assert_eq!(read(json), Part::Unknown(vec![text.clone()]), "{json}");
+    }
+}
+
+#[test]
+fn what_cannot_be_used_is_ignored() {
+    assert_eq!(
+        read(
+            r##"{"type": "row", "width": "wide", "color": "red", "children": [
+                {"type": "badge", "label": 3, "tone": "#ff0000"},
+                "loose", null
+            ]}"##
+        ),
+        Part::Row {
+            width: None,
+            children: vec![Part::Badge {
+                label: String::new(),
+                tone: None
+            }],
+        }
+    );
+    assert_eq!(
+        read(
+            r#"{"type": "tree", "children": [
+                {"label": "a", "open": "no", "actions": "x", "children": {}}
+            ]}"#
+        ),
+        Part::Tree(vec![item("a")])
+    );
+}
+
+#[test]
+fn json_that_cannot_be_read_says_where() {
+    let why = mockup::parse("{\n  \"type\": row\n}").unwrap_err();
+    assert!(why.contains("line 2 column 11"), "{why}");
+    for json in ["[]", "\"row\"", "3"] {
+        assert!(mockup::parse(json).is_err(), "{json}");
+    }
+    assert_eq!(mockup::parse("{}"), Ok(Mockup(Part::Unknown(Vec::new()))));
+}
+
+#[test]
+fn the_mockups_that_cannot_be_read_are_listed_in_order() {
+    let markdown = "```mockup\n{}\n```\n\n```mockup\n[]\n```\n\n```json\n{\n```\n\n\
+                    - one\n\n  ```mockup\n  {\"type\": }\n  ```\n\n```mockup\n{\"type\": \"row\"";
+    let found = unreadable_mockups(markdown);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(found[0].starts_with("Mockup 2: "), "{found:?}");
+    assert!(found[1].starts_with("Mockup 3: "), "{found:?}");
+    assert!(found[1].contains("line 1 column 10"), "{found:?}");
+    // The Agent never closed this one.
+    assert!(found[2].starts_with("Mockup 4: "), "{found:?}");
+    assert!(unreadable_mockups("```mockup\n{}").is_empty());
 }
