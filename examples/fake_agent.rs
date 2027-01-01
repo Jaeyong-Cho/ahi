@@ -33,6 +33,10 @@ enum Step {
     /// The commands the Agent has, each a name and a description. Sent once the session starts,
     /// not in a turn.
     Commands(Vec<(String, String)>),
+    /// Milliseconds from the start of the session until the commands are sent.
+    CommandsAfter(u64),
+    /// Replies with the prompt as received.
+    Prompt,
     /// Milliseconds.
     Wait(u64),
     /// The process dies with this status. What it has not flushed by then is lost.
@@ -76,6 +80,10 @@ fn main() -> Result<()> {
         .flatten()
         .map(|(name, description)| AvailableCommand::new(name.clone(), description.clone()))
         .collect();
+    let commands_after = steps.iter().find_map(|step| match step {
+        Step::CommandsAfter(milliseconds) => Some(Duration::from_millis(*milliseconds)),
+        _ => None,
+    });
     let history: Option<Vec<Step>> = steps.iter().find_map(|step| match step {
         Step::LoadSession(history) => Some(history.clone()),
         _ => None,
@@ -107,7 +115,7 @@ fn main() -> Result<()> {
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         let session = format!("session-{}", std::process::id());
                         responder.respond(NewSessionResponse::new(session.clone()))?;
-                        announce(&cx, session, &commands)
+                        announce(&cx, session, &commands, commands_after)
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -135,7 +143,7 @@ fn main() -> Result<()> {
                             cx.send_notification(SessionNotification::new(id.clone(), update))?;
                         }
                         responder.respond(LoadSessionResponse::new())?;
-                        announce(&cx, id, &commands)
+                        announce(&cx, id, &commands, commands_after)
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -218,7 +226,11 @@ fn main() -> Result<()> {
                                 Step::AwaitCancel => {
                                     let _ = cancelled.recv().await;
                                 }
-                                Step::Commands(_) | Step::LoadSession(_) | Step::When(..) => {}
+                                Step::Commands(_)
+                                | Step::CommandsAfter(_)
+                                | Step::LoadSession(_)
+                                | Step::When(..) => {}
+                                Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi")
                                         .args(args.iter().map(|arg| {
@@ -270,12 +282,21 @@ fn announce(
     client: &ConnectionTo<Client>,
     session: String,
     commands: &[AvailableCommand],
+    after: Option<Duration>,
 ) -> Result<()> {
     if commands.is_empty() {
         return Ok(());
     }
-    client.send_notification(SessionNotification::new(
+    let notification = SessionNotification::new(
         session,
         SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands.to_vec())),
-    ))
+    );
+    let Some(after) = after else {
+        return client.send_notification(notification);
+    };
+    let connection = client.clone();
+    client.spawn(async move {
+        smol::Timer::after(after).await;
+        connection.send_notification(notification)
+    })
 }

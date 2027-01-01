@@ -178,6 +178,36 @@ pub struct Letter {
     pub text: String,
 }
 
+/// What a prompt that delivers a [`Letter`] starts and ends with.
+const LETTER_OPEN: &str = "<ahi from=\"";
+const LETTER_CLOSE: &str = "</ahi>";
+
+impl Letter {
+    /// The prompt that delivers it, which tells the Agent who says it. `title` is that of the
+    /// sender.
+    pub(crate) fn wrapped(&self, title: &str) -> String {
+        let Self { from, text } = self;
+        // Neither may end the attribute or the element early.
+        let inside = |part: &str| part.replace("</ahi", "<\\/ahi");
+        let title = inside(&title.replace('"', "'").replace(['\n', '\r'], " "));
+        let text = inside(text);
+        format!("{LETTER_OPEN}{from} {title}\">{text}{LETTER_CLOSE}")
+    }
+
+    /// `prompt` in three: what [`Self::wrapped`] put before the text, the text, and what it put
+    /// after. A prompt that delivers no letter is all text.
+    pub(crate) fn split(prompt: &str) -> (&str, &str, &str) {
+        let parts = || {
+            let inner = prompt.strip_prefix(LETTER_OPEN)?;
+            // The title has no `"`, so the first `">` ends the opening tag.
+            let text = inner.split_once("\">")?.1.strip_suffix(LETTER_CLOSE)?;
+            let (head, tail) = prompt.split_at(prompt.len() - LETTER_CLOSE.len());
+            Some((&head[..head.len() - text.len()], text, tail))
+        };
+        parts().unwrap_or(("", prompt, ""))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Awaited {
     /// As `ahi` names the Session.

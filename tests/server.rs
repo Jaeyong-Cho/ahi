@@ -968,6 +968,53 @@ fn ahi_send_to_a_busy_session_is_queued_for_the_turns_after() {
 }
 
 #[test]
+fn a_skill_sent_by_ahi_send_reaches_the_agent_by_its_own_name() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child that "go" starts.
+    home.play(
+        r#"[{"commands": [["$commit", "Commit"]]},
+            {"when": ["busy", [{"wait": 1000}]]},
+            "prompt"]"#,
+    );
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    let printed: serde_json::Value = match &window.items(parent)[2] {
+        Item::Reply { text, .. } => serde_json::from_str(text).unwrap(),
+        item => panic!("{item:?}"),
+    };
+    let to = printed["session"].as_str().unwrap();
+    // The Child was started with the id of its Parent.
+    let from = window.reply_of(child).to_owned();
+    let typed = user(&format!("<ahi from=\"{from} hello\">/commit a note</ahi>"));
+    let received = reply(
+        &format!("<ahi from=\"{from} hello\">$commit a note</ahi>"),
+        true,
+    );
+
+    assert_eq!(
+        home.send(&from, to, "/commit a note"),
+        "{\"queued\":false}\n"
+    );
+    window.until(child, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.items(child)[2..], [typed.clone(), received.clone()]);
+
+    window.prompt(child, "busy");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    assert_eq!(
+        home.send(&from, to, "/commit a note"),
+        "{\"queued\":true}\n"
+    );
+    window.until(child, |s| s.conversation.items().len() == 8 && done(s));
+    assert_eq!(window.items(child)[6..], [typed, received]);
+}
+
+#[test]
 fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
     let home = Home::new(&format!("[{START}]"));
     let mut window = home.window();
