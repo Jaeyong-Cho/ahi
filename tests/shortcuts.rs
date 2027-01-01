@@ -96,11 +96,13 @@ fn other_keys_are_left_to_what_has_the_focus() {
         (true, key("n")),
         (true, control_shift("t")),
         (true, command("c")),
+        (true, command("v")),
         (true, command("[")),
         (false, command("t")),
         (false, control("t")),
         (false, control("w")),
         (false, control_shift("c")),
+        (false, control_shift("v")),
     ] {
         assert_eq!(direct(mac, key), Press::Pass);
     }

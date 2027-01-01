@@ -14,6 +14,15 @@ opens another. The terminals and conversations of a project are tabs. A shell go
 window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
 terminals yet.
 
+Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
+terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
+A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
+`resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
+typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
+bash and POSIX `sh` keep finding the two after your shell files change `PATH`; in another shell, in
+a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
+your own program can win. An alias to the path of a program always runs it.
+
 ## Keys
 
 These work wherever the focus is, in a terminal or in a conversation. The chords are held with Cmd on
@@ -34,7 +43,8 @@ give it to the shell or the prompt.
 | | `d` | Closes the window; shells and Agents go on |
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it. Closing asks
-first only when an Agent is at work.
+first only when an Agent is at work. Closing a conversation that `claude` or `codex` opened returns to
+its shell.
 
 ## Agent
 
@@ -84,7 +94,8 @@ setup = "Install it with `npm install -g @google/gemini-cli`, then send your mes
 login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 
-Type a prompt and press Enter to send it. Shift+Enter starts a new line.
+Type a prompt and press Enter to send it. Shift+Enter starts a new line. `/resume` opens a past
+conversation in place of this one, and `/exit` closes it.
 
 When the Agent asks for permission, choose on the card. To use the keys (y: allow once, a: always
 allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card

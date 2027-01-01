@@ -31,6 +31,12 @@ impl fmt::Display for SessionId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TerminalId(u64);
 
+impl fmt::Display for TerminalId {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A Terminal of a Space and what it shows: to the Server, what it last told the windows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Terminal {
@@ -58,6 +64,11 @@ pub struct Session {
     pub parent: Option<SessionId>,
     /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
     pub open: bool,
+    /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
+    /// Terminal has no tab of its own.
+    pub terminal: Option<TerminalId>,
+    /// Whether the user is to pick a past conversation for it, as `claude --resume` asks.
+    pub picks: bool,
     /// The title it was given, if it was.
     name: Option<String>,
     /// The process of the Agent. `None` once disconnected, and for a restored Session until
@@ -125,6 +136,8 @@ impl Session {
             name: self.name.clone(),
             changed: self.changed,
             place: self.place,
+            terminal: self.terminal,
+            picks: self.picks,
             read_only,
         }
     }
@@ -170,6 +183,11 @@ pub enum Change {
         /// Where its tab stood, for [`Space::tab_beside`].
         place: u64,
     },
+    /// The text that this window asked of the Terminal.
+    Copied {
+        terminal: TerminalId,
+        text: String,
+    },
     /// What this window asked to list for the Session.
     Conversations {
         session: SessionId,
@@ -201,10 +219,17 @@ impl Space {
         let roots = self.tree().into_iter().filter(|(depth, _)| *depth == 0);
         let sessions = roots.filter(|(_, session)| session.open);
         let sessions = sessions.map(|(_, session)| Tab::Session(session.id));
-        let terminals = self.terminals.iter().map(|t| Tab::Terminal(t.id));
+        let shown = self.terminals.iter().filter(|t| self.cover(t.id).is_none());
+        let terminals = shown.map(|t| Tab::Terminal(t.id));
         let mut tabs: Vec<Tab> = sessions.chain(terminals).collect();
         tabs.sort_by_key(|&tab| self.place(tab));
         tabs
+    }
+
+    /// The open Session that takes the tab of the Terminal.
+    pub fn cover(&self, terminal: TerminalId) -> Option<&Session> {
+        let mut sessions = self.sessions.iter();
+        sessions.find(|s| s.open && s.terminal == Some(terminal))
     }
 
     /// Where `tab` stands: the number of its Terminal, or the place of its Session.
@@ -218,10 +243,11 @@ impl Space {
         }
     }
 
-    /// The tab to show once the one at `closed` is gone: the one before it, else the first.
+    /// The tab to show once the one at `closed` is gone: the Terminal that it took the place of,
+    /// else the one before it, else the first.
     pub fn tab_beside(&self, closed: u64) -> Option<Tab> {
         let tabs = self.tabs();
-        let before = tabs.iter().rev().find(|&&tab| self.place(tab) < closed);
+        let before = tabs.iter().rev().find(|&&tab| self.place(tab) <= closed);
         before.or(tabs.first()).copied()
     }
 
@@ -330,6 +356,8 @@ impl Registry {
                 directory,
                 parent: None,
                 open: record.open,
+                terminal: None,
+                picks: false,
                 parent_key: record.parent,
                 name: record.name,
                 connection: None,
@@ -435,6 +463,7 @@ impl Registry {
                 }
                 Change::Nothing
             }
+            Message::Copied { terminal, text } => Change::Copied { terminal, text },
             Message::TerminalClosed { terminal } => self.remove(Tab::Terminal(terminal)),
             Message::Event { session, event } => {
                 if self.apply(session, event) {
@@ -459,7 +488,9 @@ impl Registry {
             Message::Started { .. }
             | Message::Sent { .. }
             | Message::Waited(_)
-            | Message::Answered(_) => Change::Nothing,
+            | Message::Answered(_)
+            | Message::Ended
+            | Message::Declined => Change::Nothing,
             Message::Refused(why) => {
                 self.refused = Some(why);
                 Change::Nothing
@@ -500,6 +531,8 @@ impl Registry {
             directory: session.directory,
             parent: session.parent,
             open: true,
+            terminal: session.terminal,
+            picks: session.picks,
             name: session.name,
             connection: None,
             acp: None,
@@ -640,7 +673,7 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let directory = self.spaces[space].directory.clone();
-        self.open(space, agent, directory, None, None)
+        self.open(space, agent, directory, None, None, None)
     }
 
     /// As [`Registry::open_session`], for a Child of `parent`, which is in the Space of that and
@@ -654,7 +687,19 @@ impl Registry {
     ) -> Option<(SessionId, Receiver<Event>)> {
         let mut spaces = self.spaces.iter();
         let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
-        Some(self.open(space, agent, directory, Some(parent), name))
+        Some(self.open(space, agent, directory, Some(parent), name, None))
+    }
+
+    /// As [`Registry::open_session`], for one that a command asks for: it works in `directory`,
+    /// with `model` in place of the default one.
+    pub fn open_in(
+        &mut self,
+        space: usize,
+        agent: &Agent,
+        directory: PathBuf,
+        model: Option<String>,
+    ) -> (SessionId, Receiver<Event>) {
+        self.open(space, agent, directory, None, None, model)
     }
 
     fn open(
@@ -664,15 +709,19 @@ impl Registry {
         directory: PathBuf,
         parent: Option<SessionId>,
         name: Option<String>,
+        model: Option<String>,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let (id, now, key) = self.next_session();
         let space = &mut self.spaces[space];
-        let defaults = self
+        let mut defaults = self
             .agent_defaults
             .get(&agent.name)
             .cloned()
             .unwrap_or_default();
+        if let Some(model) = model {
+            choose_model(&mut defaults, model);
+        }
         let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
         space.sessions.push(Session {
             id,
@@ -681,6 +730,8 @@ impl Registry {
             directory,
             parent,
             open: true,
+            terminal: None,
+            picks: false,
             parent_key,
             name,
             connection: Some(connection),
@@ -694,6 +745,49 @@ impl Registry {
             read_only: None,
         });
         (id, events)
+    }
+
+    /// Has the Session, which no window holds yet, take the tab of the Terminal, in the Space of
+    /// that.
+    pub fn take_over(&mut self, id: SessionId, terminal: TerminalId) {
+        let tab = Tab::Terminal(terminal);
+        let Some(to) = self.spaces.iter().position(|space| space.holds(tab)) else {
+            return;
+        };
+        let found = self.spaces.iter_mut().find_map(|space| {
+            let at = space.sessions.iter().position(|s| s.id == id)?;
+            Some(space.sessions.remove(at))
+        });
+        let Some(mut session) = found else {
+            return;
+        };
+        session.terminal = Some(terminal);
+        session.place = terminal.0;
+        session.parent = None;
+        session.parent_key = None;
+        session.unsaved = true;
+        self.spaces[to].sessions.push(session);
+    }
+
+    /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
+    /// asks for one. Its Agent has yet to be started.
+    pub fn direct(&mut self, id: SessionId, directory: PathBuf, model: Option<String>) {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        if let Some(session) = sessions.find(|s| s.id == id) {
+            session.directory = directory;
+            if let Some(model) = model {
+                choose_model(&mut session.settings, model);
+            }
+            session.unsaved = true;
+        }
+    }
+
+    /// Has the windows ask the user which past conversation the Session is to be.
+    pub fn pick(&mut self, id: SessionId) {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        if let Some(session) = sessions.find(|s| s.id == id) {
+            session.picks = true;
+        }
     }
 
     /// A new Terminal in the Space at `space`, with an empty screen.
@@ -827,6 +921,8 @@ impl Registry {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         if let Some(session) = sessions.find(|s| s.is_of(agent, conversation)) {
             session.open = true;
+            session.terminal = None;
+            session.picks = false;
             session.place = place;
             session.changed = now();
             session.unsaved = true;
@@ -841,6 +937,8 @@ impl Registry {
             directory,
             parent: None,
             open: true,
+            terminal: None,
+            picks: false,
             parent_key: None,
             name: None,
             connection: None,
@@ -1000,4 +1098,10 @@ fn now() -> u64 {
 /// Whether going from `before` to `after` is what the user is to be told of.
 pub fn became_needs_you(before: Status, after: Status) -> bool {
     before != Status::NeedsYou && after == Status::NeedsYou
+}
+
+/// Puts `model` in place of any that `settings` choose. ACP names that setting `model`.
+fn choose_model(settings: &mut ModelDefaults, model: String) {
+    settings.retain(|(id, _)| id != "model");
+    settings.push(("model".to_owned(), model));
 }

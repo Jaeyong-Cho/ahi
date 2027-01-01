@@ -7,7 +7,7 @@ mod common;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::protocol::{PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
-use ahi::screen::{Color, Size, Span};
+use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
 use common::fake;
 
 /// A HOME whose `config.toml` lists the fake Agent, with a notifier that only writes down what it
@@ -2294,6 +2294,161 @@ fn a_window_that_reads_nothing_does_not_multiply_the_screens_of_the_others() {
     assert!(screens < 120, "{screens} screens in a second");
 }
 
+#[test]
+fn a_window_scrolls_back_and_typing_returns_to_the_bottom() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    window.type_in(id, "seq 1 100\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "100"));
+
+    window.client.send(Request::Scroll {
+        terminal: id,
+        lines: 1000,
+    });
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "1"));
+    assert!(
+        window
+            .registry
+            .terminal(id)
+            .unwrap()
+            .screen
+            .cursor
+            .is_none()
+    );
+    // Another window is shown the same.
+    let shown = window.screen(id);
+    assert_eq!(home.window().screen(id), shown);
+
+    window.type_in(id, "\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "100"));
+    assert!(
+        window
+            .registry
+            .terminal(id)
+            .unwrap()
+            .screen
+            .cursor
+            .is_some()
+    );
+}
+
+#[test]
+fn the_text_between_two_cells_is_copied_as_it_was_written() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // A line that wraps once, then one of wide characters, then both scroll out of sight.
+    let long = "x".repeat(100);
+    window.type_in(id, &format!("clear; echo {long}; echo 한글 끝; seq 1 40\r"));
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "40"));
+    window.client.send(Request::Scroll {
+        terminal: id,
+        lines: 1000,
+    });
+    window.until_screen(id, |screen| screen.contains("한글 끝"));
+    let screen = &window.registry.terminal(id).unwrap().screen;
+    let at = |wanted: &str| {
+        let row = screen.rows.iter().position(|row| row.text() == wanted);
+        screen.top + row.unwrap()
+    };
+    let from = Place {
+        line: at(&"x".repeat(80)),
+        col: 0,
+    };
+    // The second column of `글`.
+    let to = Place {
+        line: at("한글 끝"),
+        col: 3,
+    };
+    // Dragged upwards.
+    window.client.send(Request::Copy {
+        terminal: id,
+        from: to,
+        to: from,
+    });
+
+    let copied = loop {
+        if let Change::Copied { text, .. } = window.next() {
+            break text;
+        }
+    };
+
+    assert_eq!(copied, format!("{long}\n한글"));
+}
+
+#[test]
+fn a_place_keeps_its_line_as_the_scrollback_drops_older_ones() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // More than the scrollback keeps.
+    window.type_in(id, "seq 1 12000\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "12000"));
+    let screen = &window.registry.terminal(id).unwrap().screen;
+    let row = screen.rows.iter().position(|row| row.text() == "11990");
+    let line = screen.top + row.unwrap();
+    let (from, to) = (Place { line, col: 0 }, Place { line, col: 4 });
+    let copy = |window: &mut Window| {
+        window.client.send(Request::Copy {
+            terminal: id,
+            from,
+            to,
+        });
+        loop {
+            if let Change::Copied { text, .. } = window.next() {
+                return text;
+            }
+        }
+    };
+
+    window.type_in(id, "seq 20001 20500\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "20500"));
+
+    assert_eq!(copy(&mut window), "11990");
+
+    // Once the line itself is dropped, there is nothing to copy.
+    window.type_in(id, "seq 30001 42000\r");
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "42000"));
+
+    assert_eq!(copy(&mut window), "");
+}
+
+#[test]
+fn a_window_learns_what_the_program_asked_of_its_cursor_mouse_and_paste() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+
+    // Held on, as the shell asks for its own once it has the terminal again.
+    window.type_in(
+        id,
+        "printf '\\033[?1002h\\033[?1006h\\033[?2004h\\033[?1049h\\033[5 q한\\b\\b'; sleep 30\r",
+    );
+
+    let asked = Modes {
+        app_cursor: false,
+        bracketed_paste: true,
+        mouse: Some(Mouse {
+            report: Report::Drags,
+            sgr: true,
+        }),
+        wheel_arrows: true,
+    };
+    // Over the wide character, as a bar.
+    let cursor = |screen: &Screen| {
+        let cursor = screen.cursor?;
+        Some((cursor.col, cursor.cols, cursor.shape))
+    };
+    loop {
+        let screen = &window.registry.terminal(id).unwrap().screen;
+        if screen.modes == asked && cursor(screen) == Some((0, 2, Shape::Bar)) {
+            break;
+        }
+        window.next();
+    }
+}
+
 /// Opens a Session, has it say the id that its Agent knows it by, and closes it.
 fn closed_session(window: &mut Window, home: &Home) -> String {
     let id = window.open_session(home);
@@ -2576,4 +2731,365 @@ fn a_renamed_tab_has_its_name_in_every_window() {
     while named(&window).0.is_some() {
         window.next();
     }
+}
+
+/// What the Agents of the commands play: each step is for a prompt that names what it replies.
+const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes."}]},
+    "status",
+    {"when": ["cwd", ["cwd"]]},
+    {"when": ["model", ["model"]]},
+    {"when": ["session", ["session"]]}]"#;
+
+/// A HOME with the Agents that `claude` and `codex` open, programs of those names that say how
+/// they were run, and shell files that put those first on `PATH`.
+fn home_with_commands(scenario: &str) -> Home {
+    let home = Home::new(scenario);
+    let agent = fake(&home.directory(), scenario);
+    let config: String = ["Claude Code", "Codex"]
+        .map(|name| {
+            format!(
+                "[[agents]]\nname = {name:?}\ncommand = {:?}\nargs = {:?}\n",
+                agent.command, agent.args
+            )
+        })
+        .concat();
+    std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    let own = home.0.path().join("own");
+    std::fs::create_dir(&own).unwrap();
+    for name in ["claude", "codex"] {
+        let program = own.join(name);
+        let script = format!("#!/bin/sh\nprintf 'own {name}'; printf ' [%s]' \"$@\"; echo\n");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let rc = "PS1='$ '\nexport PATH=\"$HOME/own:$PATH\"\n";
+    for file in [".profile", ".bash_profile", ".zshrc"] {
+        std::fs::write(home.0.path().join(file), rc).unwrap();
+    }
+    home
+}
+
+/// The shells of this system that a user's files can be tested for.
+fn shells() -> impl Iterator<Item = &'static str> {
+    ["/bin/sh", "/bin/bash", "/bin/zsh"]
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+}
+
+impl Home {
+    /// A window of a Server whose Terminals run `shell`.
+    fn window_running(&self, shell: &str) -> Window {
+        let mut server = self.command(&["server"]);
+        server.env("SHELL", shell).env_remove("ZDOTDIR");
+        Window::of(client::connect(&self.directory(), &mut server).unwrap())
+    }
+}
+
+impl Window {
+    /// The Session that a command in a Terminal opens.
+    fn opened_by_command(&mut self) -> SessionId {
+        loop {
+            if let Change::SessionOpened { session, yours } = self.next() {
+                assert!(!yours);
+                return session;
+            }
+        }
+    }
+
+    fn tabs(&self) -> Vec<Tab> {
+        self.registry.spaces()[0].tabs()
+    }
+
+    fn close(&mut self, session: SessionId) {
+        self.client.send(Request::Close { session });
+        while self.registry.session(session).is_some() {
+            self.next();
+        }
+    }
+
+    /// Waits for a line that is `line`, then clears the screen.
+    fn until_line(&mut self, terminal: TerminalId, line: &str) {
+        self.until_screen(terminal, |screen| screen.lines().any(|l| l == line));
+        self.type_in(terminal, "clear\r");
+        self.until_screen(terminal, |screen| !screen.lines().any(|l| l == line));
+    }
+}
+
+/// The reply of the only turn of the Session, whose prompt is `prompt`.
+fn answered(window: &mut Window, session: SessionId, prompt: &str) -> String {
+    window.until(session, |s| s.conversation.items().len() >= 2 && done(s));
+    let items = window.items(session);
+    assert_eq!(items[items.len() - 2], user(prompt));
+    replied(&items[items.len() - 2..]).to_owned()
+}
+
+#[test]
+fn a_command_takes_the_tab_of_its_terminal_until_its_session_closes() {
+    for shell in shells() {
+        let home = home_with_commands(COMMANDS);
+        let mut window = home.window_running(shell);
+        let terminal = window.open_terminal(&home);
+        window.type_in(
+            terminal,
+            "mkdir sub && cd sub && claude cwd; echo back=$?\r",
+        );
+
+        let session = window.opened_by_command();
+
+        let directory = home.0.path().join("sub");
+        assert_eq!(
+            answered(&mut window, session, "cwd"),
+            directory.to_str().unwrap()
+        );
+        assert_eq!(window.session(session).agent, "Claude Code");
+        assert_eq!(window.registry.spaces().len(), 1);
+        assert_eq!(window.tabs(), [Tab::Session(session)], "{shell}");
+        // One that attaches later sees the same.
+        assert_eq!(
+            home.window().registry.spaces()[0].tabs(),
+            [Tab::Session(session)]
+        );
+
+        window.close(session);
+
+        assert_eq!(window.tabs(), [Tab::Terminal(terminal)]);
+        window.until_line(terminal, "back=0");
+        home.stop();
+    }
+}
+
+/// Types `command` in a new Terminal of `window`, and returns the Terminal and the Session that
+/// opens.
+fn typed(window: &mut Window, home: &Home, command: &str) -> (TerminalId, SessionId) {
+    let terminal = window.open_terminal(home);
+    window.type_in(terminal, &format!("{command}\r"));
+    (terminal, window.opened_by_command())
+}
+
+#[test]
+fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+
+    for (command, agent, model) in [
+        ("claude model", "Claude Code", "a"),
+        ("claude --model b model", "Claude Code", "b"),
+        ("claude model --model=b", "Claude Code", "b"),
+        ("codex model", "Codex", "a"),
+        ("codex -m b model", "Codex", "b"),
+        ("codex --model=b model", "Codex", "b"),
+    ] {
+        let (_, session) = typed(&mut window, &home, command);
+        assert_eq!(answered(&mut window, session, "model"), model, "{command}");
+        assert_eq!(window.session(session).agent, agent, "{command}");
+        window.close(session);
+    }
+
+    // With nothing, it waits for its first prompt.
+    let (_, session) = typed(&mut window, &home, "claude");
+    assert_eq!(window.items(session), []);
+    assert!(!window.session(session).picks);
+}
+
+#[test]
+fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let (_, session) = typed(&mut window, &home, "claude session");
+    let acp = answered(&mut window, session, "session");
+    window.close(session);
+
+    // One that ahi has goes on in the session it had.
+    for command in [
+        format!("claude --resume {acp}"),
+        format!("claude --resume={acp}"),
+        format!("claude -r {acp}"),
+        "claude --continue".into(),
+        "claude -c".into(),
+    ] {
+        let (terminal, session) = typed(&mut window, &home, &command);
+        assert_eq!(window.items(session)[0], user("session"), "{command}");
+        assert_eq!(window.tabs().last(), Some(&Tab::Session(session)));
+        assert_eq!(replied(&turn(&mut window, session, "session")), acp);
+        window.close(session);
+        assert_eq!(window.tabs().last(), Some(&Tab::Terminal(terminal)));
+    }
+
+    // One made outside comes with its history, and then takes the prompt.
+    for command in [
+        "claude --resume outside-1 session",
+        "codex resume outside-2 session",
+    ] {
+        let (_, session) = typed(&mut window, &home, command);
+        window.until(session, |s| s.conversation.items().len() == 4 && done(s));
+        let history = [user("Earlier"), reply("Yes.", true), user("session")];
+        assert_eq!(window.items(session)[..3], history, "{command}");
+        window.close(session);
+    }
+    let (_, session) = typed(&mut window, &home, "codex resume --last");
+    assert_eq!(window.items(session)[0], user("Earlier"));
+    assert_eq!(window.session(session).agent, "Codex");
+}
+
+#[test]
+fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let (_, session) = typed(&mut window, &home, "claude session");
+    answered(&mut window, session, "session");
+    window.close(session);
+
+    for command in ["claude --resume", "claude -r", "codex resume"] {
+        let (_, session) = typed(&mut window, &home, command);
+        assert!(window.session(session).picks, "{command}");
+        assert_eq!(window.items(session), []);
+        window.close(session);
+    }
+}
+
+#[test]
+fn a_command_says_why_it_cannot_continue_or_resume() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+
+    window.type_in(terminal, "claude -c; echo status=$?\r");
+    window.until_line(terminal, "status=1");
+
+    window.type_in(terminal, "claude session\r");
+    let session = window.opened_by_command();
+    let acp = answered(&mut window, session, "session");
+    let other = window.open_terminal(&home);
+    window.type_in(other, &format!("claude --resume {acp}; echo status=$?\r"));
+    window.until_screen(other, |screen| screen.contains("status=1"));
+    assert_eq!(window.sessions().count(), 1);
+}
+
+#[test]
+fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
+    for shell in shells() {
+        let home = home_with_commands(COMMANDS);
+        let mut window = home.window_running(shell);
+        let terminal = window.open_terminal(&home);
+
+        for (command, printed) in [
+            ("claude mcp list", "own claude [mcp] [list]"),
+            ("claude update", "own claude [update]"),
+            ("claude -p 'count them'", "own claude [-p] [count them]"),
+            ("claude --version", "own claude [--version]"),
+            (
+                "claude --dangerously-skip-permissions hi",
+                "own claude [--dangerously-skip-permissions] [hi]",
+            ),
+            ("claude one two", "own claude [one] [two]"),
+            ("claude -c -r x", "own claude [-c] [-r] [x]"),
+            ("claude --model", "own claude [--model]"),
+            ("claude ''", "own claude []"),
+            ("codex exec hi", "own codex [exec] [hi]"),
+            ("codex resume --all", "own codex [resume] [--all]"),
+            ("echo x | claude hi", "own claude [hi]"),
+            ("claude hi | cat", "own claude [hi]"),
+        ] {
+            window.type_in(terminal, &format!("{command}\r"));
+            window.until_line(terminal, printed);
+        }
+        assert_eq!(window.sessions().count(), 0, "{shell}");
+        home.stop();
+    }
+}
+
+#[test]
+fn an_agent_that_config_toml_does_not_list_leaves_its_command_alone() {
+    let home = home_with_commands(COMMANDS);
+    // Only the Agent named `Fake`.
+    home.play(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+
+    window.type_in(terminal, "claude hi\r");
+
+    window.until_line(terminal, "own claude [hi]");
+}
+
+#[test]
+fn a_command_that_is_ended_closes_its_session() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "claude &\r");
+    let session = window.opened_by_command();
+
+    window.type_in(terminal, "kill %1\r");
+    while window.registry.session(session).is_some() {
+        window.next();
+    }
+
+    assert_eq!(window.tabs(), [Tab::Terminal(terminal)]);
+}
+
+#[test]
+fn a_shell_that_ends_takes_the_session_of_its_terminal_with_it() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "echo pid=$$; claude\r");
+    let session = window.opened_by_command();
+    window.until_screen(terminal, |screen| {
+        screen.contains("\npid=") || screen.starts_with("pid=")
+    });
+    let screen = window.screen(terminal);
+    let pid = screen.lines().find_map(|line| line.strip_prefix("pid="));
+
+    Command::new("kill")
+        .args(["-9", pid.unwrap()])
+        .status()
+        .unwrap();
+
+    while window.registry.terminal(terminal).is_some() || window.registry.session(session).is_some()
+    {
+        window.next();
+    }
+    assert_eq!(window.tabs(), []);
+}
+
+#[test]
+fn closing_a_space_ends_a_session_of_a_command_and_the_shell_below_it() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    let pid = shell_pid(&mut window, terminal);
+    window.type_in(terminal, "claude\r");
+    let session = window.opened_by_command();
+
+    window.client.send(Request::CloseSpace {
+        directory: home.0.path().into(),
+    });
+
+    while window.registry.terminal(terminal).is_some() || window.registry.session(session).is_some()
+    {
+        window.next();
+    }
+    assert_eq!(window.tabs(), []);
+    for _ in 0..500 {
+        if !is_running(&pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!is_running(&pid), "{pid} is running");
+}
+
+#[test]
+fn resume_in_the_session_of_a_command_keeps_the_place_of_its_terminal() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "claude; echo back\r");
+    let current = window.opened_by_command();
+
+    let resumed = resume_in_place(&mut window, current, "outside-1");
+
+    assert_eq!(window.tabs(), [Tab::Session(resumed)]);
+    window.close(resumed);
+    window.until_line(terminal, "back");
 }

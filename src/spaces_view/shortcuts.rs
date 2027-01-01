@@ -324,8 +324,9 @@ impl SpacesView {
 
     fn pick(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
-        // It may have closed while it was listed.
-        if self.registry.read(cx).space_holding(tab).is_some() {
+        // It may have closed, or a Session taken its place, while it was listed.
+        let space = self.registry.read(cx).space_holding(tab);
+        if space.is_some_and(|space| space.tabs().contains(&tab)) {
             self.select(tab, window, cx);
         }
     }

@@ -385,9 +385,10 @@ impl SpacesView {
     fn any_tab(&self, cx: &App) -> Option<Tab> {
         let registry = self.registry.read(cx);
         let session = registry.latest().map(Tab::Session);
+        // A Terminal that a Session takes the place of is no tab.
         session.or_else(|| {
-            let mut terminals = registry.spaces().iter().flat_map(|s| &s.terminals);
-            terminals.next_back().map(|t| Tab::Terminal(t.id))
+            let mut spaces = registry.spaces().iter().rev();
+            spaces.find_map(|space| space.tabs().pop())
         })
     }
 
@@ -408,10 +409,14 @@ impl SpacesView {
                     .update(cx, |path, cx| path.set_value("", window, cx));
                 self.add_space(directory, window, cx)
             }
-            Change::SessionOpened {
-                session,
-                yours: true,
-            } => self.select(Tab::Session(session), window, cx),
+            Change::SessionOpened { session, yours } => {
+                // A command in the Terminal in front of the user opens one in its place.
+                let opened = self.registry.read(cx).session(session);
+                let terminal = opened.and_then(|s| s.terminal).map(Tab::Terminal);
+                if yours || terminal.is_some_and(|tab| self.selected == Some(tab)) {
+                    self.select(Tab::Session(session), window, cx);
+                }
+            }
             Change::TerminalOpened {
                 terminal,
                 yours: true,
@@ -434,6 +439,11 @@ impl SpacesView {
                     if let Some(next) = beside.or_else(|| self.any_tab(cx)) {
                         self.select(next, window, cx);
                     }
+                }
+            }
+            Change::Copied { terminal, text } => {
+                if let Some(view) = self.terminals.get(&terminal) {
+                    view.update(cx, |view, _| view.copied(text));
                 }
             }
             Change::Conversations {
@@ -546,13 +556,14 @@ impl SpacesView {
     /// The tabs of `space`, by what they are called.
     fn labelled_tabs(&self, space: &Space, cx: &App) -> Vec<(SharedString, Tab)> {
         let registry = self.registry.read(cx);
-        let mut terminals = 0;
         let labelled = space.tabs().into_iter().map(|tab| {
             let label = match tab {
                 Tab::Terminal(id) => {
-                    terminals += 1;
+                    // Counted with those that a Session takes the place of, to keep its name.
+                    let at = space.terminals.iter().position(|t| t.id == id);
+                    let number = at.map_or(0, |at| at + 1);
                     let name = registry.terminal(id).and_then(|t| t.name.clone());
-                    name.unwrap_or_else(|| format!("{} {terminals}", tr("Terminal", "터미널")))
+                    name.unwrap_or_else(|| format!("{} {number}", tr("Terminal", "터미널")))
                 }
                 Tab::Session(id) => registry.session(id).map(shown_title).unwrap_or_default(),
             };
