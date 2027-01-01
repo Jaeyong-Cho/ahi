@@ -3446,10 +3446,9 @@ fn two_spaces_of_a_directory_keep_their_tabs_and_order_over_a_restart() {
     assert_eq!(tab_names(&home.window()), expected);
 }
 
-/// What ahi stored while a directory was one Space.
-#[test]
-fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
-    let home = Home::new("[]");
+/// What ahi stored while a directory was one Space: a shell named `build` and an open
+/// conversation in `one`, a shell named `logs` in `two`, and a closed conversation in `one`.
+fn stored_without_space_ids(home: &Home) -> (PathBuf, PathBuf) {
     let (one, two) = (home.0.path().join("one"), home.0.path().join("two"));
     std::fs::create_dir(&one).unwrap();
     std::fs::create_dir(&two).unwrap();
@@ -3480,6 +3479,13 @@ fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
             serde_json::json!({"user": title}),
         );
     }
+    (one, two)
+}
+
+#[test]
+fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
+    let home = Home::new("[]");
+    let (one, two) = stored_without_space_ids(&home);
 
     // Again from what the first run stored, with ids.
     for run in ["first", "second"] {
@@ -3497,6 +3503,36 @@ fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
         assert_eq!(past, ["closed"], "{run}");
         home.stop();
     }
+}
+
+#[test]
+fn conversations_stored_without_space_ids_stay_in_their_space_when_it_moves() {
+    let home = Home::new("[]");
+    let (one, _) = stored_without_space_ids(&home);
+    let sub = one.join("sub");
+    let mut window = home.window();
+    let space = &window.registry.spaces()[0];
+    let (id, build) = (space.id, space.terminals[0].id);
+    window.until_prompt(build);
+    window.type_in(build, "mkdir sub && cd sub && echo moved\r");
+    while window.registry.space(id).unwrap().directory.file_name() != sub.file_name() {
+        window.next();
+    }
+    home.stop();
+
+    let mut window = home.window();
+
+    let [moved, _] = window.registry.spaces() else {
+        let spaces = window.registry.spaces().iter();
+        let spaces: Vec<_> = spaces.map(|s| &s.directory).collect();
+        panic!("not the two Spaces that there were: {spaces:?}")
+    };
+    assert_eq!(moved.id, id);
+    assert_eq!(tab_names(&window)[0].1, ["build", "open"]);
+    let session = window.registry.latest().unwrap();
+    let past = conversations(&mut window, session);
+    let past: Vec<_> = past.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(past, ["closed"]);
 }
 
 #[test]

@@ -10,7 +10,7 @@ record.
 ## Terminals
 
 On macOS and Linux, Add Space opens a new Space with your shell in your home directory, without
-asking for a folder: `cd` to where you work. Running `ahi` in a project directory opens the Space of
+asking for a folder: `cd` to where you work. Running `ahi` in a directory opens the Space of
 that directory. The `+` of a Space opens another terminal. The terminals and conversations of a
 Space are tabs. A new tab, also one of an Agent from the `+` menu, starts where the tab that you last
 had in front in that Space now is. A shell goes on while the window is closed, until it exits, which

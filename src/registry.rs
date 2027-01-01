@@ -274,31 +274,39 @@ impl Space {
         name.to_string_lossy().into_owned()
     }
 
-    /// Where the Agent of its first tab works, or the shell of that now is.
-    fn first_directory(&self) -> Option<&Path> {
-        match *self.tabs().first()? {
-            Tab::Terminal(id) => {
-                let terminal = self.terminals.iter().find(|t| t.id == id);
-                terminal.map(|terminal| terminal.directory.as_path())
-            }
-            Tab::Session(id) => {
-                let session = self.sessions.iter().find(|s| s.id == id);
-                session.map(|session| session.directory.as_path())
-            }
+    /// Where the tab is: where the Agent of its Session works, or its shell was last seen.
+    pub(crate) fn directory_of(&self, tab: Tab) -> Option<&Path> {
+        let session = match tab {
+            Tab::Session(id) => self.sessions.iter().find(|s| s.id == id),
+            Tab::Terminal(id) => self.cover(id),
+        };
+        if let Some(session) = session {
+            return Some(&session.directory);
         }
+        let mut terminals = self.terminals.iter();
+        let terminal = terminals.find(|t| Tab::Terminal(t.id) == tab);
+        terminal.map(|terminal| terminal.directory.as_path())
     }
 
     /// Its Terminals and its Sessions of no Parent that is there, in the order of their places:
     /// the oldest first, but a resumed one where the Session that it took over from was.
     pub fn tabs(&self) -> Vec<Tab> {
-        let roots = self.tree().into_iter().filter(|(depth, _)| *depth == 0);
-        let sessions = roots.filter(|(_, session)| session.open);
-        let sessions = sessions.map(|(_, session)| Tab::Session(session.id));
-        let shown = self.terminals.iter().filter(|t| self.cover(t.id).is_none());
-        let terminals = shown.map(|t| Tab::Terminal(t.id));
-        let mut tabs: Vec<Tab> = sessions.chain(terminals).collect();
+        let mut tabs: Vec<Tab> = self.unordered_tabs().collect();
         tabs.sort_by_key(|&tab| self.place(tab));
         tabs
+    }
+
+    fn unordered_tabs(&self) -> impl Iterator<Item = Tab> {
+        let sessions = self.sessions.iter();
+        let sessions = sessions.filter(|session| session.open && self.is_root(session));
+        let sessions = sessions.map(|session| Tab::Session(session.id));
+        let shown = self.terminals.iter().filter(|t| self.cover(t.id).is_none());
+        sessions.chain(shown.map(|t| Tab::Terminal(t.id)))
+    }
+
+    /// Whether the Session is no Child. One whose Parent is lost stands on its own.
+    fn is_root(&self, session: &Session) -> bool {
+        !self.sessions.iter().any(|s| Some(s.id) == session.parent)
     }
 
     /// The open Session that takes the tab of the Terminal.
@@ -337,12 +345,7 @@ impl Space {
     /// The Sessions, each followed by its Children, and by how many Parents each is under.
     pub fn tree(&self) -> Vec<(usize, &Session)> {
         let mut tree = Vec::with_capacity(self.sessions.len());
-        // One whose Parent is lost stands on its own.
-        let is_root = |session: &&Session| {
-            let parent = session.parent;
-            !self.sessions.iter().any(|s| Some(s.id) == parent)
-        };
-        for root in self.sessions.iter().filter(is_root) {
+        for root in self.sessions.iter().filter(|s| self.is_root(s)) {
             self.branch(root, 0, &mut tree);
         }
         tree
@@ -431,6 +434,8 @@ impl Registry {
             let directory = record
                 .working_directory
                 .unwrap_or_else(|| record.directory.clone());
+            // One stored without is to be written with it, before the Space can move.
+            let unsaved = record.space.is_none();
             let space = registry.restore_space(record.space, record.directory);
             registry.opened += 1;
             let id = SessionId(registry.opened);
@@ -450,6 +455,7 @@ impl Registry {
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
+                unsaved,
                 ..Session::new(id, record.agent, directory)
             });
         }
@@ -864,7 +870,7 @@ impl Registry {
 
     /// The oldest open Space that is now in `directory`, else a new one. One whose tabs were all
     /// closed is not open.
-    pub fn add_space(&mut self, directory: PathBuf) -> SpaceId {
+    pub fn find_or_add_space(&mut self, directory: PathBuf) -> SpaceId {
         let mut spaces = self.spaces.iter();
         let open = spaces.find(|s| {
             (s.awaits_tab || !s.tabs().is_empty()) && same_directory(&s.directory, &directory)
@@ -889,7 +895,8 @@ impl Registry {
     pub(crate) fn follow_first_tabs(&mut self) -> Vec<SpaceId> {
         let mut moved = Vec::new();
         for space in &mut self.spaces {
-            let Some(first) = space.first_directory() else {
+            let first = space.unordered_tabs().min_by_key(|&tab| space.place(tab));
+            let Some(first) = first.and_then(|tab| space.directory_of(tab)) else {
                 continue;
             };
             let first = (first != space.directory).then(|| first.to_owned());

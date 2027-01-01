@@ -7,7 +7,6 @@ mod shortcuts;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 
@@ -262,7 +261,7 @@ impl SpacesView {
                 if directory.parent().is_some()
                     && dirs::home_dir().as_ref() != Some(&directory) =>
             {
-                self.add_space(directory)
+                self.send(Request::AddSpace { directory })
             }
             Some(Err(error)) => self.problems.push(error.to_string()),
             _ => {
@@ -387,11 +386,6 @@ impl SpacesView {
         let request = move || closing.request();
         let requests = self.requests.clone();
         confirm_end(title, lost, ok, request, requests, window, cx);
-    }
-
-    /// Has the Server add a Space of `directory`, which [`Self::show_space`] then shows.
-    fn add_space(&self, directory: PathBuf) {
-        self.send(Request::AddSpace { directory });
     }
 
     /// Shows the last tab of the Space, which is given a Terminal unless it has one. Where there
@@ -522,7 +516,7 @@ impl SpacesView {
             let _ = this.update_in(cx, |this, _, cx| match chosen {
                 Ok(Ok(Some(paths))) => {
                     if let Some(directory) = paths.into_iter().next() {
-                        this.add_space(directory);
+                        this.send(Request::AddSpace { directory });
                     }
                 }
                 Ok(Err(error)) => {
@@ -769,7 +763,7 @@ impl SpacesView {
     /// The Space at `index`, which shows [`Space::shown_tab`] of it when clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space.name().into();
-        let latest = space.shown_tab();
+        let shown = space.shown_tab();
         let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
             .gap_1()
@@ -783,7 +777,7 @@ impl SpacesView {
                         .accessibility_label(name.clone())
                         .child(div().w_full().truncate().child(name.clone()))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(tab) = latest {
+                            if let Some(tab) = shown {
                                 this.select(tab, window, cx);
                             }
                         })),
