@@ -1,5 +1,6 @@
 //! A Session on screen: its conversation and the composer under it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -111,6 +112,8 @@ impl SessionView {
         requests: Sender<Request>,
         // Of the Space, when it is on this computer.
         directory: Option<PathBuf>,
+        // Of the window, as `Interrupt` takes it.
+        c_down: Rc<Cell<bool>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -140,7 +143,7 @@ impl SessionView {
             refocus: false,
             waiting: None,
             notice: None,
-            interrupt: Interrupt::default(),
+            interrupt: Interrupt::new(c_down),
             closing_hint: None,
             read_only_focus: cx.focus_handle(),
             composer,
@@ -1096,12 +1099,6 @@ impl Render for SessionView {
                 this.track_focus(&self.read_only_focus)
             })
             .on_key_down(cx.listener(Self::ctrl_c))
-            // Whatever the modifiers: Ctrl may come up first.
-            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                if event.keystroke.key == "c" {
-                    this.interrupt.release();
-                }
-            }))
             .capture_action(
                 cx.listener(|this, _: &IndentInline, window, cx| this.focus_permission(window, cx)),
             )

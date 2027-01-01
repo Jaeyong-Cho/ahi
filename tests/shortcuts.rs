@@ -1,5 +1,7 @@
 //! What the chords and the `Ctrl+A` prefix of the window ask for.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ahi::keys::Key;
@@ -261,11 +263,18 @@ fn a_ctrl_c_held_on_linux_counts_once_until_the_key_is_released() {
         linux: true,
         ..idle()
     };
-    let (mut interrupt, now) = (Interrupt::default(), Instant::now());
-    assert_eq!(interrupt.press(linux, now), Interrupted::Hint);
-    assert_eq!(interrupt.press(linux, now), Interrupted::Ignore);
-    interrupt.release();
-    assert_eq!(interrupt.press(linux, now), Interrupted::Close);
+    // A Session view each, on the one keyboard.
+    let down = Rc::<Cell<bool>>::default();
+    let (mut closed, mut next) = (Interrupt::new(down.clone()), Interrupt::new(down.clone()));
+    let now = Instant::now();
+    assert_eq!(closed.press(linux, now), Interrupted::Hint);
+    assert_eq!(closed.press(linux, now), Interrupted::Ignore);
+    assert_eq!(next.press(linux, now), Interrupted::Ignore);
+    down.set(false);
+    // The armed press stays with its own Session.
+    assert_eq!(next.press(linux, now), Interrupted::Hint);
+    down.set(false);
+    assert_eq!(closed.press(linux, now), Interrupted::Close);
 }
 
 #[test]

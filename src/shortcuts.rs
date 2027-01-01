@@ -1,6 +1,8 @@
 //! The chords and the `Ctrl+A` prefix that work on the tabs and the Spaces of a window, wherever
 //! its focus is, and what `Ctrl+C` does in a Session. Independent of GPUI.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::keys::Key;
@@ -184,25 +186,26 @@ pub enum Interrupted {
 pub struct Interrupt {
     /// When the first closing press was.
     first: Option<Instant>,
-    /// `c` is down since a press on Linux.
-    down: bool,
+    /// `c` is down since a press on Linux. One for all the Sessions of a window: a held key goes
+    /// on into the Session that a close shows next.
+    down: Rc<Cell<bool>>,
 }
 
 impl Interrupt {
+    /// Who hears the release of `c` clears `down`.
+    pub fn new(down: Rc<Cell<bool>>) -> Self {
+        Self { first: None, down }
+    }
+
     pub fn disarm(&mut self) {
         self.first = None;
     }
 
-    /// The `c` key came up.
-    pub fn release(&mut self) {
-        self.down = false;
-    }
-
     pub fn press(&mut self, key: CtrlC, now: Instant) -> Interrupted {
-        if key.held || self.down {
+        if key.held || self.down.get() {
             return Interrupted::Ignore;
         }
-        self.down = key.linux;
+        self.down.set(key.linux);
         if key.selection && !key.mac {
             return Interrupted::Copy;
         }
