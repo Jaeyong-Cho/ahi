@@ -52,6 +52,9 @@ pub struct Record {
     /// The model settings its Agent is to hold when it is reopened, as ids and values.
     #[serde(default)]
     pub settings: Vec<(String, String)>,
+    /// The Role it was started with, which it is given again when reopened.
+    #[serde(default)]
+    pub role: Option<String>,
     pub title: Option<String>,
     /// The last one. A restored Session has no turn open, whatever it says.
     pub status: Status,

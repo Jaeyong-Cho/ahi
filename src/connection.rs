@@ -13,14 +13,15 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
     ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionKind,
     PromptRequest, QuotaPool, QuotaStatusRequest, QuotaStatusUpdateNotification,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory as Category, SessionConfigOptionValue,
-    SessionConfigOptionsCapabilities, SessionConfigSelectOptions, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, StopReason, SystemPrompt, TokenUsageCapabilities,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
+    SessionConfigOptionsCapabilities, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+    SystemPrompt, TokenUsageCapabilities, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcRequest, Responder, V1,
@@ -37,7 +38,7 @@ use crate::conversation::{
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
 use crate::mcp;
-use crate::protocol::{Letter, Split};
+use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::store::{AcpSession, ModelDefaults};
 
@@ -50,6 +51,28 @@ const LIST_WAIT: Duration = Duration::from_secs(5);
 /// The name by which `codex-acp` says what it is. It does not give its model the instructions of
 /// an MCP server that has no tools, as that of ahi is.
 const CODEX: &str = "@agentclientprotocol/codex-acp";
+
+/// The name by which `claude-agent-acp` says what it is.
+const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
+
+/// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi start`, which the
+/// user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Not where
+/// it cannot run that command.
+fn child_sessions_only(name: Option<&str>) -> Option<Meta> {
+    (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
+        let options = serde_json::json!({
+            "disallowedTools": ["Agent", "Workflow"],
+            "settings": {"autoMode": {"allow": ["$defaults",
+                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                 this Session in ahi, which shows them every Child Session, to read and type into."
+            ]}},
+        });
+        Meta::from_iter([(
+            "claudeCode".into(),
+            serde_json::json!({ "options": options }),
+        )])
+    })
+}
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +101,12 @@ pub enum Event {
     },
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
+    /// What was asked for of the settings of a session with a Role, as it starts or later. The Role
+    /// says the rest, so only these and what changes later are stored.
+    Asked(ModelDefaults),
+    /// Whether the new session holds the [`Choices`] it was started with, or why it cannot. For the
+    /// Server alone, which prompts it only if it does.
+    ChoicesChecked(Result<(), String>),
     /// The Agent went through every apply asked for before `client` asked to clear its Agent
     /// Model Defaults. For the Server alone.
     ClearRequested {
@@ -218,14 +247,7 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 || matches!(&*o.id.0, "reasoning_effort" | "effort" | "thought_level");
             let (current, choices, toggle) = match o.kind {
                 SessionConfigKind::Select(select) => {
-                    let values = match select.options {
-                        SessionConfigSelectOptions::Ungrouped(v) => v,
-                        SessionConfigSelectOptions::Grouped(groups) => {
-                            groups.into_iter().flat_map(|g| g.options).collect()
-                        }
-                        _ => return None,
-                    };
-                    let choices = values
+                    let choices = select_values(select.options)
                         .into_iter()
                         .map(|v| (v.value.to_string(), v.name))
                         .collect();
@@ -253,6 +275,29 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
         .collect()
 }
 
+/// The id of the setting by which `claude-agent-acp` takes a Role. It is no model setting.
+const ROLE: &str = "agent";
+
+fn select_values(options: SessionConfigSelectOptions) -> Vec<SessionConfigSelectOption> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(values) => values,
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.into_iter().flat_map(|g| g.options).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The Roles that `options` offers. None when it offers no such setting.
+fn roles(options: &[SessionConfigOption]) -> Vec<String> {
+    let setting = options.iter().find(|o| &*o.id.0 == ROLE);
+    let Some(SessionConfigKind::Select(select)) = setting.map(|o| &o.kind) else {
+        return Vec::new();
+    };
+    let values = select_values(select.options.clone()).into_iter();
+    values.map(|v| v.value.to_string()).collect()
+}
+
 /// The settings as their ids and current values, which is how they are stored.
 pub(crate) fn values(settings: &[Setting]) -> ModelDefaults {
     let pairs = settings.iter().map(|s| (s.id.clone(), s.current.clone()));
@@ -270,6 +315,7 @@ struct Offered {
 struct Offer {
     /// `None` until the Agent offers any.
     settings: Option<Vec<Setting>>,
+    roles: Vec<String>,
     /// Every setting and choice ever offered, to name one that is gone.
     seen: Vec<Setting>,
     /// Whether the session still starts, and so nothing is told of it.
@@ -280,6 +326,7 @@ impl Offered {
     fn new(events: Sender<Event>) -> Self {
         let offer = Offer {
             settings: None,
+            roles: Vec::new(),
             seen: Vec::new(),
             held: true,
         };
@@ -294,8 +341,14 @@ impl Offered {
         offer.settings.clone().unwrap_or_default()
     }
 
+    fn roles(&self) -> Vec<String> {
+        let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.roles.clone()
+    }
+
     fn set(&self, options: Vec<SessionConfigOption>) {
         let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.roles = roles(&options);
         let settings = model_settings(options);
         for setting in &settings {
             match offer.seen.iter_mut().find(|s| s.id == setting.id) {
@@ -382,6 +435,16 @@ async fn select(
     } else {
         SessionConfigOptionValue::value_id(value.to_owned())
     };
+    set_option(connection, session, offered, id, value).await
+}
+
+async fn set_option(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    id: &str,
+    value: SessionConfigOptionValue,
+) -> Result<(), Error> {
     let request = SetSessionConfigOptionRequest::new(session.clone(), id.to_owned(), value);
     let offered = offered.clone();
     in_order(connection, request, move |response| {
@@ -391,25 +454,51 @@ async fn select(
     Ok(())
 }
 
+/// Gives the session `role`, and says why it cannot have it, if it cannot.
+async fn apply_role(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    role: &str,
+) -> Result<Result<(), String>, Error> {
+    let roles = offered.roles();
+    if roles.is_empty() {
+        return Ok(Err(none_offered("Role")));
+    }
+    if !roles.iter().any(|offered| offered == role) {
+        return Ok(Err(not_available("Role", role, &roles)));
+    }
+    let value = SessionConfigOptionValue::value_id(role.to_owned());
+    match set_option(connection, session, offered, ROLE, value).await {
+        Ok(()) => Ok(Ok(())),
+        Err(error) if is_incoming_transport_closed(&error) => Err(error),
+        Err(error) => Ok(Err(describe(&error))),
+    }
+}
+
 /// Brings the session to the `wanted` settings, and returns those it does not hold in the end. One
 /// setting can reset another, or offer what it lacked, so it goes on until nothing changes.
+///
+/// With a Role, each is asked for even if the Agent says it holds it: it does not say what the
+/// Role set.
 async fn apply_settings(
     connection: &ConnectionTo<Peer>,
     session: &SessionId,
     offered: &Offered,
     mut wanted: ModelDefaults,
+    has_role: bool,
 ) -> Result<Vec<String>, Error> {
     let first = offered.get();
     wanted.sort_by_key(|(id, _)| !first.iter().any(|s| &s.id == id && s.model));
     let mut reasons = HashMap::new();
-    for _ in 0..=wanted.len() {
+    for round in 0..=wanted.len() {
         let before = offered.get();
         for (id, value) in &wanted {
-            if offered
+            let held = offered
                 .get()
                 .iter()
-                .any(|s| &s.id == id && &s.current == value)
-            {
+                .any(|s| &s.id == id && &s.current == value);
+            if held && !(has_role && round == 0) {
                 continue;
             }
             match select(connection, session, offered, id, value).await {
@@ -445,6 +534,119 @@ async fn apply_settings(
         .collect())
 }
 
+/// A Role that a reopened session cannot have, as a failed Agent Model Default is told.
+fn role_failure(role: &str, why: &str) -> String {
+    format!("{ROLE} = {role}. {why}")
+}
+
+fn none_offered(name: &str) -> String {
+    tr(
+        format!("This Agent offers no {name} to choose."),
+        format!("이 Agent는 선택할 {name}을(를) 제공하지 않습니다."),
+    )
+}
+
+fn not_available(name: &str, value: &str, values: &[String]) -> String {
+    let values = values.join(", ");
+    tr(
+        format!("The {name} `{value}` is not available. Available: {values}"),
+        format!("{name} `{value}`은(는) 사용할 수 없습니다. 가능한 값: {values}"),
+    )
+}
+
+/// Puts `value` of the setting that `picks` in `wanted`, in place of any it had, if the Agent
+/// offers it at this moment. `name` is what the user calls that setting.
+fn choose(
+    offered: &[Setting],
+    name: &str,
+    picks: fn(&Setting) -> bool,
+    value: &str,
+    wanted: &mut ModelDefaults,
+) -> Result<(String, String), String> {
+    let Some(setting) = offered.iter().find(|s| picks(s)) else {
+        return Err(none_offered(name));
+    };
+    if !setting.choices.iter().any(|(v, _)| v == value) {
+        let values: Vec<String> = setting.choices.iter().map(|(v, _)| v.clone()).collect();
+        return Err(not_available(name, value, &values));
+    }
+    let chosen = (setting.id.clone(), value.to_owned());
+    wanted.retain(|(id, _)| id != &chosen.0);
+    wanted.push(chosen.clone());
+    Ok(chosen)
+}
+
+/// [`apply_settings`] with `choices` in place of what `wanted` has of the same settings. Returns
+/// the failures of that, and why the session does not hold the choices, if it does not.
+async fn apply_choices(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    mut wanted: ModelDefaults,
+    choices: &Choices,
+) -> Result<(Vec<String>, Result<(), String>), Error> {
+    let mut chosen = Vec::new();
+    // First, so that the settings after it win over those of the Role.
+    let mut role_refused = None;
+    if let Some(role) = &choices.role
+        && let Err(why) = apply_role(connection, session, offered, role).await?
+    {
+        if choices.model.is_some() || choices.effort.is_some() {
+            return Ok((Vec::new(), Err(why)));
+        }
+        // A reopened Role Child comes here, and is still to have its other settings.
+        role_refused = Some((role_failure(role, &why), why));
+    }
+    if let Some(value) = &choices.model {
+        let name = tr("model", "모델");
+        match choose(&offered.get(), name, |s| s.model, value, &mut wanted) {
+            Ok(choice) => chosen.push(choice),
+            Err(why) => return Ok((Vec::new(), Err(why))),
+        }
+    }
+    if let Some(value) = &choices.effort {
+        // What the Agent offers of effort depends on the model, so that one is selected first.
+        let settings = offered.get();
+        let model = settings.iter().find(|s| s.model);
+        let change = model.and_then(|model| {
+            wanted
+                .iter()
+                .find(|(id, to)| id == &model.id && to != &model.current)
+        });
+        if let Some((id, to)) = change {
+            match select(connection, session, offered, id, to).await {
+                Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                Err(error) if choices.model.is_some() => {
+                    return Ok((Vec::new(), Err(describe(&error))));
+                }
+                // A default, which `apply_settings` reports.
+                _ => {}
+            }
+        }
+        let name = tr("effort", "추론 강도");
+        match choose(&offered.get(), name, |s| s.effort, value, &mut wanted) {
+            Ok(choice) => chosen.push(choice),
+            Err(why) => return Ok((Vec::new(), Err(why))),
+        }
+    }
+    let has_role = choices.role.is_some();
+    if has_role {
+        let _ = offered.events.try_send(Event::Asked(wanted.clone()));
+    }
+    let mut failures = apply_settings(connection, session, offered, wanted, has_role).await?;
+    if let Some((failure, why)) = role_refused {
+        failures.insert(0, failure);
+        return Ok((failures, Err(why)));
+    }
+    let held = values(&offered.get());
+    let checked = if chosen.iter().all(|choice| held.contains(choice)) {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    };
+    Ok((failures, checked))
+}
+
 fn quota(pools: Vec<QuotaPool>) -> Event {
     Event::Quota(
         pools
@@ -474,8 +676,9 @@ enum Operation {
 
 /// How the ACP session comes to be, and the model settings to bring it to.
 enum Startup {
-    New(ModelDefaults),
-    Resume(String, ModelDefaults),
+    New(ModelDefaults, Choices),
+    /// With the Role it had.
+    Resume(String, ModelDefaults, Option<String>),
 }
 
 /// The ends that the thread of a Connection holds.
@@ -568,27 +771,29 @@ impl Drop for Connection {
 }
 
 /// Starts `agent` with a new ACP session in `directory`, for the Session that `id` names. A
-/// failure to start is an event too.
+/// failure to start is an event too. With any `choices`, [`Event::ChoicesChecked`] follows.
 pub fn connect(
     agent: &Agent,
     directory: &Path,
     id: &str,
     defaults: ModelDefaults,
+    choices: Choices,
 ) -> (Connection, Receiver<Event>) {
-    spawn(agent, directory, id, Startup::New(defaults))
+    spawn(agent, directory, id, Startup::New(defaults, choices))
 }
 
 /// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
 /// history it replays is not passed on: whoever resumes has it already. The session is brought back
-/// to `settings`.
+/// to `role` and `settings`.
 pub fn resume(
     agent: &Agent,
     directory: &Path,
     id: &str,
     session: &str,
     settings: ModelDefaults,
+    role: Option<String>,
 ) -> (Connection, Receiver<Event>) {
-    let startup = Startup::Resume(session.to_owned(), settings);
+    let startup = Startup::Resume(session.to_owned(), settings, role);
     spawn(agent, directory, id, startup)
 }
 
@@ -692,7 +897,7 @@ async fn run(
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
-    if let Startup::Resume(id, _) = &startup {
+    if let Startup::Resume(id, ..) = &startup {
         let _ = active.set(SessionId::new(id.clone()));
     }
     let offered = Offered::new(events.clone());
@@ -861,17 +1066,22 @@ async fn run(
                 .await?;
             let loads = initialized.agent_capabilities.load_session;
             let session_capabilities = initialized.agent_capabilities.session_capabilities;
+            let name = initialized
+                .agent_info
+                .as_ref()
+                .map(|info| info.name.as_str());
             // Codex gets them here instead, after the developer instructions of its user.
             let system_prompt = (session_capabilities.system_prompt.is_some()
-                && initialized
-                    .agent_info
-                    .is_some_and(|info| info.name == CODEX))
+                && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let (session, wanted) = match startup {
-                Startup::New(wanted) => {
+            let meta = child_sessions_only(name);
+            // `role` is that of a resumed session. That of a new one is among its `choices`.
+            let (session, wanted, choices, role) = match startup {
+                Startup::New(wanted, choices) => {
                     let request = NewSessionRequest::new(directory)
                         .mcp_servers(servers)
-                        .system_prompt(system_prompt);
+                        .system_prompt(system_prompt)
+                        .meta(meta);
                     let offered = offered.clone();
                     let result = in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
@@ -879,16 +1089,17 @@ async fn run(
                         }
                     })
                     .await?;
-                    (result.session_id, wanted)
+                    (result.session_id, wanted, choices, None)
                 }
-                Startup::Resume(id, wanted) => {
+                Startup::Resume(id, wanted, role) => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
                     let id = SessionId::new(id);
                     let request = LoadSessionRequest::new(id.clone(), directory)
                         .mcp_servers(servers)
-                        .system_prompt(system_prompt);
+                        .system_prompt(system_prompt)
+                        .meta(meta);
                     let offered = offered.clone();
                     in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
@@ -897,20 +1108,35 @@ async fn run(
                     })
                     .await?;
                     replaying.store(false, Ordering::Relaxed);
-                    (id, wanted)
+                    (id, wanted, Choices::default(), role)
                 }
             };
+            // With a Role, what the Agent says it holds need not be what runs.
+            let has_role = role.is_some() || choices.role.is_some();
             let _ = active.set(session.clone());
             *session_loads = Some(loads);
             let _ = events.try_send(Event::Started(AcpSession {
                 id: session.to_string(),
                 loads,
             }));
-            if wanted.is_empty() {
+            if choices != Choices::default() {
+                let (failures, checked) =
+                    apply_choices(&connection, &session, &offered, wanted, &choices).await?;
+                offered.release();
+                let _ = events.try_send(Event::DefaultsFailed(failures));
+                let _ = events.try_send(Event::ChoicesChecked(checked));
+            } else if wanted.is_empty() && role.is_none() {
                 offered.release();
             } else {
-                let failures = apply_settings(&connection, &session, &offered, wanted).await?;
+                let mut refused = None;
+                if let Some(role) = &role {
+                    let applied = apply_role(&connection, &session, &offered, role).await?;
+                    refused = applied.err().map(|why| role_failure(role, &why));
+                }
+                let mut failures =
+                    apply_settings(&connection, &session, &offered, wanted, has_role).await?;
                 offered.release();
+                failures.splice(0..0, refused);
                 let _ = events.try_send(Event::DefaultsFailed(failures));
             }
             let _ = events.try_send(Event::Ready);
@@ -949,8 +1175,16 @@ async fn run(
                 let text = match text {
                     Operation::Prompt(text) => skills.as_sent(text).await,
                     Operation::Apply { client, settings } => {
+                        let mut asked = settings.clone();
                         let failures =
-                            apply_settings(&connection, &session, &offered, settings).await?;
+                            apply_settings(&connection, &session, &offered, settings, has_role)
+                                .await?;
+                        if has_role {
+                            // One that the Agent already reported is no change, and is stored too.
+                            let held = values(&offered.get());
+                            asked.retain(|setting| held.contains(setting));
+                            let _ = events.try_send(Event::Asked(asked));
+                        }
                         let _ = events.try_send(Event::Applied { client, failures });
                         // After what it came to is sent, for `clear_defaults` to follow it.
                         applying.fetch_sub(1, Ordering::SeqCst);

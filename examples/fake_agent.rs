@@ -70,6 +70,8 @@ enum Step {
     Named(String),
     /// Replies with the system prompt of the session, as ACP writes it.
     SystemPrompt,
+    /// Replies with the `_meta` of the request that made or loaded the session.
+    Meta,
     /// Plays these steps, only for a prompt of this text.
     When(String, Vec<Step>),
     /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
@@ -79,6 +81,13 @@ enum Step {
     /// The Agent can load a session, and replays these steps as its history: replies, tool calls,
     /// or a failure to load.
     LoadSession(Vec<Step>),
+    /// Starts no session until the user signs in. Not in a turn.
+    SignedOut,
+    /// Offers the Role `reviewer`, which runs the model `b` until a model is selected, whatever the
+    /// model setting says. With `status`. Not in a turn.
+    Roles,
+    /// Replies with the Role and the model that runs, as `<role>/<model>`.
+    Role,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +97,11 @@ struct ModelSettings {
     context: String,
     #[serde(default)]
     fast: bool,
+    #[serde(default)]
+    role: Option<String>,
+    /// Whether the model of the Role runs, and not that of `model`.
+    #[serde(default)]
+    of_role: bool,
 }
 
 impl Default for ModelSettings {
@@ -97,11 +111,18 @@ impl Default for ModelSettings {
             effort: "Medium".into(),
             context: "32K".into(),
             fast: false,
+            role: None,
+            of_role: false,
         }
     }
 }
 
-fn models(id: &str, current: &ModelSettings, toggle: bool) -> Vec<SessionConfigOption> {
+fn models(
+    id: &str,
+    current: &ModelSettings,
+    toggle: bool,
+    roles: bool,
+) -> Vec<SessionConfigOption> {
     let mut options = vec![
         SessionConfigOption::new(
             id.to_owned(),
@@ -154,6 +175,19 @@ fn models(id: &str, current: &ModelSettings, toggle: bool) -> Vec<SessionConfigO
             .category(SessionConfigOptionCategory::ModelConfig),
         );
     }
+    if roles {
+        options.push(SessionConfigOption::new(
+            "agent",
+            "Agent",
+            SessionConfigKind::Select(SessionConfigSelect::new(
+                current.role.clone().unwrap_or_else(|| "default".into()),
+                vec![
+                    SessionConfigSelectOption::new("default", "Default"),
+                    SessionConfigSelectOption::new("reviewer", "reviewer"),
+                ],
+            )),
+        ));
+    }
     options
 }
 
@@ -188,6 +222,7 @@ fn main() -> Result<()> {
         _ => None,
     });
     let system_prompt = Arc::new(Mutex::new(String::new()));
+    let meta = Arc::new(Mutex::new(String::new()));
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
@@ -205,7 +240,9 @@ fn main() -> Result<()> {
         Step::SlowSelect(milliseconds) => Some(Duration::from_millis(*milliseconds)),
         _ => None,
     });
+    let signed_out = steps.iter().any(|step| matches!(step, Step::SignedOut));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
+    let roles = steps.iter().any(|step| matches!(step, Step::Roles));
     let by_update = steps
         .iter()
         .any(|step| matches!(step, Step::LoadOptionsByUpdate));
@@ -236,8 +273,16 @@ fn main() -> Result<()> {
                                 *current = ModelSettings {
                                     model: value.to_string(),
                                     fast: current.fast,
+                                    role: current.role.take(),
                                     ..ModelSettings::default()
                                 };
+                            }
+                            SessionConfigOptionValue::ValueId { value }
+                                if roles && id == "agent" =>
+                            {
+                                let value = value.to_string();
+                                current.role = (value != "default").then_some(value);
+                                current.of_role = current.role.is_some();
                             }
                             SessionConfigOptionValue::ValueId { value }
                                 if tunable && id == "effort" =>
@@ -257,7 +302,7 @@ fn main() -> Result<()> {
                         }
                         let toggle = toggle.load(Ordering::Relaxed);
                         responder.respond(SetSessionConfigOptionResponse::new(models(
-                            &model_id, &current, toggle,
+                            &model_id, &current, toggle, roles,
                         )))
                     }
                 },
@@ -293,13 +338,18 @@ fn main() -> Result<()> {
                     let servers = servers.clone();
                     let commands = commands.clone();
                     let system_prompt = system_prompt.clone();
+                    let meta = meta.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                        if signed_out {
+                            return responder.respond_with_error(Error::auth_required());
+                        }
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         *system_prompt.lock().unwrap() =
                             serde_json::to_string(&request.system_prompt)?;
+                        *meta.lock().unwrap() = serde_json::to_string(&request.meta)?;
                         let session = format!("session-{}", std::process::id());
                         let mut response = NewSessionResponse::new(session.clone());
                         if status {
@@ -308,6 +358,7 @@ fn main() -> Result<()> {
                                 &model_id,
                                 &ModelSettings::default(),
                                 toggle,
+                                roles,
                             ));
                         }
                         responder.respond(response)?;
@@ -321,6 +372,7 @@ fn main() -> Result<()> {
                     let directory = directory.clone();
                     let servers = servers.clone();
                     let system_prompt = system_prompt.clone();
+                    let meta = meta.clone();
                     let model = model.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
@@ -329,6 +381,7 @@ fn main() -> Result<()> {
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         *system_prompt.lock().unwrap() =
                             serde_json::to_string(&request.system_prompt)?;
+                        *meta.lock().unwrap() = serde_json::to_string(&request.meta)?;
                         let id = request.session_id.to_string();
                         for step in history.iter().flatten() {
                             let update = match step.clone() {
@@ -352,7 +405,7 @@ fn main() -> Result<()> {
                                 *current = serde_json::from_slice(&contents)?;
                             }
                             let toggle = toggle.load(Ordering::Relaxed);
-                            let options = models(&model_id, &current, toggle);
+                            let options = models(&model_id, &current, toggle, roles);
                             if by_update {
                                 cx.send_notification(SessionNotification::new(
                                     id.clone(),
@@ -386,6 +439,7 @@ fn main() -> Result<()> {
                     let directory = directory.lock().unwrap().display().to_string();
                     let servers = servers.lock().unwrap().clone();
                     let system_prompt = system_prompt.lock().unwrap().clone();
+                    let meta = meta.lock().unwrap().clone();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
                         let update = |update: SessionUpdate| {
@@ -507,8 +561,15 @@ fn main() -> Result<()> {
                                 | Step::SlowSelect(_)
                                 | Step::Toggle
                                 | Step::LoadOptionsByUpdate
+                                | Step::SignedOut
+                                | Step::Roles
                                 | Step::When(..) => {}
                                 Step::Model => reply(model.model.clone())?,
+                                Step::Role => {
+                                    let role = model.role.as_deref().unwrap_or("default");
+                                    let runs = if model.of_role { "b" } else { &model.model };
+                                    reply(format!("{role}/{runs}"))?
+                                }
                                 Step::ModelSettings => {
                                     let fast = if model.fast { "/fast" } else { "" };
                                     reply(format!(
@@ -547,6 +608,7 @@ fn main() -> Result<()> {
                                 Step::Pid => reply(std::process::id().to_string())?,
                                 Step::McpServers => reply(servers.clone())?,
                                 Step::SystemPrompt => reply(system_prompt.clone())?,
+                                Step::Meta => reply(meta.clone())?,
                             }
                         }
                         responder.respond(PromptResponse::new(StopReason::EndTurn))

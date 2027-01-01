@@ -42,7 +42,13 @@ Options: single, multi only.
 To hand work to another agent, run `ahi start \"<task>\"`. It starts a Child Session, which the \
 user sees under yours and can type into, and prints {\"session\": \"<id>\"}. It knows only the \
 task, so make it complete. Options: `--title <text>` to name it, `--directory <dir>` for where it \
-works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both default to yours.
+works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both default to yours. \
+`--model <value>`, `--effort <value>` and `--role <name>` choose those of that Child alone; a Role \
+is a custom agent of Claude Code, such as one of a plugin. A value its agent does not offer is \
+refused, with those it does.
+
+In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
+asks for a subagent or a workflow, run `ahi start` for each part of it instead, then `ahi wait`.
 
 To talk to another Session, run `ahi send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \

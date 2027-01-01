@@ -8,9 +8,10 @@ use std::process::ExitCode;
 
 use crate::language::tr;
 use crate::mcp;
-use crate::protocol::{Message, Request};
+use crate::protocol::{Choices, Message, Request};
 
-/// `ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>]`.
+/// `ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] [--model <value>]
+/// [--effort <value>] [--role <name>]`.
 pub fn start(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(started(args))
 }
@@ -66,13 +67,22 @@ fn caller() -> Result<String, String> {
 }
 
 fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
-    let usage = || usage("ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>]");
+    let usage = || {
+        usage(
+            "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
+             [--model <value>] [--effort <value>] [--role <name>]",
+        )
+    };
     let (mut task, mut agent, mut title, mut directory) = (None, None, None, None);
+    let mut choices = Choices::default();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(usage);
         let text = |value: OsString| value.into_string().map_err(|_| usage());
         match arg.to_str() {
             Some("--agent") => agent = Some(text(value()?)?),
+            Some("--model") => choices.model = Some(text(value()?)?),
+            Some("--effort") => choices.effort = Some(text(value()?)?),
+            Some("--role") => choices.role = Some(text(value()?)?),
             Some("--title") => {
                 let given = text(value()?)?;
                 title = given
@@ -103,6 +113,7 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
         agent,
         title,
         directory,
+        choices,
     })
 }
 

@@ -293,7 +293,7 @@ impl Conversation {
             }
             Event::DefaultsFeedback(message) => self.defaults_feedback = Some(message),
             Event::DefaultsFailed(failures) => self.default_failures = failures,
-            Event::ClearRequested { .. } => {}
+            Event::ClearRequested { .. } | Event::ChoicesChecked(_) | Event::Asked(_) => {}
             Event::Usage { context, cost } => {
                 self.context = context;
                 self.cost = cost;
