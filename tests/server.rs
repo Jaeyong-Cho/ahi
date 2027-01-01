@@ -4514,3 +4514,43 @@ fn a_new_tab_ignores_a_session_that_was_closed_after_it_was_in_front() {
 
     assert_eq!(window.pwd(new), two.canonicalize().unwrap());
 }
+
+#[test]
+fn a_new_tab_from_a_covered_terminal_opens_where_its_session_works() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let terminal = window.open_terminal(&home);
+    let space = window.space_of_tab(Tab::Terminal(terminal));
+    // In a subshell, so that the shell of the Terminal stays at home.
+    window.type_in(terminal, "mkdir sub && (cd sub && claude cwd)\r");
+    let session = window.opened_by_command();
+    answered(&mut window, session, "cwd");
+
+    let new = window.terminal_from(space, Some(Tab::Terminal(terminal)));
+
+    let sub = home.0.path().join("sub").canonicalize().unwrap();
+    assert_eq!(window.pwd(new), sub);
+}
+
+#[test]
+fn a_new_tab_follows_a_shell_that_moved_without_printing() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let front = window.open_terminal(&home);
+    let space = window.space_of_tab(Tab::Terminal(front));
+    let [sub, moved] = ["sub", "moved"].map(|name| home.0.path().join(name));
+    std::fs::create_dir(&sub).unwrap();
+    // The echo of this line is the last thing printed, and comes before the shell moves.
+    window.type_in(front, "sleep 1; cd sub; touch ../moved; sleep 60\r");
+    for _ in 0..500 {
+        if moved.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(moved.exists());
+
+    let new = window.terminal_from(space, Some(Tab::Terminal(front)));
+
+    assert_eq!(window.pwd(new), sub.canonicalize().unwrap());
+}

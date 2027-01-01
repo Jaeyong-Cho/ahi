@@ -1002,7 +1002,11 @@ impl Server {
     /// choosing the Space shows, else the Space itself. `None` when there is no such Space.
     fn start_directory(&mut self, space: SpaceId, from: Option<Tab>) -> Option<PathBuf> {
         let space = self.registry.space(space)?;
-        let from = from.filter(|&tab| space.holds(tab));
+        // A closed Session is still held, and is no longer a tab to follow.
+        let from = from.filter(|&tab| match tab {
+            Tab::Session(id) => space.sessions.iter().any(|s| s.id == id && s.open),
+            Tab::Terminal(_) => space.holds(tab),
+        });
         let directory = match from.or_else(|| space.shown_tab()) {
             Some(Tab::Session(id)) => self.registry.session(id)?.directory.clone(),
             Some(Tab::Terminal(id)) => match space.cover(id) {
