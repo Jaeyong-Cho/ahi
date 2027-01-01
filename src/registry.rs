@@ -18,7 +18,7 @@ use crate::protocol::{
 };
 use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
-    AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceLayout, Store,
+    AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceEntry, SpaceLayout, Store,
 };
 
 /// Tells a Session apart from every other one of a [`Registry`].
@@ -40,6 +40,10 @@ impl fmt::Display for TerminalId {
         self.0.fmt(f)
     }
 }
+
+/// Tells a Space apart. Unlike the other ids, it is the same after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SpaceId(u64);
 
 /// A Terminal of a Space and what it shows: to the Server, what it last told the windows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,7 +201,7 @@ impl Session {
 pub enum Change {
     Nothing,
     SpaceAdded {
-        directory: PathBuf,
+        space: SpaceId,
         /// Whether this window asked for it.
         yours: bool,
     },
@@ -214,7 +218,7 @@ pub enum Change {
     /// The mirror no longer holds the Session or the Terminal, which was in the Space of `space`.
     TabClosed {
         tab: Tab,
-        space: PathBuf,
+        space: SpaceId,
         /// Where its tab stood, for [`Space::tab_beside`].
         place: u64,
     },
@@ -248,6 +252,7 @@ pub enum Change {
 }
 
 pub struct Space {
+    pub id: SpaceId,
     pub directory: PathBuf,
     pub sessions: Vec<Session>,
     pub terminals: Vec<Terminal>,
@@ -359,6 +364,8 @@ pub struct Registry {
     spaces: Vec<Space>,
     /// How many Sessions were ever opened or restored.
     opened: u64,
+    /// The greatest id that a Space had.
+    last_space: u64,
     /// Where it outlives the app. Without one it does not.
     store: Option<Store>,
     agent_defaults: AgentDefaults,
@@ -375,17 +382,24 @@ impl Registry {
     pub fn load(store: Store) -> (Registry, Vec<String>) {
         let stored = store.load();
         let mut registry = Registry::default();
-        for directory in stored.spaces {
-            registry.add_space(directory);
+        // Ahead of any that is given to one stored without, so that none gets the id of another.
+        let ids = stored.spaces.iter().map(|space| space.id);
+        let ids = ids.chain(stored.layout.iter().map(|layout| layout.space));
+        let ids = ids.chain(stored.sessions.iter().map(|session| session.record.space));
+        registry.last_space = ids.flatten().map(|id| id.0).max().unwrap_or(0);
+        // The ids that it is yet to keep are to be saved.
+        let unnamed = stored.spaces.iter().any(|space| space.id.is_none());
+        for space in stored.spaces {
+            registry.restore_space(space.id, space.directory);
         }
         // A Space that `spaces.json` lost comes back with its Sessions.
-        registry.spaces_unsaved = false;
+        registry.spaces_unsaved = unnamed;
         for session in stored.sessions {
             let record = session.record;
             let directory = record
                 .working_directory
                 .unwrap_or_else(|| record.directory.clone());
-            let space = registry.add_space(record.directory);
+            let space = registry.restore_space(record.space, record.directory);
             registry.opened += 1;
             let id = SessionId(registry.opened);
             registry.spaces[space].sessions.push(Session {
@@ -418,7 +432,7 @@ impl Registry {
     /// yet to be started, wherever there was one.
     fn lay_out(&mut self, layout: Vec<SpaceLayout>) {
         for saved in layout {
-            let space = self.add_space(saved.directory);
+            let space = self.restore_space(saved.space, saved.directory);
             for tab in saved.tabs {
                 // The places of the tabs are numbers of the ids, which count up.
                 self.opened += 1;
@@ -472,6 +486,7 @@ impl Registry {
             }
         };
         let spaces = self.spaces.iter().map(|space| SpaceLayout {
+            space: Some(space.id),
             directory: space.directory.clone(),
             tabs: space
                 .tabs()
@@ -496,10 +511,10 @@ impl Registry {
     pub fn mirror(spaces: Vec<SpaceSnapshot>) -> Registry {
         let mut registry = Registry::default();
         for space in spaces {
-            let at = registry.add_space(space.directory.clone());
+            let at = registry.mirror_space(space.id, space.directory);
             registry.spaces[at].terminals = space.terminals;
             for session in space.sessions {
-                registry.insert(space.directory.clone(), session);
+                registry.insert(at, session);
             }
         }
         registry
@@ -511,6 +526,7 @@ impl Registry {
         self.spaces
             .iter()
             .map(|space| SpaceSnapshot {
+                id: space.id,
                 directory: space.directory.clone(),
                 sessions: space
                     .sessions
@@ -528,31 +544,39 @@ impl Registry {
         match message {
             // Only for attaching.
             Message::Hello { .. } | Message::Snapshot(_) => Change::Nothing,
-            Message::SpaceAdded { directory, yours } => {
-                self.add_space(directory.clone());
+            Message::SpaceAdded {
+                space,
+                directory,
+                yours,
+            } => {
+                self.mirror_space(space, directory);
                 if yours {
                     self.refused = None;
                 }
-                Change::SpaceAdded { directory, yours }
+                Change::SpaceAdded { space, yours }
             }
             Message::SessionOpened {
-                directory,
+                space,
                 session,
                 yours,
             } => {
                 let id = session.id;
-                self.insert(directory, session);
+                // The Server tells of a Space ahead of what is in it.
+                if let Some(at) = self.index(space) {
+                    self.insert(at, session);
+                }
                 Change::SessionOpened { session: id, yours }
             }
             Message::SessionClosed { session } => self.remove(Tab::Session(session)),
             Message::TerminalOpened {
-                directory,
+                space,
                 terminal,
                 yours,
             } => {
                 let id = terminal.id;
-                let space = self.add_space(directory);
-                self.spaces[space].terminals.push(terminal);
+                if let Some(at) = self.index(space) {
+                    self.spaces[at].terminals.push(terminal);
+                }
                 Change::TerminalOpened {
                     terminal: id,
                     yours,
@@ -624,7 +648,7 @@ impl Registry {
         }
         Change::TabClosed {
             tab,
-            space: space.directory.clone(),
+            space: space.id,
             place,
         }
     }
@@ -636,8 +660,7 @@ impl Registry {
         }
     }
 
-    fn insert(&mut self, directory: PathBuf, session: SessionSnapshot) {
-        let space = self.add_space(directory);
+    fn insert(&mut self, space: usize, session: SessionSnapshot) {
         self.spaces[space].sessions.push(Session {
             conversation: session.conversation,
             parent: session.parent,
@@ -659,9 +682,11 @@ impl Registry {
             return problems;
         };
         if self.spaces_unsaved {
-            let directories: Vec<&Path> =
-                self.spaces.iter().map(|s| s.directory.as_path()).collect();
-            match store.save_spaces(&directories) {
+            let spaces = self.spaces.iter().map(|space| SpaceEntry {
+                id: Some(space.id),
+                directory: space.directory.clone(),
+            });
+            match store.save_spaces(&spaces.collect::<Vec<_>>()) {
                 Ok(()) => self.spaces_unsaved = false,
                 Err(error) => problems.push(error.to_string()),
             }
@@ -673,6 +698,7 @@ impl Registry {
                 }
                 let record = Record {
                     tokens: session.conversation.tokens.clone(),
+                    space: Some(space.id),
                     directory: space.directory.clone(),
                     working_directory: Some(session.directory.clone()),
                     parent: session.parent_key.clone(),
@@ -779,24 +805,66 @@ impl Registry {
         &self.spaces
     }
 
-    /// The index of the Space of `directory`, which is added unless it is there already.
-    pub fn add_space(&mut self, directory: PathBuf) -> usize {
-        let found = self.spaces.iter().position(|s| s.directory == directory);
-        found.unwrap_or_else(|| {
+    pub fn space(&self, id: SpaceId) -> Option<&Space> {
+        self.spaces.iter().find(|space| space.id == id)
+    }
+
+    fn index(&self, id: SpaceId) -> Option<usize> {
+        self.spaces.iter().position(|space| space.id == id)
+    }
+
+    /// The oldest open Space that is in `directory`, else a new one. One with no tab is closed.
+    pub fn add_space(&mut self, directory: PathBuf) -> SpaceId {
+        let mut spaces = self.spaces.iter();
+        let open = spaces.find(|s| s.directory == directory && !s.tabs().is_empty());
+        let found = open.map(|space| space.id);
+        found.unwrap_or_else(|| self.new_space(directory))
+    }
+
+    /// A new Space in `directory`, whatever others are there.
+    pub fn new_space(&mut self, directory: PathBuf) -> SpaceId {
+        let id = SpaceId(self.last_space + 1);
+        self.mirror_space(id, directory);
+        self.spaces_unsaved = true;
+        id
+    }
+
+    /// Takes out a Space that holds nothing, and so was told to no window.
+    pub(crate) fn discard_space(&mut self, id: SpaceId) {
+        self.spaces.retain(|space| space.id != id);
+        self.spaces_unsaved = true;
+    }
+
+    /// The index of the Space of `id`, which is added unless it is there already.
+    fn mirror_space(&mut self, id: SpaceId, directory: PathBuf) -> usize {
+        self.index(id).unwrap_or_else(|| {
+            self.last_space = self.last_space.max(id.0);
             self.spaces.push(Space {
+                id,
                 directory,
                 sessions: Vec::new(),
                 terminals: Vec::new(),
             });
-            self.spaces_unsaved = true;
             self.spaces.len() - 1
         })
     }
 
-    /// Starts `agent` for a new Session in the Space at `space`. Whoever calls this passes what
-    /// the receiver gets to [`Registry::apply`].
-    pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
-        let directory = self.spaces[space].directory.clone();
+    /// The index of the Space that a stored file names by `id`. One of before there were ids names
+    /// the only Space that its directory had.
+    fn restore_space(&mut self, id: Option<SpaceId>, directory: PathBuf) -> usize {
+        let id = id.unwrap_or_else(|| {
+            let mut spaces = self.spaces.iter();
+            let found = spaces.find(|space| space.directory == directory);
+            let found = found.map(|space| space.id);
+            found.unwrap_or_else(|| self.new_space(directory.clone()))
+        });
+        self.mirror_space(id, directory)
+    }
+
+    /// Starts `agent` for a new Session in the Space of `space`, which is there, as for all that
+    /// opens into one. Whoever calls this passes what the receiver gets to [`Registry::apply`].
+    pub fn open_session(&mut self, space: SpaceId, agent: &Agent) -> (SessionId, Receiver<Event>) {
+        let directory = self.space(space).expect("it is there").directory.clone();
         self.open(
             space,
             agent,
@@ -818,8 +886,7 @@ impl Registry {
         name: Option<String>,
         choices: Choices,
     ) -> Option<(SessionId, Receiver<Event>)> {
-        let mut spaces = self.spaces.iter();
-        let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
+        let space = self.space_of(parent)?.id;
         Some(self.open(space, agent, directory, Some(parent), name, None, choices))
     }
 
@@ -827,7 +894,7 @@ impl Registry {
     /// with `model` in place of the default one.
     pub fn open_in(
         &mut self,
-        space: usize,
+        space: SpaceId,
         agent: &Agent,
         directory: PathBuf,
         model: Option<String>,
@@ -838,7 +905,7 @@ impl Registry {
 
     fn open(
         &mut self,
-        space: usize,
+        space: SpaceId,
         agent: &Agent,
         directory: PathBuf,
         parent: Option<SessionId>,
@@ -848,7 +915,8 @@ impl Registry {
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let (id, now, key) = self.next_session();
-        let space = &mut self.spaces[space];
+        let at = self.index(space).expect("it is there");
+        let space = &mut self.spaces[at];
         let mut defaults = self
             .agent_defaults
             .get(&agent.name)
@@ -879,7 +947,7 @@ impl Registry {
     /// that.
     pub fn take_over(&mut self, id: SessionId, terminal: TerminalId) {
         let tab = Tab::Terminal(terminal);
-        let Some(to) = self.spaces.iter().position(|space| space.holds(tab)) else {
+        let Some(to) = self.space_holding(tab).map(|space| space.id) else {
             return;
         };
         let Some(session) = self.move_to(id, to) else {
@@ -892,14 +960,15 @@ impl Registry {
         session.unsaved = true;
     }
 
-    /// Moves the Session, which no window holds, to the Space at `space`.
-    fn move_to(&mut self, id: SessionId, space: usize) -> Option<&mut Session> {
+    /// Moves the Session, which no window holds, to the Space of `space`.
+    fn move_to(&mut self, id: SessionId, space: SpaceId) -> Option<&mut Session> {
+        let to = self.index(space)?;
         let session = self.spaces.iter_mut().find_map(|space| {
             let at = space.sessions.iter().position(|s| s.id == id)?;
             Some(space.sessions.remove(at))
         })?;
-        self.spaces[space].sessions.push(session);
-        self.spaces[space].sessions.last_mut()
+        self.spaces[to].sessions.push(session);
+        self.spaces[to].sessions.last_mut()
     }
 
     /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
@@ -921,10 +990,11 @@ impl Registry {
         }
     }
 
-    /// A new Terminal in the Space at `space`, with an empty screen.
-    pub fn open_terminal(&mut self, space: usize) -> TerminalId {
+    /// A new Terminal in the Space of `space`, with an empty screen.
+    pub fn open_terminal(&mut self, space: SpaceId) -> TerminalId {
         self.opened += 1;
         let id = TerminalId(self.opened);
+        let space = self.index(space).expect("it is there");
         let directory = self.spaces[space].directory.clone();
         self.spaces[space].terminals.push(Terminal {
             id,
@@ -1054,11 +1124,10 @@ impl Registry {
         &mut self,
         agent: &str,
         conversation: &str,
-        space: PathBuf,
+        space: SpaceId,
         directory: PathBuf,
         place: u64,
     ) -> SessionId {
-        let space = self.add_space(space);
         let known = self.sessions().find(|s| s.is_of(agent, conversation));
         if let Some(id) = known.map(|session| session.id) {
             let session = self.move_to(id, space).expect("found above");
@@ -1073,6 +1142,7 @@ impl Registry {
             return session.id;
         }
         let (id, now, key) = self.next_session();
+        let space = self.index(space).expect("it is there");
         self.spaces[space].sessions.push(Session {
             acp: Some(AcpSession {
                 id: conversation.to_owned(),

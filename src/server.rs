@@ -23,7 +23,7 @@ use crate::protocol::{
     Waited,
 };
 use crate::question::{Answer, Question};
-use crate::registry::{Registry, Session, SessionId, Tab, TerminalId};
+use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
 use crate::screen::Size;
 use crate::shim::{Past, Program, Start};
 use crate::store::Store;
@@ -406,22 +406,22 @@ impl Server {
                 let Some(directory) = self.directory_named(client, &directory) else {
                     return;
                 };
-                self.registry.add_space(directory.clone());
-                self.broadcast(|id| Message::SpaceAdded {
-                    directory: directory.clone(),
-                    yours: id == client,
-                });
+                let space = self.registry.add_space(directory);
+                self.space_added(space, Some(client));
             }
-            Request::OpenSession { directory, agent } => {
+            Request::NewSpace => self.new_space(client),
+            Request::OpenSession { space, agent } => {
                 let Some(agent) = self.agent(client, &agent) else {
                     return;
                 };
-                let space = self.registry.add_space(directory.clone());
+                if self.registry.space(space).is_none() {
+                    return;
+                }
                 let (id, events) = self.registry.open_session(space, &agent);
                 self.forward(id, events);
                 self.opened(client, id);
             }
-            Request::OpenTerminal { directory } => self.open_terminal(client, directory),
+            Request::OpenTerminal { space } => self.open_terminal(client, space),
             Request::Run {
                 terminal,
                 program,
@@ -516,7 +516,7 @@ impl Server {
             }
             Request::Close { session } => self.close(session),
             Request::CloseTerminal { terminal } => self.close_terminal(terminal),
-            Request::CloseSpace { directory } => self.close_space(&directory),
+            Request::CloseSpace { space } => self.close_space(space),
             Request::AskClose(closing) => self.ask_close(client, closing),
             Request::Rename { tab, name } => {
                 let name = name.trim();
@@ -684,8 +684,7 @@ impl Server {
         if self.agent(client, &name).is_none() {
             return;
         }
-        let space = self.registry.space_of(current).expect("found above");
-        let space = space.directory.clone();
+        let space = self.registry.space_of(current).expect("found above").id;
         let held = self.held.remove(&current);
         let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
         // Closed first, as the one to open may be below it. Told last, so that no window has
@@ -724,15 +723,14 @@ impl Server {
 
     /// Whether an Agent at work, and whether a program in a shell, would end with `closing`.
     fn at_stake(&self, closing: &Closing) -> (bool, bool) {
-        let (sessions, terminals): (Vec<SessionId>, Vec<TerminalId>) = match closing {
-            &Closing::Session(session) => (vec![session], Vec::new()),
-            &Closing::Terminal(terminal) => (
+        let (sessions, terminals): (Vec<SessionId>, Vec<TerminalId>) = match *closing {
+            Closing::Session(session) => (vec![session], Vec::new()),
+            Closing::Terminal(terminal) => (
                 self.covering(terminal).into_iter().collect(),
                 vec![terminal],
             ),
-            Closing::Space(directory) => {
-                let mut spaces = self.registry.spaces().iter();
-                let space = spaces.find(|space| &space.directory == directory);
+            Closing::Space(space) => {
+                let space = self.registry.space(space);
                 space.map_or_else(Default::default, |space| {
                     let sessions = space.sessions.iter().map(|s| s.id);
                     let terminals = space.terminals.iter().map(|t| t.id);
@@ -757,9 +755,8 @@ impl Server {
         self.closed(closed);
     }
 
-    fn close_space(&mut self, directory: &Path) {
-        let spaces = self.registry.spaces();
-        let Some(space) = spaces.iter().find(|space| space.directory == directory) else {
+    fn close_space(&mut self, space: SpaceId) {
+        let Some(space) = self.registry.space(space) else {
             return;
         };
         // Closing one closes those below it, and closing again does nothing.
@@ -896,10 +893,9 @@ impl Server {
     }
 
     /// The Space of the Terminal, which is there.
-    fn space_of_terminal(&mut self, terminal: TerminalId) -> usize {
+    fn space_of_terminal(&self, terminal: TerminalId) -> SpaceId {
         let space = self.registry.space_holding(Tab::Terminal(terminal));
-        let directory = space.expect("it has a shell").directory.clone();
-        self.registry.add_space(directory)
+        space.expect("it has a shell").id
     }
 
     fn open_new(&mut self, client: ClientId, command: Asked, picks: bool) {
@@ -934,7 +930,6 @@ impl Server {
             return self.refuse_command(client, command.terminal, why.to_owned());
         }
         let space = self.space_of_terminal(command.terminal);
-        let space = self.registry.spaces()[space].directory.clone();
         let directory = command.directory.clone();
         // The place is that of the Terminal, which it is given next.
         let id = self
@@ -957,20 +952,64 @@ impl Server {
         }
     }
 
-    fn open_terminal(&mut self, client: ClientId, directory: PathBuf) {
+    /// Tells the windows of a Space, which `asker` asked to add.
+    fn space_added(&self, id: SpaceId, asker: Option<ClientId>) {
+        let space = self.registry.space(id).expect("just added");
+        self.broadcast(|window| Message::SpaceAdded {
+            space: id,
+            directory: space.directory.clone(),
+            yours: asker == Some(window),
+        });
+    }
+
+    fn new_space(&mut self, client: ClientId) {
+        let Some(home) = dirs::home_dir() else {
+            let why = tr("no home directory", "홈 디렉터리가 없습니다");
+            return self.tell(client, Message::Problem(why.to_owned()));
+        };
+        let space = self.registry.new_space(home.clone());
+        match self.start_terminal(space, &home) {
+            // Not `yours`, which has the window give the Space a tab: it gets one next.
+            Ok(terminal) => {
+                self.space_added(space, None);
+                self.terminal_opened(client, space, terminal);
+            }
+            Err(why) => {
+                self.registry.discard_space(space);
+                self.tell(client, Message::Problem(why));
+            }
+        }
+    }
+
+    fn open_terminal(&mut self, client: ClientId, space: SpaceId) {
+        let Some(directory) = self.registry.space(space).map(|s| s.directory.clone()) else {
+            return;
+        };
         // The shell would start elsewhere.
         if !directory.is_dir() {
             return self.tell(client, Message::Refused(not_a_directory(&directory)));
         }
-        let space = self.registry.add_space(directory.clone());
-        let id = self.registry.open_terminal(space);
-        if let Err(why) = self.start_shell(id, &directory) {
-            self.registry.close_terminal(id);
-            return self.tell(client, Message::Problem(why));
+        match self.start_terminal(space, &directory) {
+            Ok(terminal) => self.terminal_opened(client, space, terminal),
+            Err(why) => self.tell(client, Message::Problem(why)),
         }
-        let terminal = self.registry.terminal(id).expect("just opened").clone();
+    }
+
+    /// A new Terminal in the Space, with its shell running, or why there is none.
+    fn start_terminal(&mut self, space: SpaceId, directory: &Path) -> Result<TerminalId, String> {
+        let id = self.registry.open_terminal(space);
+        let started = self.start_shell(id, directory);
+        if started.is_err() {
+            self.registry.close_terminal(id);
+        }
+        started.map(|()| id)
+    }
+
+    /// Tells the windows of the new Terminal, which `client` asked for.
+    fn terminal_opened(&self, client: ClientId, space: SpaceId, id: TerminalId) {
+        let terminal = self.registry.terminal(id).expect("just opened");
         self.broadcast(|window| Message::TerminalOpened {
-            directory: directory.clone(),
+            space,
             terminal: terminal.clone(),
             yours: window == client,
         });
@@ -1120,7 +1159,7 @@ impl Server {
         let session = self.registry.session(id).expect("just opened");
         let session = session.snapshot(session.read_only(&agents));
         self.broadcast(|window| Message::SessionOpened {
-            directory: space.directory.clone(),
+            space: space.id,
             session: session.clone(),
             yours: window == client,
         });

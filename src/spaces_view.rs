@@ -7,7 +7,7 @@ mod shortcuts;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 
@@ -17,7 +17,9 @@ use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
-use ahi::registry::{Change, Registry, Session, SessionId, Space, Tab, TerminalId, space_name};
+use ahi::registry::{
+    Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId, space_name,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
@@ -275,7 +277,7 @@ impl SpacesView {
                 if directory.parent().is_some()
                     && dirs::home_dir().as_ref() != Some(&directory) =>
             {
-                self.add_space(directory, window, cx)
+                self.add_space(directory)
             }
             Some(Err(error)) => self.problems.push(error.to_string()),
             _ => {
@@ -384,8 +386,9 @@ impl SpacesView {
                 tr("Close this tab?", "이 탭을 닫을까요?").to_owned(),
                 tr("Close Tab", "탭 닫기"),
             ),
-            Closing::Space(directory) => {
-                let name = space_name(directory);
+            &Closing::Space(space) => {
+                let space = self.registry.read(cx).space(space);
+                let name = space.map(|s| space_name(&s.directory)).unwrap_or_default();
                 let title = tr(format!("Close {name}?"), format!("{name}을(를) 닫을까요?"));
                 (title, tr("Close Space", "Space 닫기"))
             }
@@ -401,24 +404,24 @@ impl SpacesView {
         confirm_end(title, lost, ok, request, requests, window, cx);
     }
 
-    /// Shows the last tab of the Space of `directory`, which is added, and given a Terminal, unless
-    /// it has one. Where there are no Terminals, that is a Session.
-    fn add_space(&mut self, directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let spaces = self.registry.read(cx).spaces();
-        let found = spaces.iter().position(|s| s.directory == directory);
-        match found.map(|space| (space, spaces[space].tabs().last().copied())) {
-            Some((_, Some(tab))) => self.select(tab, window, cx),
-            Some((space, None)) if TERMINALS => self.open_terminal(&spaces[space].directory),
-            Some((space, None)) => self.open_session(space, FIRST_AGENT, cx),
-            // Comes back here once the Server has it.
-            None => self.send(Request::AddSpace { directory }),
+    /// Has the Server add a Space of `directory`, which [`Self::show_space`] then shows.
+    fn add_space(&self, directory: PathBuf) {
+        self.send(Request::AddSpace { directory });
+    }
+
+    /// Shows the last tab of the Space, which is given a Terminal unless it has one. Where there
+    /// are no Terminals, that is a Session.
+    fn show_space(&mut self, space: SpaceId, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        match registry.space(space).and_then(|s| s.tabs().last().copied()) {
+            Some(tab) => self.select(tab, window, cx),
+            None if TERMINALS => self.open_terminal(space),
+            None => self.open_session(space, FIRST_AGENT),
         }
     }
 
-    fn open_terminal(&self, directory: &Path) {
-        self.send(Request::OpenTerminal {
-            directory: directory.to_owned(),
-        });
+    fn open_terminal(&self, space: SpaceId) {
+        self.send(Request::OpenTerminal { space });
     }
 
     /// The Session that changed last, else a Terminal.
@@ -440,14 +443,11 @@ impl SpacesView {
     /// Does what a change that the Server told of asks of the window.
     fn follow(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         match change {
-            Change::SpaceAdded {
-                directory,
-                yours: true,
-            } => {
+            Change::SpaceAdded { space, yours: true } => {
                 // Kept until now, to be mended when it names no directory.
                 self.path
                     .update(cx, |path, cx| path.set_value("", window, cx));
-                self.add_space(directory, window, cx)
+                self.show_space(space, window, cx)
             }
             Change::SessionOpened { session, yours } => {
                 // A command in the Terminal in front of the user opens one in its place.
@@ -473,8 +473,7 @@ impl SpacesView {
                 }
                 if self.selected == Some(tab) {
                     self.selected = None;
-                    let spaces = self.registry.read(cx).spaces();
-                    let beside = spaces.iter().find(|s| s.directory == space);
+                    let beside = self.registry.read(cx).space(space);
                     let beside = beside.and_then(|s| s.tab_beside(place));
                     if let Some(next) = beside.or_else(|| self.any_tab(cx)) {
                         self.select(next, window, cx);
@@ -529,10 +528,10 @@ impl SpacesView {
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
             // Fails only once the window is gone.
-            let _ = this.update_in(cx, |this, window, cx| match chosen {
+            let _ = this.update_in(cx, |this, _, cx| match chosen {
                 Ok(Ok(Some(paths))) => {
                     if let Some(directory) = paths.into_iter().next() {
-                        this.add_space(directory, window, cx);
+                        this.add_space(directory);
                     }
                 }
                 Ok(Err(error)) => {
@@ -546,13 +545,13 @@ impl SpacesView {
         .detach();
     }
 
-    /// Starts a Session of the Agent at `agent` of `agents`, in the Space at `space`.
-    fn open_session(&self, space: usize, agent: usize, cx: &App) {
+    /// Starts a Session of the Agent at `agent` of `agents`, in the Space.
+    fn open_session(&self, space: SpaceId, agent: usize) {
         let Some(agent) = self.agents.get(agent) else {
             return;
         };
         self.send(Request::OpenSession {
-            directory: self.registry.read(cx).spaces()[space].directory.clone(),
+            space,
             agent: agent.name.clone(),
         });
     }
@@ -804,8 +803,8 @@ impl SpacesView {
                         })),
                 ),
             )
-            .children(TERMINALS.then(|| self.new_terminal_button(index, &space.directory, cx)))
-            .children(self.agent_button(index, &name, cx))
+            .children(TERMINALS.then(|| self.new_terminal_button(index, space, cx)))
+            .children(self.agent_button(index, space.id, &name, cx))
             .into_any_element()
     }
 
@@ -868,11 +867,11 @@ impl SpacesView {
     fn new_terminal_button(
         &self,
         index: usize,
-        directory: &Path,
+        space: &Space,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = space_name(directory);
-        let directory = directory.to_owned();
+        let name = space_name(&space.directory);
+        let space = space.id;
         Button::new(("new-terminal", index))
             .ghost()
             .xsmall()
@@ -882,12 +881,18 @@ impl SpacesView {
                 format!("{name}에 새 터미널"),
             ))
             .tooltip(tr("New Terminal", "새 터미널"))
-            .on_click(cx.listener(move |this, _, _, _| this.open_terminal(&directory)))
+            .on_click(cx.listener(move |this, _, _, _| this.open_terminal(space)))
     }
 
     /// The menu of the Agents that start a Session in the Space at `index`, beside its `+`. Where
     /// there are no Terminals it is the `+`, and asks which Agent only when there are several.
-    fn agent_button(&self, index: usize, name: &str, cx: &Context<Self>) -> Option<AnyElement> {
+    fn agent_button(
+        &self,
+        index: usize,
+        space: SpaceId,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         if TERMINALS && self.agents.is_empty() {
             return None;
         }
@@ -906,9 +911,8 @@ impl SpacesView {
             ))
             .tooltip(tr("New Session", "새 Session"));
         if !TERMINALS && self.agents.len() < 2 {
-            let button = button.on_click(
-                cx.listener(move |this, _, _, cx| this.open_session(index, FIRST_AGENT, cx)),
-            );
+            let button = button
+                .on_click(cx.listener(move |this, _, _, _| this.open_session(space, FIRST_AGENT)));
             return Some(button.into_any_element());
         }
         let (view, agents) = (cx.entity(), self.agents.clone());
@@ -917,9 +921,8 @@ impl SpacesView {
                 .iter()
                 .enumerate()
                 .fold(menu, |menu, (agent, listed)| {
-                    let open = window.listener_for(&view, move |this, _, _, cx| {
-                        this.open_session(index, agent, cx)
-                    });
+                    let open = window
+                        .listener_for(&view, move |this, _, _, _| this.open_session(space, agent));
                     menu.item(PopupMenuItem::new(listed.name.clone()).on_click(open))
                 })
         });
