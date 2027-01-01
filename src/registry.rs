@@ -76,8 +76,8 @@ pub struct Session {
     pub open: bool,
     /// Whether its latest turn ended and no `ahi wait` of its Parent has told of it.
     pub untold: bool,
-    /// Whether a turn of it ended since the Server started. Not stored.
-    pub turn_ended: bool,
+    /// Whether a turn of it ended since this Server started. Not stored.
+    pub ended_since_start: bool,
     /// Whether a prompt of the user ever started a turn of it.
     pub prompted: bool,
     /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
@@ -123,7 +123,7 @@ impl Session {
             parent: None,
             open: true,
             untold: false,
-            turn_ended: false,
+            ended_since_start: false,
             prompted: false,
             terminal: None,
             picks: false,
@@ -156,7 +156,7 @@ impl Session {
     fn note_end(&mut self, was_in_turn: bool) {
         if was_in_turn && self.conversation.turn_end.is_some() {
             self.untold = true;
-            self.turn_ended = true;
+            self.ended_since_start = true;
         }
     }
 
@@ -407,7 +407,7 @@ impl Space {
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
         let mut statuses = tree.iter().map(|(_, s)| s.status());
-        statuses.any(Status::turn_open)
+        statuses.any(Status::at_work)
     }
 
     fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
@@ -466,7 +466,7 @@ impl Registry {
             let id = SessionId(registry.opened);
             // Stored in a turn that no one saw end: the Server stopped or was killed in it. One with
             // an end has work in the background, and an unread one was reading its history.
-            let cut_off = record.status.turn_open()
+            let cut_off = record.status.at_work()
                 && record.turn_end.is_none()
                 && !record.acp.as_ref().is_some_and(|acp| acp.unread);
             registry.spaces[space].sessions.push(Session {
@@ -853,7 +853,7 @@ impl Registry {
     /// for the user.
     pub fn ending(&self) -> Ending {
         let open: Vec<&Session> = self.sessions().filter(|session| session.open).collect();
-        let working = open.iter().filter(|s| s.status().turn_open());
+        let working = open.iter().filter(|s| s.status().at_work());
         Ending {
             working: working.count(),
             sessions: open.len(),
@@ -1364,7 +1364,7 @@ impl Registry {
         self.sessions().find(|session| session.key == key)
     }
 
-    fn sessions(&self) -> impl Iterator<Item = &Session> {
+    pub(crate) fn sessions(&self) -> impl Iterator<Item = &Session> {
         self.spaces.iter().flat_map(|space| &space.sessions)
     }
 
@@ -1393,7 +1393,7 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
-                let in_turn = session.conversation.status().turn_open();
+                let in_turn = session.conversation.turn_open();
                 session.conversation.close();
                 session.note_end(in_turn);
                 session.unsaved = true;
@@ -1473,7 +1473,7 @@ impl Registry {
             }
         }
         session.conversation.apply(event);
-        session.note_end(before.turn_open());
+        session.note_end(before.at_work());
         became_needs_you(before, session.conversation.status())
     }
 

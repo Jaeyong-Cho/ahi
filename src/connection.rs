@@ -129,7 +129,7 @@ impl Work {
         }
     }
 
-    fn tool_call(&mut self, event: &Event) {
+    fn count_command(&mut self, event: &Event) {
         match event {
             Event::ToolCalled(call)
                 if self.codex
@@ -192,7 +192,7 @@ impl Background {
     /// Sends `event` of the Agent ahead of the change that it makes, as of a command that is over.
     fn pass(&self, event: Event) {
         let mut work = self.lock();
-        work.tool_call(&event);
+        work.count_command(&event);
         let _ = self.events.try_send(event);
         self.tell(&mut work);
     }

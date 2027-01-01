@@ -873,18 +873,20 @@ impl Server {
 
     /// An open Child that a turn of ended, with no reason to stay.
     fn finished_child(&self) -> Option<SessionId> {
-        let sessions = || self.registry.spaces().iter().flat_map(|s| &s.sessions);
-        let finished = sessions().find(|session| {
+        let finished = self.registry.sessions().find(|session| {
             let id = session.id;
             session.parent.is_some()
                 && session.open
-                && session.turn_ended
+                && session.ended_since_start
                 && !session.prompted
                 // Nor is there work of its Agent in the background.
-                && !session.status().turn_open()
+                && !session.status().at_work()
                 && !self.starting.contains_key(&id)
                 && self.inboxes.get(&id).is_none_or(VecDeque::is_empty)
-                && !sessions().any(|below| below.open && below.parent == Some(id))
+                && !self
+                    .registry
+                    .sessions()
+                    .any(|below| below.open && below.parent == Some(id))
                 && !self.clients.values().any(|client| client.shows == Some(id))
         });
         finished.map(|session| session.id)
@@ -1515,9 +1517,10 @@ impl Server {
             let reason = match inbox.and_then(VecDeque::pop_front) {
                 Some(message) => Reason::Message { message },
                 None => {
-                    let statuses = waiter.awaited.iter().filter_map(|&id| {
-                        Some(self.awaited_status(self.registry.session(id)?))
-                    });
+                    let statuses = waiter
+                        .awaited
+                        .iter()
+                        .filter_map(|&id| Some(self.awaited_status(self.registry.session(id)?)));
                     let statuses: Vec<Status> = statuses.collect();
                     let working = |status: &Status| *status == Status::Working;
                     let over = if waiter.all {
@@ -1582,7 +1585,7 @@ impl Server {
         for &id in &waiter.awaited {
             // Only its Parent, and only of a turn that is over.
             if self.registry.session(id).is_some_and(|session| {
-                session.parent == Some(waiter.from) && !self.awaited_status(session).turn_open()
+                session.parent == Some(waiter.from) && !self.awaited_status(session).at_work()
             }) {
                 self.registry.told(id);
             }

@@ -177,8 +177,9 @@ pub enum Status {
 }
 
 impl Status {
-    /// Whether the Agent has a turn open, waiting for the user or not.
-    pub fn turn_open(self) -> bool {
+    /// Whether the Agent is at work, waiting for the user or not: in a turn, or, for the Status of
+    /// a Session, on work in the background.
+    pub fn at_work(self) -> bool {
         matches!(self, Status::Working | Status::NeedsYou)
     }
 }
@@ -308,7 +309,7 @@ impl Conversation {
 
     /// Whether a prompt of its own has a turn open, which background work has not.
     pub fn turn_open(&self) -> bool {
-        self.status().turn_open()
+        self.status().at_work()
     }
 
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
