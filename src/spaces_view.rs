@@ -659,12 +659,11 @@ impl SpacesView {
         // A Space is listed while something in it is open.
         let open = spaces.iter().enumerate();
         let open = open.filter(|(_, space)| !space.tabs().is_empty());
-        let space_rows: Vec<AnyElement> = open
-            .clone()
-            .map(|(index, space)| self.space_row(index, space, cx))
-            .collect();
-        let session_rows: Vec<AnyElement> = open
-            .flat_map(|(_, space)| self.session_rows(space, cx))
+        let rows: Vec<AnyElement> = open
+            .flat_map(|(index, space)| {
+                let row = self.space_row(index, space, cx);
+                std::iter::once(row).chain(self.session_rows(space, cx))
+            })
             .collect();
         v_flex()
             .id("sidebar")
@@ -677,11 +676,11 @@ impl SpacesView {
             .p_2()
             .gap_3()
             .children(self.machine_list(cx))
-            .children((!space_rows.is_empty()).then(|| {
+            .children((!rows.is_empty()).then(|| {
                 v_flex()
                     .gap_1()
                     .child(heading(tr("Spaces", "Space")))
-                    .children(space_rows)
+                    .children(rows)
             }))
             .child(
                 Button::new("add-space")
@@ -692,15 +691,6 @@ impl SpacesView {
                     .disabled(unattached)
                     .on_click(cx.listener(|this, _, window, cx| this.new_space(window, cx))),
             )
-            .children((!session_rows.is_empty()).then(|| {
-                v_flex()
-                    .gap_1()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(heading(tr("Sessions", "Session")))
-                    .children(session_rows)
-            }))
     }
 
     /// This computer and the others, when there are others. Closed, only the heading.
@@ -771,7 +761,17 @@ impl SpacesView {
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space.name().into();
         let shown = space.shown_tab();
-        let selected = self.selected.is_some_and(|tab| space.holds(tab));
+        // It stands for what is selected in it, unless a row of that Session shows it.
+        let selected = self.selected.is_some_and(|tab| {
+            let has_row = match tab {
+                Tab::Session(id) => {
+                    let mut ancestors = self.registry.read(cx).ancestors(id);
+                    !ancestors.any(|ancestor| self.collapsed.contains(&ancestor))
+                }
+                Tab::Terminal(_) => false,
+            };
+            space.holds(tab) && !has_row
+        });
         h_flex()
             .gap_1()
             .child(
@@ -828,7 +828,8 @@ impl SpacesView {
                 });
                 Some(
                     h_flex()
-                        .pl(px(12. * depth as f32))
+                        // One step under its Space, and one more under each Parent.
+                        .pl(px(12. * (depth + 1) as f32))
                         .children(toggle)
                         .child(row)
                         .child(self.close_button(session, cx))
@@ -971,30 +972,15 @@ impl SpacesView {
             .ghost()
             .small()
             .w_full()
-            // Two lines: what it is, then where.
-            .h_auto()
-            .py_1()
             .selected(self.selected == Some(Tab::Session(id)))
             .accessibility_label(format!("{title}, {agent}, {status}, {space}"))
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(agent_icon(icon, cx))
-                            .child(div().flex_1().min_w_0().truncate().child(title))
-                            .child(div().flex_none().text_xs().text_color(color).child(status)),
-                    )
-                    .child(
-                        div()
-                            .pl_6()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(space.to_owned()),
-                    ),
+                    .gap_2()
+                    .child(agent_icon(icon, cx))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(div().flex_none().text_xs().text_color(color).child(status)),
             )
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(Tab::Session(id), window, cx)),
