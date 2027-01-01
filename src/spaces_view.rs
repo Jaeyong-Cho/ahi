@@ -4,7 +4,7 @@
 
 mod shortcuts;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{
     Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId, space_name,
 };
+use ahi::shortcuts::CKeyDown;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
@@ -74,7 +75,7 @@ pub struct SpacesView {
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
     /// `c` is down since a `Ctrl+C` in a Session view, on Linux.
-    c_down: Rc<Cell<bool>>,
+    c_down: CKeyDown,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     selected: Option<Tab>,
     /// The Parents whose Children the sidebar leaves out.
@@ -160,7 +161,7 @@ impl SpacesView {
             mismatch: None,
             connecting: true,
             views: HashMap::new(),
-            c_down: Rc::default(),
+            c_down: CKeyDown::default(),
             terminals: HashMap::new(),
             selected: None,
             collapsed: HashSet::new(),
@@ -402,6 +403,8 @@ impl SpacesView {
         );
         let lost = [agent.then(at_work), program.then_some(running)];
         let lost = lost.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        // The dialog takes the focus, and the release of a `c` still down with it.
+        self.c_down.release();
         let request = move || closing.request();
         let requests = self.requests.clone();
         confirm_end(title, lost, ok, request, requests, window, cx);
@@ -1189,7 +1192,7 @@ impl Render for SpacesView {
             // may come up first.
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 if event.keystroke.key == "c" {
-                    this.c_down.set(false);
+                    this.c_down.release();
                 }
             }))
             .child(self.sidebar(cx))

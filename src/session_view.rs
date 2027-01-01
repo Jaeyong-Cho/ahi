@@ -1,6 +1,5 @@
 //! A Session on screen: its conversation and the composer under it.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,10 +10,10 @@ use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
-use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
+use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
-use ahi::shortcuts::{CLOSE_WITHIN, CtrlC, Interrupt, Interrupted};
+use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptAction};
 use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
@@ -113,7 +112,7 @@ impl SessionView {
         // Of the Space, when it is on this computer.
         directory: Option<PathBuf>,
         // Of the window, as `Interrupt` takes it.
-        c_down: Rc<Cell<bool>>,
+        c_down: CKeyDown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -423,11 +422,7 @@ impl SessionView {
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
         if child {
-            let why = tr(
-                "A Child Session cannot be cleared: its Parent knows it by its id.",
-                "Child Session은 clear할 수 없습니다. Parent가 ID로 기억합니다.",
-            );
-            return self.show_notice(why.to_owned(), cx);
+            return self.show_notice(child_not_cleared().to_owned(), cx);
         }
         if empty {
             return;
@@ -489,7 +484,7 @@ impl SessionView {
         };
         let turn_open = session.conversation.status().turn_open();
         let prompt = session.read_only.is_none() && !self.composer.read(cx).is_empty(cx);
-        let press = CtrlC {
+        let press = CtrlCContext {
             mac: cfg!(target_os = "macos"),
             linux: cfg!(target_os = "linux"),
             selection: !TextSelection::selected_text(window, cx).trim().is_empty(),
@@ -499,18 +494,18 @@ impl SessionView {
         };
         match self.interrupt.press(press, Instant::now()) {
             // The key bindings copy.
-            Interrupted::Copy => return,
-            Interrupted::Ignore => {}
-            Interrupted::ClearPrompt => {
+            InterruptAction::Copy => return,
+            InterruptAction::Ignore => {}
+            InterruptAction::ClearPrompt => {
                 self.closing_hint = None;
                 self.composer
                     .update(cx, |composer, cx| composer.clear(window, cx));
             }
-            Interrupted::Cancel => {
+            InterruptAction::Cancel => {
                 self.closing_hint = None;
                 self.cancel(cx);
             }
-            Interrupted::Hint => {
+            InterruptAction::Hint => {
                 self.closing_hint = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(CLOSE_WITHIN).await;
                     let _ = this.update(cx, |this, cx| {
@@ -519,7 +514,7 @@ impl SessionView {
                     });
                 }));
             }
-            Interrupted::Close => {
+            InterruptAction::Close => {
                 self.closing_hint = None;
                 self.exit();
             }

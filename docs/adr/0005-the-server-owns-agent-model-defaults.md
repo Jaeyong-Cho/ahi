@@ -14,7 +14,8 @@ applying closes the picker. Future Sessions keep the previous defaults if the wr
 When the file is absent, the Server starts with an empty map.
 
 The Server captures the defaults when it opens a new Session, including a Child
-Session. The Connection applies them after ACP `session/new` and before the first
+Session. A Session that a Clear opens takes instead the model settings of the one it
+replaces. The Connection applies them after ACP `session/new` and before the first
 queued operation. It applies the model first and checks each value, as a manual
 selection is checked, against the latest ACP choices, including those of a
 `config_option_update`. One setting can reset another or offer what it lacked, so

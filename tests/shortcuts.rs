@@ -1,12 +1,11 @@
 //! What the chords and the `Ctrl+A` prefix of the window ask for.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ahi::keys::Key;
 use ahi::shortcuts::{
-    Command, CtrlC, Interrupt, Interrupted, ListPress, Prefix, Press, list_press,
+    CKeyDown, Command, CtrlCContext, Interrupt, InterruptAction, ListPress, Prefix, Press,
+    list_press,
 };
 
 fn key(name: &str) -> Key<'_> {
@@ -176,13 +175,13 @@ fn a_list_is_walked_and_picked_from_by_keys() {
 }
 
 /// `Ctrl+C` with an empty prompt and no turn, on Linux or Windows.
-fn idle() -> CtrlC {
-    CtrlC::default()
+fn idle() -> CtrlCContext {
+    CtrlCContext::default()
 }
 
 #[test]
 fn ctrl_c_clears_the_prompt_ahead_of_the_turn() {
-    let typing = CtrlC {
+    let typing = CtrlCContext {
         prompt: true,
         turn_open: true,
         ..idle()
@@ -190,49 +189,52 @@ fn ctrl_c_clears_the_prompt_ahead_of_the_turn() {
     let now = Instant::now();
     assert_eq!(
         Interrupt::default().press(typing, now),
-        Interrupted::ClearPrompt
+        InterruptAction::ClearPrompt
     );
 }
 
 #[test]
 fn ctrl_c_cancels_an_open_turn_however_often_it_is_pressed() {
-    let working = CtrlC {
+    let working = CtrlCContext {
         turn_open: true,
         ..idle()
     };
     let (mut interrupt, now) = (Interrupt::default(), Instant::now());
     for _ in 0..3 {
-        assert_eq!(interrupt.press(working, now), Interrupted::Cancel);
+        assert_eq!(interrupt.press(working, now), InterruptAction::Cancel);
     }
     // None of them counts towards closing.
-    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
+    assert_eq!(interrupt.press(idle(), now), InterruptAction::Hint);
 }
 
 #[test]
 fn ctrl_c_copies_the_selection_except_on_macos() {
-    let selected = CtrlC {
+    let selected = CtrlCContext {
         selection: true,
         prompt: true,
         ..idle()
     };
     let now = Instant::now();
-    assert_eq!(Interrupt::default().press(selected, now), Interrupted::Copy);
-    let mac = CtrlC {
+    assert_eq!(
+        Interrupt::default().press(selected, now),
+        InterruptAction::Copy
+    );
+    let mac = CtrlCContext {
         mac: true,
         ..selected
     };
     assert_eq!(
         Interrupt::default().press(mac, now),
-        Interrupted::ClearPrompt
+        InterruptAction::ClearPrompt
     );
 }
 
 #[test]
 fn a_second_ctrl_c_within_two_seconds_closes() {
     let (mut interrupt, now) = (Interrupt::default(), Instant::now());
-    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
+    assert_eq!(interrupt.press(idle(), now), InterruptAction::Hint);
     let later = now + Duration::from_millis(1900);
-    assert_eq!(interrupt.press(idle(), later), Interrupted::Close);
+    assert_eq!(interrupt.press(idle(), later), InterruptAction::Close);
 }
 
 #[test]
@@ -240,51 +242,51 @@ fn a_ctrl_c_after_two_seconds_starts_over() {
     let (mut interrupt, now) = (Interrupt::default(), Instant::now());
     interrupt.press(idle(), now);
     let late = now + Duration::from_millis(2100);
-    assert_eq!(interrupt.press(idle(), late), Interrupted::Hint);
-    assert_eq!(interrupt.press(idle(), late), Interrupted::Close);
+    assert_eq!(interrupt.press(idle(), late), InterruptAction::Hint);
+    assert_eq!(interrupt.press(idle(), late), InterruptAction::Close);
 }
 
 #[test]
 fn a_held_ctrl_c_counts_once() {
-    let held = CtrlC {
+    let held = CtrlCContext {
         held: true,
         ..idle()
     };
     let (mut interrupt, now) = (Interrupt::default(), Instant::now());
     interrupt.press(idle(), now);
-    assert_eq!(interrupt.press(held, now), Interrupted::Ignore);
-    assert_eq!(interrupt.press(idle(), now), Interrupted::Close);
+    assert_eq!(interrupt.press(held, now), InterruptAction::Ignore);
+    assert_eq!(interrupt.press(idle(), now), InterruptAction::Close);
 }
 
 #[test]
 fn a_ctrl_c_held_on_linux_counts_once_until_the_key_is_released() {
     // Linux does not say that a press is a repeat.
-    let linux = CtrlC {
+    let linux = CtrlCContext {
         linux: true,
         ..idle()
     };
     // A Session view each, on the one keyboard.
-    let down = Rc::<Cell<bool>>::default();
+    let down = CKeyDown::default();
     let (mut closed, mut next) = (Interrupt::new(down.clone()), Interrupt::new(down.clone()));
     let now = Instant::now();
-    assert_eq!(closed.press(linux, now), Interrupted::Hint);
-    assert_eq!(closed.press(linux, now), Interrupted::Ignore);
-    assert_eq!(next.press(linux, now), Interrupted::Ignore);
-    down.set(false);
+    assert_eq!(closed.press(linux, now), InterruptAction::Hint);
+    assert_eq!(closed.press(linux, now), InterruptAction::Ignore);
+    assert_eq!(next.press(linux, now), InterruptAction::Ignore);
+    down.release();
     // The armed press stays with its own Session.
-    assert_eq!(next.press(linux, now), Interrupted::Hint);
-    down.set(false);
-    assert_eq!(closed.press(linux, now), Interrupted::Close);
+    assert_eq!(next.press(linux, now), InterruptAction::Hint);
+    down.release();
+    assert_eq!(closed.press(linux, now), InterruptAction::Close);
 }
 
 #[test]
 fn clearing_the_prompt_takes_back_the_first_closing_press() {
-    let typing = CtrlC {
+    let typing = CtrlCContext {
         prompt: true,
         ..idle()
     };
     let (mut interrupt, now) = (Interrupt::default(), Instant::now());
     interrupt.press(idle(), now);
     interrupt.press(typing, now);
-    assert_eq!(interrupt.press(idle(), now), Interrupted::Hint);
+    assert_eq!(interrupt.press(idle(), now), InterruptAction::Hint);
 }

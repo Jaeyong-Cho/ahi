@@ -20,7 +20,7 @@ use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{
     Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
-    Waited,
+    Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
@@ -675,7 +675,7 @@ impl Server {
             return;
         };
         let (name, directory) = (session.agent.clone(), session.directory.clone());
-        let (place, terminal) = (session.place, session.terminal);
+        let place = session.place;
         let known = self.registry.conversation(&name, conversation);
         if let Some(open) = known.filter(|s| s.open) {
             let session = open.id;
@@ -686,27 +686,17 @@ impl Server {
             return;
         }
         let space = self.registry.space_of(current).expect("found above").id;
-        let held = self.held.remove(&current);
-        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
-        // Closed first, as the one to open may be below it. Told last, so that no window has
-        // nothing selected in between.
-        let closed = self.registry.close(current);
-        let id = self
-            .registry
-            .reopen(&name, conversation, space, directory.clone(), place);
-        if model.is_some() {
-            self.registry.direct(id, directory, model);
-        }
-        // The command that waits in its Terminal now waits for this one.
-        if let Some(terminal) = terminal {
-            self.registry.take_over(id, terminal);
-        }
-        if self.registry.session(id).is_some_and(Session::unread) {
-            self.resume(client, id);
-        }
-        self.opened(client, id);
-        self.closed(closed);
-        self.prompt_for_command(client, id, prompt);
+        self.replace(client, current, |server, model| {
+            let registry = &mut server.registry;
+            let id = registry.reopen(&name, conversation, space, directory.clone(), place);
+            if model.is_some() {
+                registry.direct(id, directory, model);
+            }
+            if registry.session(id).is_some_and(Session::unread) {
+                server.resume(client, id);
+            }
+            id
+        });
     }
 
     /// Has a new Session of the Agent of `current` open in place of that.
@@ -716,13 +706,10 @@ impl Server {
         };
         // Its Parent knows it by its id.
         if session.parent.is_some() {
-            let why = tr(
-                "A Child Session cannot be cleared.",
-                "Child Session은 clear할 수 없습니다.",
-            );
-            return self.tell(client, Message::Problem(why.to_owned()));
+            let why = child_not_cleared().to_owned();
+            return self.tell(client, Message::Problem(why));
         }
-        let (name, terminal) = (session.agent.clone(), session.terminal);
+        let name = session.agent.clone();
         // Before anything is closed for it.
         if !session.directory.is_dir() {
             let why = not_a_directory(&session.directory);
@@ -736,15 +723,32 @@ impl Server {
             let why = format!("{why}: {}", agent.command);
             return self.tell(client, Message::Problem(why));
         }
+        self.replace(client, current, |server, model| {
+            let (id, events) = server.registry.open_like(current, &agent, model);
+            server.forward(id, events);
+            id
+        });
+    }
+
+    /// Closes `current` and has the Session that `open` gives take its place. `open` is given the
+    /// model that `current` was still to take.
+    fn replace(
+        &mut self,
+        client: ClientId,
+        current: SessionId,
+        open: impl FnOnce(&mut Self, Option<String>) -> SessionId,
+    ) {
+        let terminal = self.registry.session(current).and_then(|s| s.terminal);
         let held = self.held.remove(&current);
         let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
-        // Told last, so that no window has nothing selected in between.
+        // Closed first, as the one to open may be below it. Told last, so that no window has
+        // nothing selected in between.
         let closed = self.registry.close(current);
-        let (id, events) = self.registry.open_like(current, &agent, model);
+        let id = open(self, model);
+        // The command that waits in its Terminal now waits for this one.
         if let Some(terminal) = terminal {
             self.registry.take_over(id, terminal);
         }
-        self.forward(id, events);
         self.opened(client, id);
         self.closed(closed);
         self.prompt_for_command(client, id, prompt);

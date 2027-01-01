@@ -155,9 +155,9 @@ impl Prefix {
 /// How soon after the first closing `Ctrl+C` the second one closes.
 pub const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 
-/// A `Ctrl+C` in a Session, and what it finds there.
+/// What a `Ctrl+C` in a Session finds there.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CtrlC {
+pub struct CtrlCContext {
     pub mac: bool,
     /// Linux does not mark the repeat of a held key, so the key is down until its release.
     pub linux: bool,
@@ -172,7 +172,7 @@ pub struct CtrlC {
 
 /// What a `Ctrl+C` in a Session asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interrupted {
+pub enum InterruptAction {
     Copy,
     ClearPrompt,
     Cancel,
@@ -182,18 +182,27 @@ pub enum Interrupted {
     Ignore,
 }
 
+/// Whether `c` is down since a press on Linux. One for all the Sessions of a window: a held key goes
+/// on into the Session that a close shows next.
+#[derive(Clone, Default)]
+pub struct CKeyDown(Rc<Cell<bool>>);
+
+impl CKeyDown {
+    pub fn release(&self) {
+        self.0.set(false);
+    }
+}
+
 #[derive(Default)]
 pub struct Interrupt {
     /// When the first closing press was.
     first: Option<Instant>,
-    /// `c` is down since a press on Linux. One for all the Sessions of a window: a held key goes
-    /// on into the Session that a close shows next.
-    down: Rc<Cell<bool>>,
+    down: CKeyDown,
 }
 
 impl Interrupt {
-    /// Who hears the release of `c` clears `down`.
-    pub fn new(down: Rc<Cell<bool>>) -> Self {
+    /// Who hears the release of `c` releases `down`.
+    pub fn new(down: CKeyDown) -> Self {
         Self { first: None, down }
     }
 
@@ -201,24 +210,24 @@ impl Interrupt {
         self.first = None;
     }
 
-    pub fn press(&mut self, key: CtrlC, now: Instant) -> Interrupted {
-        if key.held || self.down.get() {
-            return Interrupted::Ignore;
+    pub fn press(&mut self, key: CtrlCContext, now: Instant) -> InterruptAction {
+        if key.held || self.down.0.get() {
+            return InterruptAction::Ignore;
         }
-        self.down.set(key.linux);
+        self.down.0.set(key.linux);
         if key.selection && !key.mac {
-            return Interrupted::Copy;
+            return InterruptAction::Copy;
         }
         let first = self.first.take();
         if key.prompt {
-            Interrupted::ClearPrompt
+            InterruptAction::ClearPrompt
         } else if key.turn_open {
-            Interrupted::Cancel
+            InterruptAction::Cancel
         } else if first.is_some_and(|first| now.duration_since(first) <= CLOSE_WITHIN) {
-            Interrupted::Close
+            InterruptAction::Close
         } else {
             self.first = Some(now);
-            Interrupted::Hint
+            InterruptAction::Hint
         }
     }
 }
