@@ -40,7 +40,7 @@ pub enum Request {
     Hello {
         version: String,
     },
-    /// Takes the oldest open Space that is in `directory`, else makes one. Answered with
+    /// Takes the oldest open Space that is now in `directory`, else makes one. Answered with
     /// [`Message::SpaceAdded`].
     AddSpace {
         directory: PathBuf,
@@ -243,8 +243,16 @@ pub enum Message {
     SpaceAdded {
         space: SpaceId,
         directory: PathBuf,
+        /// Whether that is the home directory of the Server.
+        home: bool,
         /// Whether this window asked for it by [`Request::AddSpace`].
         yours: bool,
+    },
+    /// The first tab of the Space is now in this directory.
+    SpaceMoved {
+        space: SpaceId,
+        directory: PathBuf,
+        home: bool,
     },
     SessionOpened {
         space: SpaceId,
@@ -470,6 +478,7 @@ pub struct ListedAgent {
 pub struct SpaceSnapshot {
     pub id: SpaceId,
     pub directory: PathBuf,
+    pub home: bool,
     pub sessions: Vec<SessionSnapshot>,
     pub terminals: Vec<Terminal>,
 }

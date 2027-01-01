@@ -20,7 +20,7 @@ use ahi::protocol::{
     Choices, Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION,
 };
 use ahi::question::Answer;
-use ahi::registry::{Change, Registry, Session, SessionId, SpaceId, Tab, TerminalId};
+use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
 use common::fake;
 
@@ -458,8 +458,8 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
 
     let arguments = home.notified(&format!("확인 필요: {title}"));
 
-    let space = home.0.path().file_name().unwrap().to_str().unwrap();
-    assert!(arguments.ends_with(&[space.into(), format!("확인 필요: {title}")]));
+    // The Space is at home.
+    assert!(arguments.ends_with(&["~".into(), format!("확인 필요: {title}")]));
     assert!(
         !arguments
             .iter()
@@ -3120,13 +3120,14 @@ fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_sessi
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let sub = home.0.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    // Added before the shell of another Space moves there, which would be the one to take.
+    let space = window.space(&sub);
     let terminal = window.open_terminal(&home);
-    // In the Space of the Terminal, working below it.
-    window.type_in(terminal, "mkdir sub && cd sub && claude session\r");
+    window.type_in(terminal, "cd sub && claude session\r");
     let session = window.opened_by_command();
     let acp = answered(&mut window, session, "session");
     window.close(session);
-    let space = window.space(&sub);
     window.client.send(Request::OpenSession {
         space,
         agent: "Claude Code".into(),
@@ -3524,6 +3525,90 @@ fn a_new_space_whose_shell_does_not_start_is_not_there_and_the_window_is_told_wh
     assert!(why.contains("shell"), "{why}");
     assert!(window.registry.spaces().is_empty());
     assert!(home.window().registry.spaces().is_empty());
+}
+
+/// What each Space is called, in the order they were made.
+fn space_names(window: &Window) -> Vec<String> {
+    window.registry.spaces().iter().map(Space::name).collect()
+}
+
+impl Window {
+    fn until_names(&mut self, expected: &[&str]) {
+        while space_names(self) != expected {
+            self.next();
+        }
+    }
+}
+
+#[test]
+fn a_space_is_named_after_where_its_first_tab_now_is_and_home_is_a_tilde() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let mut second = home.window();
+    let first = window.new_space();
+    assert_eq!(space_names(&window), ["~"]);
+
+    window.type_in(first, "mkdir sub && cd sub\r");
+
+    window.until_names(&["sub"]);
+    second.until_names(&["sub"]);
+    assert_eq!(space_names(&home.window()), ["sub"]);
+    window.type_in(first, "cd\r");
+    window.until_names(&["~"]);
+}
+
+#[test]
+fn a_space_keeps_its_name_while_another_tab_moves_and_takes_that_of_the_next_without_its_first() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let first = window.new_space();
+    let space = window.registry.spaces()[0].id;
+    // It works where the Space now is, which is home.
+    let session = window.session_in(space);
+    window.client.send(Request::OpenTerminal { space });
+    let last = window.terminal_opened();
+
+    window.type_in(last, "mkdir other && cd other && echo moved\r");
+    window.until_line(last, "moved");
+    assert_eq!(space_names(&window), ["~"]);
+
+    window.type_in(first, "mkdir sub && cd sub\r");
+    window.until_names(&["sub"]);
+    // The Session is next, whose Agent works at home.
+    window
+        .client
+        .send(Request::CloseTerminal { terminal: first });
+    window.until_names(&["~"]);
+    window.close(session);
+    window.until_names(&["other"]);
+}
+
+#[test]
+fn a_directory_is_added_as_the_space_that_is_now_there() {
+    let home = Home::new("[]");
+    let sub = home.0.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut window = home.window();
+    let first = window.new_space();
+    let moved = window.registry.spaces()[0].id;
+    window.type_in(first, "cd sub\r");
+    window.until_names(&["sub"]);
+
+    assert_eq!(window.space(&sub), moved);
+    assert_ne!(window.space(home.0.path()), moved);
+}
+
+#[test]
+fn a_directory_added_twice_before_its_first_tab_is_one_space() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+
+    let first = window.space(home.0.path());
+
+    assert_eq!(window.space(home.0.path()), first);
+    // Unless it was closed since.
+    window.client.send(Request::CloseSpace { space: first });
+    assert_ne!(window.space(home.0.path()), first);
 }
 
 #[test]
@@ -4058,7 +4143,9 @@ fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_tha
     answered(&mut window, session, "cwd");
     window.client.send(Request::Seen { session });
     window.until(session, |s| s.conversation.status() == Status::Idle);
-    window.open_terminal(&home);
+    let space = window.registry.space_of(session).unwrap().id;
+    window.client.send(Request::OpenTerminal { space });
+    window.terminal_opened();
     home.stop();
 
     let mut window = home.window_running("/bin/sh");
