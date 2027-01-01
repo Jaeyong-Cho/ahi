@@ -34,6 +34,8 @@ pub struct Session {
     pub directory: PathBuf,
     /// The Session whose Agent started it, which makes this its Child.
     pub parent: Option<SessionId>,
+    /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
+    pub open: bool,
     /// The title it was given, if it was.
     name: Option<String>,
     /// The process of the Agent. `None` once disconnected, and for a restored Session until
@@ -61,7 +63,7 @@ impl Session {
     /// session, or to make the one that none ever made. One that is neither this nor connected can
     /// only be read.
     pub fn resumable(&self) -> bool {
-        self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
+        self.open && self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
     }
 
     /// As a window is to hold it.
@@ -107,6 +109,8 @@ pub enum Change {
         /// Whether this window asked for it.
         yours: bool,
     },
+    /// The mirror no longer holds the Session.
+    SessionClosed(SessionId),
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
@@ -138,12 +142,13 @@ impl Space {
     }
 
     /// The Status of `of` and all below it that the user is to see first: needs you, then done,
-    /// then working.
+    /// then working, then idle.
     pub fn most_urgent_status(&self, of: &Session) -> Status {
         let urgency = |status: &Status| match status {
-            Status::NeedsYou => 2,
-            Status::Done => 1,
-            Status::Working => 0,
+            Status::NeedsYou => 3,
+            Status::Done => 2,
+            Status::Working => 1,
+            Status::Idle => 0,
         };
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
@@ -152,6 +157,19 @@ impl Space {
             .map(|(_, session)| session.conversation.status());
         let most_urgent = statuses.max_by_key(urgency);
         most_urgent.expect("`of` is in its own tree")
+    }
+
+    /// Its Session that changed last.
+    pub fn latest(&self) -> Option<&Session> {
+        self.sessions.iter().max_by_key(|session| session.changed)
+    }
+
+    /// Whether `of` or one below it has a turn open, which closing it would end.
+    pub fn busy(&self, of: &Session) -> bool {
+        let mut tree = Vec::new();
+        self.branch(of, 0, &mut tree);
+        let mut statuses = tree.iter().map(|(_, s)| s.conversation.status());
+        statuses.any(Status::turn_open)
     }
 
     fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
@@ -200,10 +218,12 @@ impl Registry {
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
+                    c.set_unseen(record.status == Status::Done);
                     c
                 },
                 directory,
                 parent: None,
+                open: record.open,
                 parent_key: record.parent,
                 name: record.name,
                 connection: None,
@@ -244,7 +264,8 @@ impl Registry {
         registry
     }
 
-    /// All of it, for a window that attaches. `agents` are those of `config.toml`.
+    /// The open Sessions of all Spaces, for a window that attaches. `agents` are those of
+    /// `config.toml`.
     pub fn snapshot(&self, agents: &[Agent]) -> Vec<SpaceSnapshot> {
         let read_only = |session: &Session| {
             if session.connection.is_some() {
@@ -264,6 +285,7 @@ impl Registry {
                 sessions: space
                     .sessions
                     .iter()
+                    .filter(|session| session.open)
                     .map(|session| session.snapshot(read_only(session)))
                     .collect(),
             })
@@ -290,6 +312,12 @@ impl Registry {
                 let id = session.id;
                 self.insert(directory, session);
                 Change::SessionOpened { session: id, yours }
+            }
+            Message::SessionClosed { session } => {
+                for space in &mut self.spaces {
+                    space.sessions.retain(|s| s.id != session);
+                }
+                Change::SessionClosed(session)
             }
             Message::Event { session, event } => {
                 if self.apply(session, event) {
@@ -327,6 +355,7 @@ impl Registry {
             conversation: session.conversation,
             directory: session.directory,
             parent: session.parent,
+            open: true,
             name: session.name,
             connection: None,
             acp: None,
@@ -371,6 +400,7 @@ impl Registry {
                     settings: session.settings.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
+                    open: session.open,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -414,7 +444,7 @@ impl Registry {
     pub fn working(&self) -> usize {
         let sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         sessions
-            .filter(|session| session.conversation.status() != Status::Done)
+            .filter(|session| session.conversation.status().turn_open())
             .count()
     }
 
@@ -507,6 +537,7 @@ impl Registry {
             conversation: Conversation::default(),
             directory,
             parent,
+            open: true,
             parent_key,
             name,
             connection: Some(connection),
@@ -551,10 +582,32 @@ impl Registry {
         self.session(id).map(|session| session.key.as_str())
     }
 
+    /// Closes the Session and all below it, ending their Agents, and returns those that were open,
+    /// each after its Children. Their records are kept.
+    pub fn close(&mut self, id: SessionId) -> Vec<SessionId> {
+        let Some((space, session)) = self.space_of(id).zip(self.session(id)) else {
+            return Vec::new();
+        };
+        let mut tree = Vec::new();
+        space.branch(session, 0, &mut tree);
+        let open = tree.into_iter().rev().filter(|(_, session)| session.open);
+        let closed: Vec<SessionId> = open.map(|(_, session)| session.id).collect();
+        for session in self.spaces.iter_mut().flat_map(|s| &mut s.sessions) {
+            if closed.contains(&session.id) {
+                session.open = false;
+                session.connection = None;
+                session.conversation.close();
+                session.unsaved = true;
+            }
+        }
+        closed
+    }
+
     /// Whether the Session came to need the user with this event.
     pub fn apply(&mut self, id: SessionId, event: Event) -> bool {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
-        let Some(session) = sessions.find(|session| session.id == id) else {
+        // What its Agent said last may arrive after it was closed.
+        let Some(session) = sessions.find(|session| session.id == id && session.open) else {
             return false;
         };
         let before = session.conversation.status();
@@ -570,6 +623,8 @@ impl Registry {
                     session.unsaved = true;
                 }
             }
+            // Seeing it does not change it.
+            Event::Seen => session.unsaved = true,
             // Not stored.
             Event::Commands(_)
             | Event::DefaultsRequested { .. }

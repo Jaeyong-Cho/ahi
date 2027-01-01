@@ -17,7 +17,7 @@ use ahi::protocol::{Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, space_name};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -62,7 +62,7 @@ pub struct SpacesView {
     selected: Option<SessionId>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// What holds a window to a Server.
@@ -95,7 +95,12 @@ impl SpacesView {
             None => config.machine.as_deref().and_then(chosen),
         };
         let registry = cx.new(|_| Registry::default());
-        let observed = cx.observe(&registry, |_, _, cx| cx.notify());
+        let observed = cx.observe_in(&registry, window, |this, _, window, cx| {
+            this.see(window, cx);
+            cx.notify();
+        });
+        let activated =
+            cx.observe_window_activation(window, |this, window, cx| this.see(window, cx));
         let (view, handle) = (cx.weak_entity(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
             cx.activate(true);
@@ -138,7 +143,7 @@ impl SpacesView {
             views: HashMap::new(),
             selected: None,
             collapsed: HashSet::new(),
-            _subscriptions: [observed, typed],
+            _subscriptions: [observed, activated, typed],
         };
         this.attach(window, cx);
         this
@@ -305,6 +310,53 @@ impl SpacesView {
             .into_any_element()
     }
 
+    /// Tells the Server that the user has the selected Session in front of them, once its turn is
+    /// over.
+    fn see(&self, window: &Window, cx: &App) {
+        let registry = self.registry.read(cx);
+        let Some(session) = self.selected.and_then(|id| registry.session(id)) else {
+            return;
+        };
+        if session.conversation.status() == Status::Done && window.is_window_active() {
+            self.send(Request::Seen {
+                session: session.id,
+            });
+        }
+    }
+
+    /// Closes the Session and its Children, asking first when that ends a turn.
+    fn close(&self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(id).zip(registry.session(id)) else {
+            return;
+        };
+        if !space.busy(session) {
+            return self.send(Request::Close { session: id });
+        }
+        let title = shown_title(session);
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog
+                .confirm()
+                .title(tr(
+                    format!("Close {title}?"),
+                    format!("{title}을(를) 닫을까요?"),
+                ))
+                .description(tr(
+                    "Its Agent, or that of a Child Session, is still at work.",
+                    "이 Session이나 Child Session의 Agent가 아직 작업 중입니다.",
+                ))
+                .ok_text(tr("Close Session", "Session 닫기"))
+                .cancel_text(tr("Cancel", "취소"))
+                .on_ok(move |_, _, cx| {
+                    // Fails only once the window is gone.
+                    let _ = view.update(cx, |this, _| this.send(Request::Close { session: id }));
+                    true
+                })
+        });
+    }
+
     /// Shows the last Session of the Space of `directory`, which is added, and given a Session,
     /// unless it has one.
     fn add_space(&mut self, directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,6 +391,16 @@ impl SpacesView {
                 session,
                 yours: true,
             } => self.select(session, window, cx),
+            Change::SessionClosed(id) => {
+                self.views.remove(&id);
+                self.collapsed.remove(&id);
+                if self.selected == Some(id) {
+                    self.selected = None;
+                    if let Some(next) = self.registry.read(cx).latest() {
+                        self.select(next, window, cx);
+                    }
+                }
+            }
             Change::Unsent { session, text } => {
                 if let Some(view) = self.views.get(&session) {
                     view.update(cx, |view, cx| view.take_back(&text, window, cx));
@@ -410,6 +472,7 @@ impl SpacesView {
             cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
         });
         view.update(cx, |view, cx| view.focus(window, cx));
+        self.see(window, cx);
         cx.notify();
     }
 
@@ -417,10 +480,15 @@ impl SpacesView {
         // With no Server, what is picked or typed would go nowhere.
         let unattached = self.requests.is_closed();
         let spaces = self.registry.read(cx).spaces();
-        let spaces: Vec<AnyElement> = spaces
-            .iter()
-            .enumerate()
-            .map(|(index, space)| self.space(index, space, cx))
+        // A Space is listed while something in it is open.
+        let open = spaces.iter().enumerate();
+        let open = open.filter(|(_, space)| !space.sessions.is_empty());
+        let space_rows: Vec<AnyElement> = open
+            .clone()
+            .map(|(index, space)| self.space_row(index, space, cx))
+            .collect();
+        let session_rows: Vec<AnyElement> = open
+            .flat_map(|(_, space)| self.session_rows(space, cx))
             .collect();
         v_flex()
             .id("sidebar")
@@ -433,7 +501,12 @@ impl SpacesView {
             .p_2()
             .gap_3()
             .children(self.machine_list(cx))
-            .children(spaces)
+            .children((!space_rows.is_empty()).then(|| {
+                v_flex()
+                    .gap_1()
+                    .child(heading(tr("Spaces", "Space")))
+                    .children(space_rows)
+            }))
             .child(match self.host() {
                 Some(host) => v_flex()
                     .gap_1()
@@ -452,6 +525,15 @@ impl SpacesView {
                     .on_click(cx.listener(|this, _, window, cx| this.choose_space(window, cx)))
                     .into_any_element(),
             })
+            .children((!session_rows.is_empty()).then(|| {
+                v_flex()
+                    .gap_1()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(heading(tr("Sessions", "Session")))
+                    .children(session_rows)
+            }))
     }
 
     /// This computer and the others, when there are others.
@@ -488,21 +570,45 @@ impl SpacesView {
         Some(
             v_flex()
                 .gap_1()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("Machines", "머신")),
-                )
+                .child(heading(tr("Machines", "머신")))
                 .children(rows),
         )
     }
 
-    fn space(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
+    /// The Space at `index`, which shows the latest of its Sessions when clicked.
+    fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
+        let name: SharedString = space_name(&space.directory).into();
+        let latest = space.latest().map(|s| s.id);
+        let selected = space.sessions.iter().any(|s| self.selected == Some(s.id));
+        h_flex()
+            .gap_1()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Button::new(("space", index))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .selected(selected)
+                        .accessibility_label(name.clone())
+                        .child(div().w_full().truncate().child(name.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(id) = latest {
+                                this.select(id, window, cx);
+                            }
+                        })),
+                ),
+            )
+            .child(self.new_session_button(index, &name, cx))
+            .into_any_element()
+    }
+
+    /// The Sessions of `space`, each followed by its Children.
+    fn session_rows(&self, space: &Space, cx: &Context<Self>) -> Vec<AnyElement> {
         let name = space_name(&space.directory);
         let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
         // Rows deeper than this are below a collapsed Parent.
         let mut hidden_below = None;
-        let rows: Vec<AnyElement> = space
+        space
             .tree()
             .into_iter()
             .filter_map(|(depth, session)| {
@@ -519,7 +625,7 @@ impl SpacesView {
                 let row = div()
                     .flex_1()
                     .min_w_0()
-                    .child(self.session_row(session, status, cx));
+                    .child(self.session_row(session, status, &name, cx));
                 // Room for the toggle in every row, so that they line up.
                 let toggle = (!parents.is_empty()).then(|| {
                     let toggle = parents
@@ -532,26 +638,23 @@ impl SpacesView {
                         .pl(px(12. * depth as f32))
                         .children(toggle)
                         .child(row)
+                        .child(self.close_button(session, cx))
                         .into_any_element(),
                 )
             })
-            .collect();
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.clone()),
-                    )
-                    .child(self.new_session_button(index, &name, cx)),
-            )
-            .children(rows)
-            .into_any_element()
+            .collect()
+    }
+
+    fn close_button(&self, session: &Session, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let id = session.id;
+        let title = shown_title(session);
+        Button::new(SharedString::from(format!("close-{id}")))
+            .ghost()
+            .xsmall()
+            .icon(IconName::X)
+            .accessibility_label(tr(format!("Close {title}"), format!("{title} 닫기")))
+            .tooltip(tr("Close Session", "Session 닫기"))
+            .on_click(cx.listener(move |this, _, window, cx| this.close(id, window, cx)))
     }
 
     /// The `+` of the Space at `index`. It asks which Agent, when there is more than one.
@@ -623,6 +726,7 @@ impl SpacesView {
         &self,
         session: &Session,
         status: Status,
+        space: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = session.id;
@@ -630,24 +734,44 @@ impl SpacesView {
         let (status, color) = match status {
             Status::Working => (tr("working", "작업 중"), cx.theme().info),
             Status::NeedsYou => (tr("needs you", "확인 필요"), cx.theme().warning),
-            Status::Done => (tr("done", "완료"), cx.theme().muted_foreground),
+            Status::Done => (tr("done", "완료"), cx.theme().success),
+            Status::Idle => (tr("idle", "대기"), cx.theme().muted_foreground),
         };
         Button::new(SharedString::from(format!("session-{id}")))
             .ghost()
             .small()
             .w_full()
+            // Two lines: what it is, then where.
+            .h_auto()
+            .py_1()
             .selected(self.selected == Some(id))
-            .accessibility_label(format!("{title}, {status}"))
+            .accessibility_label(format!("{title}, {status}, {space}"))
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .gap_2()
-                    .child(div().size_2().flex_none().rounded_full().bg(color))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(div().flex_none().text_xs().text_color(color).child(status)),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(div().size_2().flex_none().rounded_full().bg(color))
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                            .child(div().flex_none().text_xs().text_color(color).child(status)),
+                    )
+                    .child(
+                        div()
+                            .pl_4()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(space.to_owned()),
+                    ),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
     }
+}
+
+fn heading(text: &'static str) -> impl IntoElement {
+    div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
 
 /// What a row calls `session`.

@@ -274,7 +274,7 @@ fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
     let mut window = home.window();
 
     let id = window.registry.latest().unwrap();
-    assert_eq!(window.status(id), Status::Done);
+    assert_eq!(window.status(id), Status::Idle);
     assert_eq!(window.items(id)[1], reply("Hel", true));
     assert!(
         matches!(&window.items(id)[2], Item::ToolCall(call) if call.status == ToolStatus::Stopped)
@@ -312,7 +312,7 @@ fn stopping_the_server_ends_every_agent() {
     assert_eq!(window.sessions().count(), 2);
     for session in window.sessions() {
         assert_eq!(session.read_only, Some(ReadOnly::AgentCannotContinue));
-        assert_eq!(session.conversation.status(), Status::Done);
+        assert_eq!(session.conversation.status(), Status::Idle);
     }
 }
 
@@ -1959,4 +1959,124 @@ fn a_boolean_model_setting_is_selected_saved_and_restored() {
         replied(&turn(&mut window, next, "first")),
         "a/Medium/32K/fast"
     );
+}
+
+#[test]
+fn a_finished_turn_is_done_until_seen_and_idle_for_every_window() {
+    let home = Home::new(r#"[{"load_session": []}, {"reply": "Hello"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    assert_eq!(window.status(id), Status::Idle);
+    window.prompt(id, "hi");
+    window.until(id, done);
+    let mut other = home.window();
+    assert_eq!(other.status(id), Status::Done);
+
+    window.client.send(Request::Seen { session: id });
+
+    window.until(id, |s| s.conversation.status() == Status::Idle);
+    other.until(id, |s| s.conversation.status() == Status::Idle);
+
+    // Seen also holds after a restart.
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.status(id), Status::Idle);
+    window.prompt(id, "again");
+    window.until(id, done);
+}
+
+#[test]
+fn closing_a_session_closes_its_children_and_ends_their_agents_for_good() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["pid", ["pid"]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, _)] = parent_and_child(&mut window, &home);
+    let pids: Vec<String> = [parent, child]
+        .into_iter()
+        .map(|id| {
+            let before = window.items(id).len();
+            window.prompt(id, "pid");
+            window.until(id, |s| {
+                s.conversation.items().len() == before + 2 && done(s)
+            });
+            window
+                .session(id)
+                .conversation
+                .latest_reply()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    let other = window.open_session(&home);
+    window.prompt(other, "stay");
+    window.until(other, done);
+    let mut second = home.window();
+
+    window.client.send(Request::Close { session: parent });
+
+    for window in [&mut window, &mut second] {
+        while window.sessions().count() > 1 {
+            window.next();
+        }
+        assert_eq!(window.sessions().next().unwrap().id, other);
+    }
+    for pid in &pids {
+        for _ in 0..500 {
+            if is_running(pid) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(!is_running(pid), "{pid} is running");
+    }
+    // A prompt for a closed one starts nothing.
+    window.prompt(parent, "on");
+    loop {
+        if let Change::Unsent { session, .. } = window.next() {
+            assert_eq!(session, parent);
+            break;
+        }
+    }
+
+    // They stay closed, with their records kept.
+    home.stop();
+    let window = home.window();
+    let titles: Vec<_> = window.sessions().map(|s| s.title().unwrap()).collect();
+    assert_eq!(titles, ["stay"]);
+    let sessions = std::fs::read_dir(home.directory().join("sessions")).unwrap();
+    assert_eq!(sessions.count(), 3);
+}
+
+#[test]
+fn a_closed_child_answers_its_waiting_parent_and_takes_nothing_more() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["busy", [{{"wait": 60000}}]]}},
+            {{"when": ["await", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, from), (child, to)] = parent_and_child(&mut window, &home);
+    window.prompt(child, "busy");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    window.prompt(parent, "await");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    thread::sleep(Duration::from_millis(500));
+
+    window.client.send(Request::Close { session: child });
+
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+    let waited: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+    assert_eq!(waited["reason"], "done");
+    assert_eq!(waited["sessions"][0]["id"], to.as_str());
+    assert_eq!(waited["sessions"][0]["status"], "done");
+
+    let refused = home.send(&from, &to, "one");
+    assert!(refused.contains("is closed"), "{refused}");
+    // Without ids, only the open Children.
+    window.prompt(parent, "await");
+    window.until(parent, |s| s.conversation.items().len() == 6 && done(s));
+    let said = window.reply_of(parent);
+    assert!(said.contains("no Child Session"), "{said}");
 }
