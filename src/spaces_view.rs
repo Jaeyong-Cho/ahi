@@ -17,9 +17,7 @@ use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
-use ahi::registry::{
-    Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId, space_name,
-};
+use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
@@ -388,7 +386,7 @@ impl SpacesView {
             ),
             &Closing::Space(space) => {
                 let space = self.registry.read(cx).space(space);
-                let name = space.map(|s| space_name(&s.directory)).unwrap_or_default();
+                let name = space.map(Space::name).unwrap_or_default();
                 let title = tr(format!("Close {name}?"), format!("{name}을(를) 닫을까요?"));
                 (title, tr("Close Space", "Space 닫기"))
             }
@@ -782,7 +780,7 @@ impl SpacesView {
 
     /// The Space at `index`, which shows [`shown_tab`] of it when clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
-        let name: SharedString = space_name(&space.directory).into();
+        let name: SharedString = space.name().into();
         let latest = shown_tab(space);
         let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
@@ -810,7 +808,7 @@ impl SpacesView {
 
     /// The Sessions of `space`, each followed by its Children.
     fn session_rows(&self, space: &Space, cx: &Context<Self>) -> Vec<AnyElement> {
-        let name = space_name(&space.directory);
+        let name = space.name();
         let parents: HashSet<SessionId> = space.sessions.iter().filter_map(|s| s.parent).collect();
         // Rows deeper than this are below a collapsed Parent.
         let mut hidden_below = None;
@@ -870,7 +868,7 @@ impl SpacesView {
         space: &Space,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = space_name(&space.directory);
+        let name = space.name();
         let space = space.id;
         Button::new(("new-terminal", index))
             .ghost()

@@ -14,6 +14,10 @@ opens another. The terminals and conversations of a Space are tabs. A shell goes
 window is closed, until it exits, which closes its tab, or the Server stops. Windows has no
 terminals yet.
 
+A Space is named after the directory that its first tab is in, and `~` at home: `cd` there and the
+name follows. Running `ahi` in a directory goes to the oldest open Space that is now in it, and adds
+one when there is none.
+
 When the Server starts again, the tabs are as you left them, also after it was killed: in their
 order and with their names, each terminal with a new shell in the directory that the last one was
 in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
