@@ -48,6 +48,7 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "ahi ask",
             "--model <value>",
             "--effort <value>",
+            "--role <name>",
             "stdin",
             "\"body\"",
             "\"questions\"",

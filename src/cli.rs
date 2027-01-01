@@ -11,7 +11,7 @@ use crate::mcp;
 use crate::protocol::{Choices, Message, Request};
 
 /// `ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] [--model <value>]
-/// [--effort <value>]`.
+/// [--effort <value>] [--role <name>]`.
 pub fn start(args: impl Iterator<Item = OsString>) -> ExitCode {
     print(started(args))
 }
@@ -70,7 +70,7 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
     let usage = || {
         usage(
             "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
-             [--model <value>] [--effort <value>]",
+             [--model <value>] [--effort <value>] [--role <name>]",
         )
     };
     let (mut task, mut agent, mut title, mut directory) = (None, None, None, None);
@@ -82,6 +82,7 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
             Some("--agent") => agent = Some(text(value()?)?),
             Some("--model") => choices.model = Some(text(value()?)?),
             Some("--effort") => choices.effort = Some(text(value()?)?),
+            Some("--role") => choices.role = Some(text(value()?)?),
             Some("--title") => {
                 let given = text(value()?)?;
                 title = given

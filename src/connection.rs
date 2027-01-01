@@ -18,9 +18,10 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory as Category, SessionConfigOptionValue,
-    SessionConfigOptionsCapabilities, SessionConfigSelectOptions, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, StopReason, SystemPrompt, TokenUsageCapabilities,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
+    SessionConfigOptionsCapabilities, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+    SystemPrompt, TokenUsageCapabilities, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcRequest, Responder, V1,
@@ -68,6 +69,9 @@ pub enum Event {
     SettingFailed(String),
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
+    /// What was asked for of the settings of a new session with a Role. The Role says the rest, so
+    /// only these and what changes later are stored.
+    Asked(ModelDefaults),
     /// Whether the new session holds the [`Choices`] it was started with, or why it cannot. For the
     /// Server alone, which prompts it only if it does.
     ChoicesChecked(Result<(), String>),
@@ -191,14 +195,7 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 || matches!(&*o.id.0, "effort" | "reasoning_effort" | "thought_level");
             let (current, choices, toggle) = match o.kind {
                 SessionConfigKind::Select(select) => {
-                    let values = match select.options {
-                        SessionConfigSelectOptions::Ungrouped(v) => v,
-                        SessionConfigSelectOptions::Grouped(groups) => {
-                            groups.into_iter().flat_map(|g| g.options).collect()
-                        }
-                        _ => return None,
-                    };
-                    let choices = values
+                    let choices = select_values(select.options)
                         .into_iter()
                         .map(|v| (v.value.to_string(), v.name))
                         .collect();
@@ -226,6 +223,29 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
         .collect()
 }
 
+/// The id of the setting by which `claude-agent-acp` takes a Role. It is no model setting.
+const ROLE: &str = "agent";
+
+fn select_values(options: SessionConfigSelectOptions) -> Vec<SessionConfigSelectOption> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(values) => values,
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.into_iter().flat_map(|g| g.options).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The Roles that `options` offers. None when it offers no such setting.
+fn roles(options: &[SessionConfigOption]) -> Vec<String> {
+    let setting = options.iter().find(|o| &*o.id.0 == ROLE);
+    let Some(SessionConfigKind::Select(select)) = setting.map(|o| &o.kind) else {
+        return Vec::new();
+    };
+    let values = select_values(select.options.clone()).into_iter();
+    values.map(|v| v.value.to_string()).collect()
+}
+
 /// The settings as their ids and current values, which is how they are stored.
 pub(crate) fn values(settings: &[Setting]) -> ModelDefaults {
     let pairs = settings.iter().map(|s| (s.id.clone(), s.current.clone()));
@@ -243,6 +263,7 @@ struct Offered {
 struct Offer {
     /// `None` until the Agent offers any.
     settings: Option<Vec<Setting>>,
+    roles: Vec<String>,
     /// Whether the session still starts, and so nothing is told of it.
     held: bool,
 }
@@ -251,6 +272,7 @@ impl Offered {
     fn new(events: Sender<Event>) -> Self {
         let offer = Offer {
             settings: None,
+            roles: Vec::new(),
             held: true,
         };
         Self {
@@ -264,8 +286,14 @@ impl Offered {
         offer.settings.clone().unwrap_or_default()
     }
 
+    fn roles(&self) -> Vec<String> {
+        let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.roles.clone()
+    }
+
     fn set(&self, options: Vec<SessionConfigOption>) {
         let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        offer.roles = roles(&options);
         offer.settings = Some(model_settings(options));
         self.tell(&offer);
     }
@@ -327,6 +355,16 @@ async fn select(
     } else {
         SessionConfigOptionValue::value_id(value.to_owned())
     };
+    set_option(connection, session, offered, id, value).await
+}
+
+async fn set_option(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    id: &str,
+    value: SessionConfigOptionValue,
+) -> Result<(), Error> {
     let request = SetSessionConfigOptionRequest::new(session.clone(), id.to_owned(), value);
     let offered = offered.clone();
     in_order(connection, request, move |response| {
@@ -336,25 +374,51 @@ async fn select(
     Ok(())
 }
 
+/// Gives the session `role`, and says why it cannot have it, if it cannot.
+async fn apply_role(
+    connection: &ConnectionTo<Peer>,
+    session: &SessionId,
+    offered: &Offered,
+    role: &str,
+) -> Result<Result<(), String>, Error> {
+    let roles = offered.roles();
+    if roles.is_empty() {
+        return Ok(Err(none_offered("Role")));
+    }
+    if !roles.iter().any(|offered| offered == role) {
+        return Ok(Err(not_available("Role", role, &roles)));
+    }
+    let value = SessionConfigOptionValue::value_id(role.to_owned());
+    match set_option(connection, session, offered, ROLE, value).await {
+        Ok(()) => Ok(Ok(())),
+        Err(error) if is_incoming_transport_closed(&error) => Err(error),
+        Err(error) => Ok(Err(describe(&error))),
+    }
+}
+
 /// Brings the session to the `wanted` settings, and returns those it does not hold in the end. One
 /// setting can reset another, or offer what it lacked, so it goes on until nothing changes.
+///
+/// With a Role, each is asked for even if the Agent says it holds it: it does not say what the
+/// Role set.
 async fn apply_settings(
     connection: &ConnectionTo<Peer>,
     session: &SessionId,
     offered: &Offered,
     mut wanted: ModelDefaults,
+    has_role: bool,
 ) -> Result<Vec<String>, Error> {
     let first = offered.get();
     wanted.sort_by_key(|(id, _)| !first.iter().any(|s| &s.id == id && s.model));
     let mut reasons = HashMap::new();
-    for _ in 0..=wanted.len() {
+    for round in 0..=wanted.len() {
         let before = offered.get();
         for (id, value) in &wanted {
-            if offered
+            let held = offered
                 .get()
                 .iter()
-                .any(|s| &s.id == id && &s.current == value)
-            {
+                .any(|s| &s.id == id && &s.current == value);
+            if held && !(has_role && round == 0) {
                 continue;
             }
             match select(connection, session, offered, id, value).await {
@@ -384,6 +448,21 @@ async fn apply_settings(
         .collect())
 }
 
+fn none_offered(name: &str) -> String {
+    tr(
+        format!("This Agent offers no {name} to choose."),
+        format!("이 Agent는 선택할 {name}을(를) 제공하지 않습니다."),
+    )
+}
+
+fn not_available(name: &str, value: &str, values: &[String]) -> String {
+    let values = values.join(", ");
+    tr(
+        format!("The {name} `{value}` is not available. Available: {values}"),
+        format!("{name} `{value}`은(는) 사용할 수 없습니다. 가능한 값: {values}"),
+    )
+}
+
 /// Puts `value` of the setting that `picks` in `wanted`, in place of any it had, if the Agent
 /// offers it at this moment. `name` is what the user calls that setting.
 fn choose(
@@ -394,18 +473,11 @@ fn choose(
     wanted: &mut ModelDefaults,
 ) -> Result<(String, String), String> {
     let Some(setting) = offered.iter().find(|s| picks(s)) else {
-        return Err(tr(
-            format!("This Agent offers no {name} to choose."),
-            format!("이 Agent는 선택할 {name}을(를) 제공하지 않습니다."),
-        ));
+        return Err(none_offered(name));
     };
     if !setting.choices.iter().any(|(v, _)| v == value) {
-        let values: Vec<&str> = setting.choices.iter().map(|(v, _)| v.as_str()).collect();
-        let values = values.join(", ");
-        return Err(tr(
-            format!("The {name} `{value}` is not available. Available: {values}"),
-            format!("{name} `{value}`은(는) 사용할 수 없습니다. 가능한 값: {values}"),
-        ));
+        let values: Vec<String> = setting.choices.iter().map(|(v, _)| v.clone()).collect();
+        return Err(not_available(name, value, &values));
     }
     let chosen = (setting.id.clone(), value.to_owned());
     wanted.retain(|(id, _)| id != &chosen.0);
@@ -423,6 +495,12 @@ async fn apply_choices(
     choices: &Choices,
 ) -> Result<(Vec<String>, Result<(), String>), Error> {
     let mut chosen = Vec::new();
+    // First, so that the settings after it win over those of the Role.
+    if let Some(role) = &choices.role
+        && let Err(why) = apply_role(connection, session, offered, role).await?
+    {
+        return Ok((Vec::new(), Err(why)));
+    }
     if let Some(value) = &choices.model {
         match choose(&offered.get(), "model", |s| s.model, value, &mut wanted) {
             Ok(choice) => chosen.push(choice),
@@ -453,7 +531,11 @@ async fn apply_choices(
             Err(why) => return Ok((Vec::new(), Err(why))),
         }
     }
-    let failures = apply_settings(connection, session, offered, wanted).await?;
+    let has_role = choices.role.is_some();
+    if has_role {
+        let _ = offered.events.try_send(Event::Asked(wanted.clone()));
+    }
+    let failures = apply_settings(connection, session, offered, wanted, has_role).await?;
     let held = values(&offered.get());
     let checked = if chosen.iter().all(|choice| held.contains(choice)) {
         Ok(())
@@ -491,7 +573,8 @@ enum Operation {
 /// How the ACP session comes to be, and the model settings to bring it to.
 enum Startup {
     New(ModelDefaults, Choices),
-    Resume(String, ModelDefaults),
+    /// With the Role it had.
+    Resume(String, ModelDefaults, Option<String>),
 }
 
 /// The ends that the thread of a Connection holds.
@@ -595,15 +678,16 @@ pub fn connect(
 
 /// Starts `agent` with the session it knows as `session`, for the Session that `id` names. The
 /// history it replays is not passed on: whoever resumes has it already. The session is brought back
-/// to `settings`.
+/// to `role` and `settings`.
 pub fn resume(
     agent: &Agent,
     directory: &Path,
     id: &str,
     session: &str,
     settings: ModelDefaults,
+    role: Option<String>,
 ) -> (Connection, Receiver<Event>) {
-    let startup = Startup::Resume(session.to_owned(), settings);
+    let startup = Startup::Resume(session.to_owned(), settings, role);
     spawn(agent, directory, id, startup)
 }
 
@@ -707,7 +791,7 @@ async fn run(
     // Set while a loaded session replays its history.
     let replaying = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::OnceLock::<SessionId>::new());
-    if let Startup::Resume(id, _) = &startup {
+    if let Startup::Resume(id, ..) = &startup {
         let _ = active.set(SessionId::new(id.clone()));
     }
     let offered = Offered::new(events.clone());
@@ -882,7 +966,8 @@ async fn run(
                     .agent_info
                     .is_some_and(|info| info.name == CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let (session, wanted, choices) = match startup {
+            // `role` is that of a resumed session. That of a new one is among its `choices`.
+            let (session, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {
                     let request = NewSessionRequest::new(directory)
                         .mcp_servers(servers)
@@ -894,9 +979,9 @@ async fn run(
                         }
                     })
                     .await?;
-                    (result.session_id, wanted, choices)
+                    (result.session_id, wanted, choices, None)
                 }
-                Startup::Resume(id, wanted) => {
+                Startup::Resume(id, wanted, role) => {
                     // It was set up well enough to have had the session.
                     *session_loads = Some(true);
                     replaying.store(true, Ordering::Relaxed);
@@ -912,7 +997,7 @@ async fn run(
                     })
                     .await?;
                     replaying.store(false, Ordering::Relaxed);
-                    (id, wanted, Choices::default())
+                    (id, wanted, Choices::default(), role)
                 }
             };
             let _ = active.set(session.clone());
@@ -927,11 +1012,19 @@ async fn run(
                 offered.release();
                 let _ = events.try_send(Event::DefaultsFailed(failures));
                 let _ = events.try_send(Event::ChoicesChecked(checked));
-            } else if wanted.is_empty() {
+            } else if wanted.is_empty() && role.is_none() {
                 offered.release();
             } else {
-                let failures = apply_settings(&connection, &session, &offered, wanted).await?;
+                let mut role_failure = None;
+                if let Some(role) = &role {
+                    let applied = apply_role(&connection, &session, &offered, role).await?;
+                    role_failure = applied.err().map(|why| format!("{ROLE} = {role}. {why}"));
+                }
+                let has_role = role.is_some();
+                let mut failures =
+                    apply_settings(&connection, &session, &offered, wanted, has_role).await?;
                 offered.release();
+                failures.splice(0..0, role_failure);
                 let _ = events.try_send(Event::DefaultsFailed(failures));
             }
             if initialized.agent_capabilities.quota.is_some() {
