@@ -12,6 +12,19 @@ primary() { # primary: whether this is the main checkout, not a linked worktree
   [[ $(git rev-parse --absolute-git-dir) == "$(git rev-parse --path-format=absolute --git-common-dir)" ]]
 }
 
+# Nothing builds in the main checkout, so its compiled dependencies, which new worktrees copy,
+# only stay current if merged worktrees hand theirs over. A unit that main has stays: the
+# worktree's may be older.
+keep_units() { # keep_units <worktree>: move the compiled dependencies that main lacks into it
+  local unit to
+  for unit in "$1"/target/release/build/*/*; do
+    [[ -d $unit && $unit != "$1"/target/release/build/ahi/* ]] || continue
+    to=$PWD/${unit#"$1"/}
+    [[ -e $to ]] && continue
+    mkdir -p "${to%/*}" && mv "$unit" "$to" || :
+  done
+}
+
 WORKTREE='Work in a worktree of its own, so that tasks run in parallel without touching each other:
 git worktree add .claude/worktrees/<name> -b feat/<name> develop
 (or fix/, refactor/, perf/, test/, docs/, chore/, ci/). Merging into develop removes it.'
@@ -54,6 +67,7 @@ post-merge) # git hook: remove the worktree and branch of the work just merged i
       [[ $merged == "merge $branch: "* ]] || continue
       git merge-base --is-ancestor "$branch" develop || continue
       [[ -z $(git -C "$dir" status --porcelain) ]] || continue
+      git diff --quiet "$branch" develop -- Cargo.lock && keep_units "$dir"
       git worktree remove "$dir" && git branch -d "$branch"
     done
   ;;
