@@ -13,4 +13,8 @@ if [[ -n $changed ]] && ! grep -qvE '^(docs|\.github|\.githooks)/|^[^/]+\.md$|^\
   echo 'Nothing that the build or a test reads has changed: no tests to run.'
   exit 0
 fi
-exec cargo test --release --locked "$@"
+# ahi alone is built unoptimised and incrementally, so that an edit rebuilds its tests in seconds.
+# The release build and CI stay optimised, and the dependencies are used as they are.
+exec cargo test --release --locked \
+  --config profile.release.incremental=true \
+  --config profile.release.package.ahi.opt-level=0 "$@"
