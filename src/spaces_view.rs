@@ -379,9 +379,10 @@ impl SpacesView {
     fn any_tab(&self, cx: &App) -> Option<Tab> {
         let registry = self.registry.read(cx);
         let session = registry.latest().map(Tab::Session);
+        // A Terminal that a Session takes the place of is no tab.
         session.or_else(|| {
-            let mut terminals = registry.spaces().iter().flat_map(|s| &s.terminals);
-            terminals.next_back().map(|t| Tab::Terminal(t.id))
+            let mut spaces = registry.spaces().iter().rev();
+            spaces.find_map(|space| space.tabs().pop())
         })
     }
 
@@ -402,10 +403,14 @@ impl SpacesView {
                     .update(cx, |path, cx| path.set_value("", window, cx));
                 self.add_space(directory, window, cx)
             }
-            Change::SessionOpened {
-                session,
-                yours: true,
-            } => self.select(Tab::Session(session), window, cx),
+            Change::SessionOpened { session, yours } => {
+                // A command in the Terminal in front of the user opens one in its place.
+                let opened = self.registry.read(cx).session(session);
+                let terminal = opened.and_then(|s| s.terminal).map(Tab::Terminal);
+                if yours || terminal.is_some_and(|tab| self.selected == Some(tab)) {
+                    self.select(Tab::Session(session), window, cx);
+                }
+            }
             Change::TerminalOpened {
                 terminal,
                 yours: true,
@@ -537,15 +542,16 @@ impl SpacesView {
             Tab::Session(id) => Tab::Session(registry.ancestors(id).last().unwrap_or(id)),
             terminal => terminal,
         };
-        let mut terminals = 0;
         let tabs: Vec<_> = space
             .tabs()
             .into_iter()
             .map(|tab| {
                 let label = match tab {
-                    Tab::Terminal(_) => {
-                        terminals += 1;
-                        format!("{} {terminals}", tr("Terminal", "터미널"))
+                    // Counted with those that a Session takes the place of, to keep its name.
+                    Tab::Terminal(id) => {
+                        let at = space.terminals.iter().position(|t| t.id == id);
+                        let number = at.map_or(0, |at| at + 1);
+                        format!("{} {number}", tr("Terminal", "터미널"))
                     }
                     Tab::Session(id) => registry.session(id).map(shown_title).unwrap_or_default(),
                 };

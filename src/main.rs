@@ -176,12 +176,18 @@ fn mcp_command() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    select_printed_language();
+    // Before `PATH` changes: the program of the user that this may become gets the one it was
+    // run with.
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "shim") {
+        return ahi::shim::run(std::env::args_os().skip(2));
+    }
     if cfg!(target_os = "macos") {
         let path = std::env::var_os("PATH").unwrap_or_default();
         // SAFETY: no other thread has started yet.
         unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
     }
-    select_printed_language();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let host = match first.as_deref().and_then(OsStr::to_str) {

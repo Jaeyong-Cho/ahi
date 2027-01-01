@@ -27,6 +27,9 @@ pub struct Token {
 /// way to it.
 pub const RESUME: &str = "resume";
 
+/// The command of ahi that closes the Session.
+pub const EXIT: &str = "exit";
+
 /// The most files the walk takes: an app started from Finder sits in `/`.
 const MOST_FILES: usize = 20_000;
 

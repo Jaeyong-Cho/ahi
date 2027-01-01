@@ -146,9 +146,10 @@ pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
     client.greet()
 }
 
-/// Says `request`, a [`Request::Start`], [`Request::Send`], [`Request::Wait`] or [`Request::Ask`],
-/// to the Server that runs for `directory`, and returns its [`Message::Started`], [`Message::Sent`],
-/// [`Message::Waited`] or [`Message::Answered`], however long that takes.
+/// Says `request`, a [`Request::Start`], [`Request::Send`], [`Request::Wait`], [`Request::Ask`] or
+/// [`Request::Run`], to the Server that runs for `directory`, and returns its [`Message::Started`],
+/// [`Message::Sent`], [`Message::Waited`], [`Message::Answered`], [`Message::Ended`] or
+/// [`Message::Declined`], however long that takes.
 #[cfg(unix)]
 pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
     let no_server = || io::Error::other(tr("no Server runs", "실행 중인 Server가 없습니다"));
@@ -161,7 +162,9 @@ pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
                 answer @ (Message::Started { .. }
                 | Message::Sent { .. }
                 | Message::Waited(_)
-                | Message::Answered(_)),
+                | Message::Answered(_)
+                | Message::Ended
+                | Message::Declined),
             ) => {
                 return Ok(answer);
             }
