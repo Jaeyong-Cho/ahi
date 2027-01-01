@@ -4,8 +4,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use ahi::connection::Event;
-use ahi::conversation::{Item, Status};
+use ahi::connection::{Event, PermissionRequest};
+use ahi::conversation::{Item, Status, ToolCallUpdate};
 use ahi::registry::{Registry, SessionId, became_needs_you};
 use common::fake;
 use smol::channel::Receiver;
@@ -117,4 +117,73 @@ fn only_coming_to_need_the_user_is_notified() {
             );
         }
     }
+}
+
+#[test]
+fn the_most_urgent_status_of_a_session_and_all_below_it() {
+    use Status::{Done, NeedsYou, Working};
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "[]");
+    let mut registry = Registry::default();
+    let space = registry.add_space(dir.path().into());
+    let (parent, _events) = registry.open_session(space, &agent);
+    let mut child_of = |of| {
+        let child = registry.open_child(of, &agent, dir.path().into(), None);
+        child.unwrap().0
+    };
+    let child = child_of(parent);
+    let grandchild = child_of(child);
+    let sibling = child_of(parent);
+    let urgent = |registry: &Registry, of| {
+        let space = &registry.spaces()[0];
+        space.most_urgent_status(registry.session(of).unwrap())
+    };
+    let prompted = || Event::Prompted("go".into());
+    let asks = Event::PermissionRequested(PermissionRequest {
+        id: 1,
+        tool_call: ToolCallUpdate {
+            id: "call".into(),
+            title: None,
+            kind: None,
+            status: None,
+            content: None,
+        },
+        choices: Vec::new(),
+    });
+    assert_eq!(urgent(&registry, parent), Done);
+
+    // Done is told of over Working, as it may wait to be read.
+    registry.apply(sibling, prompted());
+    assert_eq!(urgent(&registry, parent), Done);
+    assert_eq!(urgent(&registry, sibling), Working);
+    for id in [parent, child, grandchild] {
+        registry.apply(id, prompted());
+    }
+    assert_eq!(urgent(&registry, parent), Working);
+
+    registry.apply(grandchild, asks);
+    assert_eq!(urgent(&registry, parent), NeedsYou);
+    assert_eq!(urgent(&registry, child), NeedsYou);
+    // Nothing above or beside counts.
+    assert_eq!(urgent(&registry, sibling), Working);
+}
+
+#[test]
+fn the_ancestors_of_a_session_are_its_parents_up_to_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = fake(dir.path(), "[]");
+    let mut registry = Registry::default();
+    let space = registry.add_space(dir.path().into());
+    let (parent, _events) = registry.open_session(space, &agent);
+    let mut child_of = |of| {
+        let child = registry.open_child(of, &agent, dir.path().into(), None);
+        child.unwrap().0
+    };
+    let child = child_of(parent);
+    let grandchild = child_of(child);
+    child_of(parent);
+
+    let ancestors = |of| registry.ancestors(of).collect::<Vec<_>>();
+    assert_eq!(ancestors(grandchild), [child, parent]);
+    assert_eq!(ancestors(parent), []);
 }

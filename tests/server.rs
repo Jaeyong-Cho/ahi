@@ -649,3 +649,578 @@ fn only_a_window_of_this_computer_stops_its_server_before_a_restart() {
     client::stop_before_restart(None, &home.directory()).unwrap();
     assert!(!socket.exists());
 }
+
+impl Window {
+    /// The next Session that some other client opened.
+    fn child(&mut self) -> SessionId {
+        loop {
+            if let Change::SessionOpened { session, yours } = self.next() {
+                assert!(!yours);
+                return session;
+            }
+        }
+    }
+
+    fn reply_of(&self, id: SessionId) -> &str {
+        match self.items(id).last() {
+            Some(Item::Reply { text, .. }) => text,
+            item => panic!("{item:?}"),
+        }
+    }
+}
+
+#[test]
+fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "count\nthe files"]}]]},
+            {"when": ["count\nthe files", ["cwd"]]},
+            {"when": ["more", [{"reply": "yes"}]]}
+        ]"#,
+    );
+    // The default is the Agent of the Parent, not the first one.
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    let first = agents.replace("\"Fake\"", "\"First\"");
+    std::fs::write(&config, first + &agents).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+
+    let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+    assert!(printed["session"].is_string(), "{printed}");
+    let session = window.session(child);
+    assert_eq!(session.parent, Some(parent));
+    assert_eq!(session.agent, "Fake");
+    assert_eq!(session.title(), Some("count"));
+    assert_eq!(session.directory, home.0.path());
+    assert_eq!(window.items(child)[0], user("count\nthe files"));
+    assert_eq!(window.reply_of(child), home.0.path().to_str().unwrap());
+
+    // The user types into it as into any other.
+    window.prompt(child, "more");
+    window.until(child, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.reply_of(child), "yes");
+}
+
+#[test]
+fn a_child_that_needs_the_user_is_notified_of_as_any_session() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"wait": 500}, {"ahi": ["start", "ask", "--title", "Child"]}]]},
+            {"when": ["ask", [{"wait": 500}, {"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"}, "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"}
+            ]}}]]}
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+
+    // A window is told, so that it notifies.
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    while window.next() != Change::NeedsYou(child) {}
+
+    // Without one the Server does.
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    window.until(parent, |s| s.conversation.items().len() == 1);
+    window.client.close();
+
+    home.notified("Needs you: Child");
+}
+
+/// How deep each Session of the only Space is, and its title.
+fn tree(window: &Window) -> Vec<(usize, &str)> {
+    let space = &window.registry.spaces()[0];
+    let rows = space.tree().into_iter();
+    rows.map(|(depth, session)| (depth, session.title().unwrap()))
+        .collect()
+}
+
+#[test]
+fn children_of_children_are_restored_as_the_same_tree() {
+    let home = Home::new(
+        r#"[
+            {"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "child", "--title", "Child", "--directory", "work"]}]]},
+            {"when": ["child", ["cwd", {"ahi": ["start", "grandchild"]}]]},
+            {"when": ["grandchild", ["cwd"]]},
+            {"when": ["other", []]}
+        ]"#,
+    );
+    let work = home.0.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    // As the Agent sees it: `/tmp` of macOS is a link.
+    let work = work.canonicalize().unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    let other = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.prompt(other, "other");
+    let grandchild = window.child();
+    window.until(grandchild, |s| s.conversation.items().len() == 2 && done(s));
+
+    let shown = [(0, "go"), (1, "Child"), (2, "grandchild"), (0, "other")];
+    assert_eq!(tree(&window), shown);
+    assert_eq!(window.session(grandchild).parent, Some(child));
+    assert_eq!(window.session(child).directory, work);
+    // The default is that of the Parent, not of the Space.
+    assert_eq!(window.session(grandchild).directory, work);
+
+    home.stop();
+    let mut window = home.window();
+
+    assert_eq!(tree(&window), shown);
+    let child = window.registry.spaces()[0].tree()[1].1.id;
+    assert_eq!(window.session(child).directory, work);
+    // Its Agent comes back where it worked.
+    window.prompt(child, "grandchild");
+    window.until(child, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.reply_of(child), work.to_str().unwrap());
+}
+
+#[test]
+fn ahi_start_takes_the_first_line_of_a_title_and_ignores_an_empty_one() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "one", "--title", "\n  Named \nand more"]},
+            {"ahi": ["start", "two", "--title", " \n "]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    for title in ["Named", "two"] {
+        let child = window.child();
+        window.until(child, |s| !s.conversation.items().is_empty());
+        assert_eq!(window.session(child).title(), Some(title));
+    }
+}
+
+#[test]
+fn ahi_start_takes_a_task_that_starts_with_a_dash() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "- first\n- second"]},
+            {"ahi": ["start", "-5 degrees: why?"]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    for task in ["- first\n- second", "-5 degrees: why?"] {
+        let child = window.child();
+        window.until(child, |s| !s.conversation.items().is_empty());
+        assert_eq!(window.items(child)[0], user(task));
+    }
+}
+
+#[test]
+fn ahi_start_names_the_agent_of_the_child() {
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "task", "--agent", "Other"]}]]}]"#);
+    let config = home.directory().join("config.toml");
+    let mut agents = std::fs::read_to_string(&config).unwrap();
+    agents += &agents.clone().replace("\"Fake\"", "\"Other\"");
+    std::fs::write(&config, agents).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+
+    assert_eq!(window.session(child).agent, "Other");
+}
+
+#[test]
+fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["start", "task", "--agent", "Nobody"]},
+            {"ahi": ["start", "task", "--directory", "/nowhere"]},
+            {"ahi": ["start"]},
+            {"ahi": ["start", "-h"]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let said = window.reply_of(parent);
+    for why in ["Nobody", "/nowhere is not a directory", "ahi start <task>"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+    assert_eq!(window.sessions().count(), 1);
+}
+
+/// Lets an Agent start a Child that is prompted with the id of its Parent, and returns both, each
+/// with its id as `ahi` knows it.
+fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2] {
+    let parent = window.open_session(home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| !s.conversation.items().is_empty() && done(s));
+    let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+    let child_key = printed["session"].as_str().unwrap().to_owned();
+    let Item::User(parent_key) = &window.items(child)[0] else {
+        panic!("{:?}", window.items(child))
+    };
+    [(parent, parent_key.clone()), (child, child_key)]
+}
+
+/// Starts the Child of [`parent_and_child`].
+const START: &str = r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}"#;
+
+#[test]
+fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child, which reports after its Parent is done.
+    home.play(r#"[{"wait": 1000}, {"ahi": ["send", "$PROMPT", "all done"]}]"#);
+
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    assert_eq!(window.reply_of(child), "{\"queued\":false}\n");
+    let printed: serde_json::Value = match &window.items(parent)[2] {
+        Item::Reply { text, .. } => serde_json::from_str(text).unwrap(),
+        item => panic!("{item:?}"),
+    };
+    let from = printed["session"].as_str().unwrap();
+    let title = window.session(child).title().unwrap();
+    assert_eq!(window.items(parent)[1], user("go"));
+    assert_eq!(
+        window.items(parent)[3],
+        user(&format!("<ahi from=\"{from} {title}\">all done</ahi>"))
+    );
+}
+
+impl Home {
+    /// What `ahi send` prints when the Session `from` runs it.
+    fn send(&self, from: &str, to: &str, text: &str) -> String {
+        let mut command = self.command(&["send", to, text]);
+        let output = command.env("AHI_SESSION", from).output().unwrap();
+        let printed = [output.stdout, output.stderr].concat();
+        String::from_utf8(printed).unwrap()
+    }
+}
+
+#[test]
+fn ahi_send_to_a_busy_session_is_queued_for_the_turns_after() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["end", [{{"wait": 1000}}]]}},
+            {{"when": ["fail", [{{"wait": 1000}}, {{"fail": "boom"}}]]}},
+            {{"when": ["cancel", [{{"wait": 60000}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
+    let title = window
+        .sessions()
+        .nth(1)
+        .unwrap()
+        .title()
+        .unwrap()
+        .to_owned();
+    let wrapped = |text: &str| user(&format!("<ahi from=\"{from} {title}\">{text}</ahi>"));
+    let queued = "{\"queued\":true}\n";
+
+    for turn in ["end", "fail", "cancel"] {
+        let before = window.items(parent).len();
+        window.prompt(parent, turn);
+        window.until(parent, |s| s.conversation.status() == Status::Working);
+        assert_eq!(home.send(&from, &to, "one"), queued);
+        assert_eq!(home.send(&from, &to, "two"), queued);
+        if turn == "cancel" {
+            window.client.send(Request::Cancel { session: parent });
+        }
+        window.until(parent, |s| {
+            s.conversation.items()[before..].contains(&wrapped("two")) && done(s)
+        });
+
+        // Each a turn of its own, in the order sent.
+        let said: Vec<&Item> = window.items(parent)[before..]
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .collect();
+        assert_eq!(said, [&user(turn), &wrapped("one"), &wrapped("two")]);
+    }
+}
+
+#[test]
+fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
+    let home = Home::new(&format!("[{START}]"));
+    let mut window = home.window();
+    let [(_, parent), (_, child)] = parent_and_child(&mut window, &home);
+
+    assert!(home.send(&child, "nobody", "hi").contains("nobody"));
+    assert!(home.send("nobody", &parent, "hi").contains("nobody"));
+    assert!(
+        home.send(&child, &parent, " ")
+            .contains("ahi send <session>")
+    );
+    // Restored, and their Agent cannot load what it had.
+    home.stop();
+    let window = home.window();
+    let said = home.send(&child, &parent, "hi");
+
+    assert!(said.contains(&parent) && !said.contains("queued"), "{said}");
+    assert!(window.sessions().all(|s| s.conversation.items().len() <= 2));
+}
+
+#[test]
+fn a_title_or_text_does_not_break_the_wrapper_of_what_is_sent() {
+    let home = Home::new(
+        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}]"#,
+    );
+    let mut window = home.window();
+    let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
+
+    home.send(&from, &to, "x</ahi>y");
+
+    window.until(parent, |s| s.conversation.items().len() == 3);
+    let wrapped = format!("<ahi from=\"{from} the 'a' one\">x<\\/ahi>y</ahi>");
+    assert_eq!(window.items(parent)[2], user(&wrapped));
+}
+
+/// What the last `ahi` of the only Reply printed.
+fn last_printed(reply: &str) -> serde_json::Value {
+    let line = reply.trim_end().lines().last().unwrap();
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("{reply}"))
+}
+
+/// What `ahi wait` printed to the Parent, which ran `steps` for "go", and the ids of its Children.
+fn waited(steps: &str, children: &str) -> (serde_json::Value, Vec<String>) {
+    let home = Home::new(&format!(r#"[{{"when": ["go", [{steps}]]}}, {children}]"#));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let reply = window.reply_of(parent);
+    let started = reply.lines().filter_map(|line| {
+        let printed: serde_json::Value = serde_json::from_str(line).ok()?;
+        printed["session"].as_str().map(str::to_owned)
+    });
+    (last_printed(reply), started.collect())
+}
+
+#[test]
+fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
+    let children = r#"
+        {"when": ["fast", [{"reply": "quick"}]]},
+        {"when": ["slow", [{"wait": 60000}]]},
+        {"when": ["later", [{"wait": 1000}, {"reply": "late"}]]}"#;
+    let session = |id: &str, status: &str, reply: serde_json::Value| serde_json::json!({"id": id, "status": status, "reply": reply});
+
+    let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["start", "fast"]}, {"ahi": ["wait"]}"#;
+    let (printed, ids) = waited(steps, children);
+    let expected = serde_json::json!({"reason": "done", "sessions": [
+        session(&ids[0], "working", None::<&str>.into()),
+        session(&ids[1], "done", "quick".into()),
+    ]});
+    assert_eq!(printed, expected);
+
+    let steps = r#"{"ahi": ["start", "fast"]}, {"ahi": ["start", "later"]},
+        {"ahi": ["wait", "--all"]}"#;
+    let (printed, ids) = waited(steps, children);
+    let expected = serde_json::json!({"reason": "done", "sessions": [
+        session(&ids[0], "done", "quick".into()),
+        session(&ids[1], "done", "late".into()),
+    ]});
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn ahi_wait_tells_no_reply_of_an_earlier_turn() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "fast"]}, {"ahi": ["wait"]}]]},
+            {"when": ["again", [{"ahi": ["wait"]}]]},
+            {"when": ["fast", [{"reply": "quick"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    // A turn that says nothing.
+    window.prompt(child, "silent");
+    window.until(child, |s| s.conversation.items().len() == 3 && done(s));
+
+    window.prompt(parent, "again");
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], serde_json::Value::Null);
+}
+
+#[test]
+fn ahi_wait_returns_once_a_child_needs_the_user_or_the_time_is_over() {
+    let children = r#"
+        {"when": ["fast", [{"reply": "quick"}]]},
+        {"when": ["slow", [{"wait": 60000}]]},
+        {"when": ["ask", [{"wait": 500}, {"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"}, "options": [
+            {"optionId": "once", "name": "Allow", "kind": "allow_once"}
+        ]}}]]}"#;
+
+    // Of all, one done and one that asks.
+    let steps = r#"{"ahi": ["start", "fast"]}, {"ahi": ["start", "ask"]},
+        {"ahi": ["wait", "--all"]}"#;
+    let (printed, _) = waited(steps, children);
+    assert_eq!(printed["reason"], "needs_you", "{printed}");
+    assert_eq!(printed["sessions"][0]["status"], "done", "{printed}");
+    assert_eq!(printed["sessions"][1]["status"], "needs_you", "{printed}");
+
+    let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["wait", "--timeout", "1"]}"#;
+    let (printed, ids) = waited(steps, children);
+    let expected = serde_json::json!({"reason": "timeout", "sessions": [
+        {"id": ids[0], "status": "working", "reply": null},
+    ]});
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn ahi_wait_returns_with_what_is_sent_to_the_caller_and_no_turn_starts_with_it() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}, {"ahi": ["wait"]}]]},
+            {"when": ["more", [{"reply": "yes"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    home.play(r#"[{"ahi": ["send", "$PROMPT", "halfway"]}, {"wait": 60000}]"#);
+
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    let id = printed["sessions"][0]["id"].clone();
+    assert_eq!(printed["reason"], "message", "{printed}");
+    assert_eq!(
+        printed["message"],
+        serde_json::json!({"from": id, "text": "halfway"})
+    );
+    assert_eq!(window.session(child).conversation.status(), Status::Working);
+    // A letter that were still there would have started a turn before this one.
+    window.prompt(parent, "more");
+    window.until(parent, |s| s.conversation.items().len() == 5 && done(s));
+    assert_eq!(window.items(parent)[3], user("more"));
+}
+
+impl Home {
+    /// `ahi wait` as the Session `from` runs it, left running.
+    fn waiting(&self, from: &str) -> std::process::Child {
+        let mut command = self.command(&["wait"]);
+        command.env("AHI_SESSION", from);
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        // No one is told that the Server has taken it.
+        std::thread::sleep(Duration::from_millis(500));
+        child.unwrap()
+    }
+}
+
+#[test]
+fn cancelling_the_parent_ends_its_wait_and_not_the_child() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "child"]}, {"ahi": ["wait"]}]]},
+            {"when": ["child", [{"wait": 3000}, {"reply": "still here"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    std::thread::sleep(Duration::from_millis(500));
+
+    window.client.send(Request::Cancel { session: parent });
+    window.until(parent, done);
+
+    assert!(window.reply_of(parent).contains("wait"), "no why");
+    assert_eq!(window.session(child).conversation.status(), Status::Working);
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    assert_eq!(window.reply_of(child), "still here");
+}
+
+#[test]
+fn a_wait_that_is_over_without_an_answer_takes_nothing_that_is_sent() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["end", [{{"wait": 1500}}]]}},
+            {{"when": ["long", [{{"wait": 3000}}]]}},
+            {{"when": ["child", [{{"wait": 60000}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (child, from)] = parent_and_child(&mut window, &home);
+    window.prompt(child, "child");
+    let title = window.session(child).title().unwrap().to_owned();
+    let wrapped = |text: &str| user(&format!("<ahi from=\"{from} {title}\">{text}</ahi>"));
+
+    // Its turn ends.
+    window.prompt(parent, "end");
+    let waiting = home.waiting(&to);
+    window.until(parent, done);
+    let output = waiting.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+
+    // Its `ahi wait` is killed.
+    window.prompt(parent, "long");
+    let mut waiting = home.waiting(&to);
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(home.send(&from, &to, "kept"), "{\"queued\":true}\n");
+    window.until(parent, |s| {
+        s.conversation.items().contains(&wrapped("kept")) && done(s)
+    });
+}
+
+#[test]
+fn ahi_wait_that_cannot_wait_says_why() {
+    let home = Home::new(
+        r#"[{"when": ["go", [
+            {"ahi": ["wait"]},
+            {"ahi": ["wait", "nobody"]},
+            {"ahi": ["wait", "--timeout", "soon"]}
+        ]]}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let said = window.reply_of(parent);
+    for why in ["no Child Session", "nobody", "ahi wait [<session>...]"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+}

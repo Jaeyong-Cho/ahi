@@ -1,4 +1,5 @@
 pub mod block;
+pub mod cli;
 pub mod client;
 pub mod completion;
 pub mod config;
