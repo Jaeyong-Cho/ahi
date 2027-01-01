@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
-use ahi::protocol::{ReadOnly, Request, VERSION};
+use ahi::protocol::{PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
@@ -2079,4 +2079,172 @@ fn a_closed_child_answers_its_waiting_parent_and_takes_nothing_more() {
     window.until(parent, |s| s.conversation.items().len() == 6 && done(s));
     let said = window.reply_of(parent);
     assert!(said.contains("no Child Session"), "{said}");
+}
+
+/// Opens a Session, has it say the id that its Agent knows it by, and closes it.
+fn closed_session(window: &mut Window, home: &Home) -> String {
+    let id = window.open_session(home);
+    let conversation = turn(window, id, "session");
+    let acp = replied(&conversation).to_owned();
+    window.client.send(Request::Close { session: id });
+    while window.registry.session(id).is_some() {
+        window.next();
+    }
+    acp
+}
+
+/// The past conversations that the Server lists for the Session.
+fn conversations(window: &mut Window, session: SessionId) -> Vec<PastConversation> {
+    window.client.send(Request::Conversations { session });
+    loop {
+        if let Change::Conversations {
+            session: of,
+            conversations,
+            problem,
+        } = window.next()
+        {
+            assert_eq!((of, problem), (session, None));
+            return conversations;
+        }
+    }
+}
+
+const SESSIONS: &str = r#"[{"load_session": []}, {"when": ["session", ["session"]]}]"#;
+
+#[test]
+fn closed_sessions_and_conversations_made_outside_are_listed_once_newest_first() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let acp = closed_session(&mut window, &home);
+    let current = window.open_session(&home);
+    home.play(&format!(
+        r#"[{{"load_session": []}}, {{"listed": [
+            ["outside-old", "Long ago", "2000-01-01T00:00:00Z"],
+            ["{acp}", "As the Agent calls it", "2001-01-01T00:00:00Z"],
+            ["outside-new", "Later", "2999-01-01T00:00:00+09:00"]
+        ]}}]"#
+    ));
+
+    let listed = conversations(&mut window, current);
+
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|c| (c.id.as_str(), c.title.as_deref(), c.open))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("outside-new", Some("Later"), false),
+            (acp.as_str(), Some("session"), false),
+            ("outside-old", Some("Long ago"), false),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_that_cannot_list_gives_only_what_ahi_stored() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let acp = closed_session(&mut window, &home);
+    // Kept across a restart.
+    home.stop();
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    let listed = conversations(&mut window, current);
+
+    let listed: Vec<_> = listed.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(listed, [acp.as_str()]);
+}
+
+/// Chooses `conversation` in place of the Session, and returns what the window is then to show.
+fn resume_in_place(window: &mut Window, session: SessionId, conversation: &str) -> SessionId {
+    window.client.send(Request::Resume {
+        session,
+        conversation: conversation.into(),
+    });
+    loop {
+        match window.next() {
+            Change::SessionOpened {
+                session,
+                yours: true,
+            } => {
+                while window.sessions().count() > 1 {
+                    window.next();
+                }
+                return session;
+            }
+            Change::Resumed(session) => return session,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_closed_session_is_reopened_in_the_place_of_the_current_one() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let acp = closed_session(&mut window, &home);
+    let current = window.open_session(&home);
+    window.prompt(current, "stay");
+    window.until(current, done);
+
+    let resumed = resume_in_place(&mut window, current, &acp);
+
+    assert_eq!(window.items(resumed)[0], user("session"));
+    assert!(window.registry.session(current).is_none());
+    // It goes on in the session it had, and stays open while the other stays closed.
+    assert_eq!(replied(&turn(&mut window, resumed, "session")), acp);
+    home.stop();
+    let mut window = home.window();
+    let titles: Vec<_> = window.sessions().map(|s| s.title().unwrap()).collect();
+    assert_eq!(titles, ["session"]);
+    let open = window.registry.latest().unwrap();
+    // The one that was closed for it can be chosen again.
+    let listed = conversations(&mut window, open);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title.as_deref(), Some("stay"));
+}
+
+#[test]
+fn a_conversation_made_outside_is_opened_with_its_history() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    home.play(
+        r#"[{"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}, {"said": "Thanks"}]},
+            {"when": ["session", ["session"]]}]"#,
+    );
+
+    let resumed = resume_in_place(&mut window, current, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+
+    let history = [user("Fix it"), reply("Fixed.", true), user("Thanks")];
+    assert_eq!(window.items(resumed), history);
+    assert!(window.registry.session(current).is_none());
+    assert_eq!(replied(&turn(&mut window, resumed, "session")), "outside-1");
+    // The history is ahi's from now on.
+    home.stop();
+    let window = home.window();
+    let resumed = window.registry.latest().unwrap();
+    assert_eq!(window.items(resumed).len(), 5);
+    assert_eq!(window.items(resumed)[..3], history);
+}
+
+#[test]
+fn a_conversation_that_is_open_is_only_selected() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let first = window.open_session(&home);
+    let acp = replied(&turn(&mut window, first, "session")).to_owned();
+    let current = window.open_session(&home);
+    let listed = conversations(&mut window, current);
+    assert_eq!(
+        (listed[0].id.as_str(), listed[0].open),
+        (acp.as_str(), true)
+    );
+
+    assert_eq!(resume_in_place(&mut window, current, &acp), first);
+
+    assert_eq!(window.sessions().count(), 2);
 }

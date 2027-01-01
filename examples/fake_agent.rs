@@ -77,6 +77,11 @@ enum Step {
     /// The Agent can load a session, and replays these steps as its history: replies, tool calls,
     /// or a failure to load.
     LoadSession(Vec<Step>),
+    /// In the history of [`Step::LoadSession`]: what the user sent.
+    Said(String),
+    /// The Agent can list its sessions, and has these: each an id, a title and when it was last
+    /// active, as ISO 8601. One to a page.
+    Listed(Vec<(String, String, String)>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -181,6 +186,11 @@ fn main() -> Result<()> {
         _ => None,
     });
     let loads = history.is_some();
+    let listed = steps.iter().find_map(|step| match step {
+        Step::Listed(listed) => Some(listed.clone()),
+        _ => None,
+    });
+    let lists = listed.is_some();
     let named = steps.iter().find_map(|step| match step {
         Step::Named(name) => Some(name.clone()),
         _ => None,
@@ -273,15 +283,34 @@ fn main() -> Result<()> {
                         toggle.store(toggles && takes_boolean, Ordering::Relaxed);
                         let mut capabilities = AgentCapabilities::new().load_session(loads);
                         let mut response = InitializeResponse::new(request.protocol_version);
+                        let mut sessions = SessionCapabilities::new();
+                        if lists {
+                            sessions = sessions.list(SessionListCapabilities::new());
+                        }
                         if let Some(name) = named.clone() {
-                            capabilities = capabilities.session_capabilities(
-                                SessionCapabilities::new()
-                                    .system_prompt(SessionSystemPromptCapabilities::new()),
-                            );
+                            sessions =
+                                sessions.system_prompt(SessionSystemPromptCapabilities::new());
                             response = response.agent_info(Implementation::new(name, "0"));
                         }
+                        capabilities = capabilities.session_capabilities(sessions);
                         responder.respond(response.agent_capabilities(capabilities))
                     }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: ListSessionsRequest, responder, _| {
+                    let listed = listed.clone().unwrap_or_default();
+                    let page: usize = request.cursor.map_or(0, |cursor| cursor.parse().unwrap());
+                    let sessions = listed.iter().skip(page).take(1);
+                    let sessions = sessions.map(|(id, title, updated)| {
+                        SessionInfo::new(id.clone(), request.cwd.clone().unwrap_or_default())
+                            .title(title.clone())
+                            .updated_at(updated.clone())
+                    });
+                    let next = (page + 1 < listed.len()).then(|| (page + 1).to_string());
+                    let response = ListSessionsResponse::new(sessions.collect::<Vec<_>>());
+                    responder.respond(response.next_cursor(next))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -332,6 +361,9 @@ fn main() -> Result<()> {
                             let update = match step.clone() {
                                 Step::Reply(text) => {
                                     SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()))
+                                }
+                                Step::Said(text) => {
+                                    SessionUpdate::UserMessageChunk(ContentChunk::new(text.into()))
                                 }
                                 Step::Tool(call) => SessionUpdate::ToolCall(call),
                                 Step::Fail(message) => {
@@ -474,6 +506,8 @@ fn main() -> Result<()> {
                                 Step::Commands(_)
                                 | Step::CommandsAfter(_)
                                 | Step::LoadSession(_)
+                                | Step::Said(_)
+                                | Step::Listed(_)
                                 | Step::Named(_)
                                 | Step::ModelId(_)
                                 | Step::SlowSelect(_)
