@@ -52,6 +52,10 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             instructions.contains("asks for a subagent"),
             "{instructions}"
         );
+        assert!(
+            instructions.contains("opens a closed Child Session again"),
+            "{instructions}"
+        );
         // How to ask, as no tool says what `ahi ask` takes.
         for part in [
             "ahi ask",
