@@ -23,4 +23,5 @@ The auto mode of Claude Code blocks that command without more: its classifier re
 - With one of those options, `ahi start` answers only once the Child is connected and holds the values.
 - A skill that Claude Code itself runs in a subagent, without those tools, can still go unseen.
 - The exception is prose for a classifier, so a later Claude Code may judge it differently.
+- `$defaults` brings the built-in rules back for a user who replaced them in `autoMode.allow`, in the Sessions of ahi alone.
 - Codex keeps its own subagents until a way to turn them off is settled.
