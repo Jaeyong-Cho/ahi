@@ -17,6 +17,7 @@ pub mod search_path;
 pub mod server;
 pub mod store;
 pub mod update;
+pub mod usage;
 
 /// For a program that is run on Windows: no console flashes up.
 #[cfg(windows)]

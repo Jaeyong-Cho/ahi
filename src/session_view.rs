@@ -3,17 +3,21 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::protocol::{ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
+use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
+    popover::Popover,
+    progress::Progress,
     text::{MarkdownExtensions, TextView, TextViewStyle},
     v_flex,
 };
@@ -26,6 +30,9 @@ use crate::diagram_view::Diagrams;
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::tool_call_view::ToolCallView;
+
+/// A narrower window has no usage bars in its status line: the numbers stay.
+const BARS_FROM: Pixels = px(800.);
 
 /// A card that a key is meant for.
 enum Reveal {
@@ -129,6 +136,13 @@ impl SessionView {
             self.composer
                 .update(cx, |composer, cx| composer.set_commands(&commands, cx));
         }
+    }
+
+    /// Has the Server tell what the Agent of this Session offers and uses, resuming it if need be.
+    fn inspect(&self) {
+        let _ = self
+            .requests
+            .try_send(Request::Inspect { session: self.id });
     }
 
     /// Puts the cursor in the prompt input.
@@ -425,14 +439,9 @@ fn reply_style() -> TextViewStyle {
 fn status_line(
     c: &ahi::conversation::Conversation,
     panel: Option<Panel>,
+    bars: bool,
     cx: &Context<SessionView>,
 ) -> Div {
-    let context = c
-        .context
-        .map(|(used, size)| format!("{:.0}%", 100.0 * used as f64 / size as f64))
-        .unwrap_or("—".into());
-    let count = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or("—".into());
-    let tokens = c.tokens.as_ref();
     let models = c
         .settings
         .iter()
@@ -456,61 +465,30 @@ fn status_line(
     } else {
         format!("{models} ▾")
     };
-    let meters = c
-        .quota
-        .iter()
-        .map(|m| {
-            format!(
-                "{} {}",
-                m.name,
-                m.percent.map(|p| format!("{p:.0}%")).unwrap_or("—".into())
-            )
-        })
-        .collect::<Vec<_>>();
-    let quota = if meters.is_empty() {
-        tr("Account —", "계정 —").to_owned()
-    } else {
-        meters.join(" · ")
-    };
-    let total = count(tokens.map(|t| t.total));
-    let summary = tr(
-        format!("Context {context}     Session {total} tokens     {quota}"),
-        format!("컨텍스트 {context}     세션 {total} 토큰     {quota}"),
-    );
-    let mut buttons = h_flex().flex_wrap().gap_1();
-    for (kind, id, label, name) in [
-        (
-            Panel::Model,
-            "model",
-            models,
-            tr("Model settings", "모델 설정"),
-        ),
-        (Panel::Usage, "usage", summary, tr("Usage", "사용량")),
-    ] {
-        buttons = buttons.child(
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .label(label)
-                .accessibility_label(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.panel = (this.panel != Some(kind)).then_some(kind);
-                    if this.panel.is_some() {
-                        let _ = this
-                            .requests
-                            .try_send(Request::Inspect { session: this.id });
-                    }
-                    cx.notify();
-                })),
-        );
-    }
+    let model = Button::new("model")
+        .ghost()
+        .xsmall()
+        .label(models)
+        .accessibility_label(tr("Model settings", "모델 설정"))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.panel = (this.panel != Some(Panel::Model)).then_some(Panel::Model);
+            if this.panel.is_some() {
+                this.inspect();
+            }
+            cx.notify();
+        }));
     let mut line = v_flex()
         .px_4()
         .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(buttons);
+        .child(h_flex().flex_wrap().gap_1().child(model).child(usage(
+            c,
+            panel == Some(Panel::Usage),
+            bars,
+            cx,
+        )));
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
     }
@@ -528,31 +506,148 @@ fn status_line(
                     .children(c.default_failures.iter().cloned()),
             );
     }
-    match panel {
-        None => return line,
-        Some(Panel::Model) => return line.child(model_settings(c, cx)),
-        Some(Panel::Usage) => {}
+    if panel == Some(Panel::Model) {
+        line = line.child(model_settings(c, cx));
     }
-    let input = count(tokens.and_then(|t| t.input));
-    let output = count(tokens.and_then(|t| t.output));
-    let cost = c.cost.as_deref().unwrap_or("—");
-    let mut details = v_flex()
-        .id("usage-details")
-        .max_h(px(190.))
-        .overflow_y_scroll()
-        .gap_1()
+    line
+}
+
+/// The usage in the status line, and the popover above it with the details.
+fn usage(
+    c: &ahi::conversation::Conversation,
+    open: bool,
+    bars: bool,
+    cx: &Context<SessionView>,
+) -> Popover {
+    let context = c
+        .context
+        .map(|(used, size)| 100.0 * used as f64 / size as f64);
+    let total = count(c.tokens.as_ref().map(|t| t.total));
+    let mut summary = h_flex()
+        .flex_wrap()
+        .gap_x_3()
+        .child(
+            h_flex()
+                .gap_1()
+                .child(tr("Context", "컨텍스트"))
+                .child(level("context-bar", context, bars, cx)),
+        )
         .child(tr(
-            format!("Input {input}   Output {output}   Cost {cost}"),
-            format!("입력 {input}   출력 {output}   비용 {cost}"),
+            format!("Session {total} tokens"),
+            format!("세션 {total} 토큰"),
         ));
-    for (meter, label) in c.quota.iter().zip(meters) {
-        let reset = meter.reset.as_deref().unwrap_or("—");
-        details = details.child(tr(
-            format!("{label}   Resets {reset}"),
-            format!("{label}   초기화 {reset}"),
-        ));
+    for (index, meter) in c.quota.iter().enumerate() {
+        summary = summary.child(h_flex().gap_1().child(meter.name.clone()).child(level(
+            ("quota-bar", index),
+            meter.percent,
+            bars,
+            cx,
+        )));
     }
-    line.child(details)
+    if c.quota.is_empty() {
+        summary = summary.child(tr("Account —", "계정 —"));
+    }
+    let tokens = c.tokens.clone();
+    let cost = c.cost.clone();
+    let quota = c.quota.clone();
+    Popover::new("usage-popover")
+        .anchor(Anchor::BottomLeft)
+        .open(open)
+        .on_open_change(cx.listener(|this, &open, window, cx| {
+            if open {
+                this.panel = Some(Panel::Usage);
+                this.inspect();
+            } else {
+                // The model settings may have taken its place.
+                if this.panel == Some(Panel::Usage) {
+                    this.panel = None;
+                }
+                // On the next frame: Reply text under an outside click takes the focus later
+                // than this, in a deferred call of its own.
+                cx.on_next_frame(window, |this, window, cx| this.focus(window, cx));
+            }
+            cx.notify();
+        }))
+        .trigger(
+            Button::new("usage")
+                .ghost()
+                .xsmall()
+                .h_auto()
+                .min_h_5()
+                .accessibility_label(tr("Usage", "사용량"))
+                .child(summary),
+        )
+        .content(move |_, _, cx| {
+            let row = |name: &'static str, value: String| {
+                h_flex().justify_between().child(name).child(value)
+            };
+            let mut details = v_flex()
+                .id("usage-details")
+                .w(px(340.))
+                .max_h(px(190.))
+                .overflow_y_scroll()
+                .gap_1()
+                .text_xs()
+                .child(row(
+                    tr("Input tokens", "입력 토큰"),
+                    count(tokens.as_ref().and_then(|t| t.input)),
+                ))
+                .child(row(
+                    tr("Output tokens", "출력 토큰"),
+                    count(tokens.as_ref().and_then(|t| t.output)),
+                ))
+                .child(row(tr("Cost", "비용"), cost.clone().unwrap_or("—".into())));
+            for (index, meter) in quota.iter().enumerate() {
+                let reset =
+                    meter
+                        .reset
+                        .as_deref()
+                        .map(|reset| match time_left(reset, SystemTime::now()) {
+                            Some(left) => {
+                                tr(format!("Resets in {left}"), format!("{left} 후 초기화"))
+                            }
+                            None => tr(format!("Resets {reset}"), format!("초기화 {reset}")),
+                        });
+                details = details.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(meter.name.clone()))
+                        // One width, so that the bars line up.
+                        .child(level(("reset-bar", index), meter.percent, true, cx).w(px(80.)))
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .text_right()
+                                .child(reset.unwrap_or("—".into())),
+                        ),
+                );
+            }
+            details
+        })
+}
+
+fn count(tokens: Option<u64>) -> String {
+    tokens.map(short_count).unwrap_or("—".into())
+}
+
+/// A share of a limit, as a bar and a number, both in the warning colour when nearly full.
+fn level(id: impl Into<ElementId>, percent: Option<f64>, bar: bool, cx: &App) -> Div {
+    let warning = percent
+        .is_some_and(nearly_full)
+        .then_some(cx.theme().warning);
+    let bar = percent.filter(|_| bar).map(|percent| {
+        Progress::new(id)
+            .xsmall()
+            .w(px(40.))
+            .value(percent as f32)
+            .when_some(warning, |this, color| this.color(color))
+    });
+    let number = percent.map_or("—".into(), |percent| format!("{percent:.0}%"));
+    h_flex().gap_1().children(bar).child(
+        div()
+            .when_some(warning, |this, color| this.text_color(color))
+            .child(number),
+    )
 }
 
 fn model_settings(
@@ -717,7 +812,8 @@ impl Render for SessionView {
             .enumerate()
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
-        let line = status_line(&session.conversation, self.panel, cx);
+        let bars = window.viewport_size().width >= BARS_FROM;
+        let line = status_line(&session.conversation, self.panel, bars, cx);
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             if answered {
