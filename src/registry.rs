@@ -594,7 +594,16 @@ impl Registry {
                 session.acp = Some(acp.clone());
                 session.unsaved = true;
             }
-            Event::Asked(settings) => session.settings = settings.clone(),
+            Event::Asked(asked) => {
+                for (id, value) in asked {
+                    match session.settings.iter_mut().find(|(held, _)| held == id) {
+                        Some((_, held)) if held == value => continue,
+                        Some((_, held)) => held.clone_from(value),
+                        None => session.settings.push((id.clone(), value.clone())),
+                    }
+                    session.unsaved = true;
+                }
+            }
             Event::Settings(settings) => {
                 let mut confirmed = connection::values(settings);
                 if session.role.is_some() {

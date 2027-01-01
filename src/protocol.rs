@@ -84,6 +84,7 @@ pub enum Request {
         /// Absolute. `None` is that of the Parent.
         directory: Option<PathBuf>,
         /// With any, the answer waits for the Agent to take them.
+        #[serde(default)]
         choices: Choices,
     },
     /// `ahi send`, which the Agent of the Session `from` runs: `to` is prompted with `text`, after

@@ -101,8 +101,8 @@ pub enum Event {
     },
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
-    /// What was asked for of the settings of a new session with a Role. The Role says the rest, so
-    /// only these and what changes later are stored.
+    /// What was asked for of the settings of a session with a Role, as it starts or later. The Role
+    /// says the rest, so only these and what changes later are stored.
     Asked(ModelDefaults),
     /// Whether the new session holds the [`Choices`] it was started with, or why it cannot. For the
     /// Server alone, which prompts it only if it does.
@@ -534,6 +534,11 @@ async fn apply_settings(
         .collect())
 }
 
+/// A Role that a reopened session cannot have, as a failed Agent Model Default is told.
+fn role_failure(role: &str, why: &str) -> String {
+    format!("{ROLE} = {role}. {why}")
+}
+
 fn none_offered(name: &str) -> String {
     tr(
         format!("This Agent offers no {name} to choose."),
@@ -582,13 +587,19 @@ async fn apply_choices(
 ) -> Result<(Vec<String>, Result<(), String>), Error> {
     let mut chosen = Vec::new();
     // First, so that the settings after it win over those of the Role.
+    let mut role_refused = None;
     if let Some(role) = &choices.role
         && let Err(why) = apply_role(connection, session, offered, role).await?
     {
-        return Ok((Vec::new(), Err(why)));
+        if choices.model.is_some() || choices.effort.is_some() {
+            return Ok((Vec::new(), Err(why)));
+        }
+        // A reopened Role Child comes here, and is still to have its other settings.
+        role_refused = Some((role_failure(role, &why), why));
     }
     if let Some(value) = &choices.model {
-        match choose(&offered.get(), "model", |s| s.model, value, &mut wanted) {
+        let name = tr("model", "모델");
+        match choose(&offered.get(), name, |s| s.model, value, &mut wanted) {
             Ok(choice) => chosen.push(choice),
             Err(why) => return Ok((Vec::new(), Err(why))),
         }
@@ -612,7 +623,8 @@ async fn apply_choices(
                 _ => {}
             }
         }
-        match choose(&offered.get(), "effort", |s| s.effort, value, &mut wanted) {
+        let name = tr("effort", "추론 강도");
+        match choose(&offered.get(), name, |s| s.effort, value, &mut wanted) {
             Ok(choice) => chosen.push(choice),
             Err(why) => return Ok((Vec::new(), Err(why))),
         }
@@ -621,7 +633,11 @@ async fn apply_choices(
     if has_role {
         let _ = offered.events.try_send(Event::Asked(wanted.clone()));
     }
-    let failures = apply_settings(connection, session, offered, wanted, has_role).await?;
+    let mut failures = apply_settings(connection, session, offered, wanted, has_role).await?;
+    if let Some((failure, why)) = role_refused {
+        failures.insert(0, failure);
+        return Ok((failures, Err(why)));
+    }
     let held = values(&offered.get());
     let checked = if chosen.iter().all(|choice| held.contains(choice)) {
         Ok(())
@@ -1112,15 +1128,15 @@ async fn run(
             } else if wanted.is_empty() && role.is_none() {
                 offered.release();
             } else {
-                let mut role_failure = None;
+                let mut refused = None;
                 if let Some(role) = &role {
                     let applied = apply_role(&connection, &session, &offered, role).await?;
-                    role_failure = applied.err().map(|why| format!("{ROLE} = {role}. {why}"));
+                    refused = applied.err().map(|why| role_failure(role, &why));
                 }
                 let mut failures =
                     apply_settings(&connection, &session, &offered, wanted, has_role).await?;
                 offered.release();
-                failures.splice(0..0, role_failure);
+                failures.splice(0..0, refused);
                 let _ = events.try_send(Event::DefaultsFailed(failures));
             }
             let _ = events.try_send(Event::Ready);
@@ -1159,9 +1175,16 @@ async fn run(
                 let text = match text {
                     Operation::Prompt(text) => skills.as_sent(text).await,
                     Operation::Apply { client, settings } => {
+                        let mut asked = settings.clone();
                         let failures =
                             apply_settings(&connection, &session, &offered, settings, has_role)
                                 .await?;
+                        if has_role {
+                            // One that the Agent already reported is no change, and is stored too.
+                            let held = values(&offered.get());
+                            asked.retain(|setting| held.contains(setting));
+                            let _ = events.try_send(Event::Asked(asked));
+                        }
                         let _ = events.try_send(Event::Applied { client, failures });
                         // After what it came to is sent, for `clear_defaults` to follow it.
                         applying.fetch_sub(1, Ordering::SeqCst);

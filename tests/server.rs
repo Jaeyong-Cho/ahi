@@ -16,7 +16,7 @@ use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::picks::Picks;
-use ahi::protocol::{ListedAgent, ReadOnly, Request, VERSION};
+use ahi::protocol::{Choices, ListedAgent, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId};
 use common::fake;
@@ -924,13 +924,7 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     // Reopened, it keeps them, even if its Agent forgot.
     window.client.close();
     home.stop();
-    for entry in std::fs::read_dir(home.0.path()).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy();
-        if name.starts_with("fake-model-") {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
+    forget(&home);
     let mut window = home.window();
     let child = window.sessions().find(|s| s.parent.is_some()).unwrap().id;
     assert_eq!(replied(&turn(&mut window, child, "again")), "b/High/128K");
@@ -1031,7 +1025,7 @@ fn forget(home: &Home) {
     }
 }
 
-/// A Parent whose `go` starts a Child with `options`, and that Child once it replied to its task.
+/// Opens a Parent and says `go` to it. The Child that it starts, once that replied to its task.
 fn child_started_with(home: &Home, window: &mut Window) -> SessionId {
     let parent = window.open_session(home);
     window.prompt(parent, "go");
@@ -1123,6 +1117,82 @@ fn a_role_that_is_gone_when_the_child_reopens_is_reported() {
     let failures = &window.session(child).conversation.default_failures;
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].starts_with("agent = reviewer."), "{failures:?}");
+}
+
+#[test]
+fn a_value_picked_for_a_role_child_that_its_agent_already_reports_is_applied_and_kept() {
+    // The Agent says it holds `a`, which is not what the Role runs.
+    let home = Home::new(&with_role(r#""--role","reviewer""#));
+    let mut window = home.window();
+    let child = child_started_with(&home, &mut window);
+
+    apply(&mut window, child, &[("model", "a")]);
+
+    let said = replied(&turn(&mut window, child, "more")).to_owned();
+    assert_eq!(said, "reviewer/aa/Medium/32K");
+    window.client.close();
+    let (_window, _, said) = reopened_child(&home);
+    assert_eq!(said, "reviewer/aa/Medium/32K");
+}
+
+#[test]
+fn a_role_child_without_an_acp_session_reports_its_gone_role_and_takes_the_rest() {
+    let home = Home::new(&with_role(r#""--role","reviewer","--model","b""#));
+    let mut window = home.window();
+    child_started_with(&home, &mut window);
+    window.client.close();
+    home.stop();
+    // As a record whose Agent never made a session.
+    for entry in std::fs::read_dir(home.directory().join("sessions")).unwrap() {
+        let file = entry.unwrap().path().join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if !record["role"].is_null() {
+            record.as_object_mut().unwrap().remove("acp");
+            std::fs::write(&file, record.to_string()).unwrap();
+        }
+    }
+    home.play(r#"["status","model_settings"]"#);
+
+    let (window, child, said) = reopened_child(&home);
+
+    assert_eq!(said, "b/Medium/32K");
+    let failures = &window.session(child).conversation.default_failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].starts_with("agent = reviewer."), "{failures:?}");
+}
+
+#[test]
+fn a_start_of_an_ahi_that_sends_no_choices_is_taken() {
+    let line = r#"{"start":{"parent":"p","task":"t","agent":null,"title":null,"directory":null}}"#;
+
+    let request: Request = serde_json::from_str(line).unwrap();
+
+    assert!(matches!(request, Request::Start { choices, .. } if choices == Choices::default()));
+}
+
+#[test]
+fn a_refusal_in_korean_names_the_model_and_the_effort_in_korean() {
+    let home = Home::new(
+        r#"["status",
+            {"when":["go",[
+                {"ahi":["start","task","--model","z"]},
+                {"ahi":["start","task","--effort","High"]}
+            ]]},
+            "model_settings"]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    for why in ["모델 `z`", "선택할 추론 강도"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
 }
 
 #[test]
