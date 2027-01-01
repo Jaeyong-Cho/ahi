@@ -52,10 +52,15 @@ pub enum Request {
     OpenSession {
         space: SpaceId,
         agent: String,
+        /// The tab of the Space that the window last had in front, in whose directory the Session
+        /// is to be. Without one, that of [`crate::registry::Space::shown_tab`].
+        from: Option<Tab>,
     },
     /// Starts a shell for a new Terminal in the Space.
     OpenTerminal {
         space: SpaceId,
+        /// As of [`Request::OpenSession`].
+        from: Option<Tab>,
     },
     /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
     /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is

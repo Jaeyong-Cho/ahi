@@ -12,8 +12,9 @@ record.
 On macOS and Linux, Add Space opens a new Space with your shell in your home directory, without
 asking for a folder: `cd` to where you work. Running `ahi` in a project directory opens the Space of
 that directory. The `+` of a Space opens another terminal. The terminals and conversations of a
-Space are tabs. A shell goes on while the window is closed, until it exits, which closes its tab, or
-the Server stops. Windows has no terminals yet.
+Space are tabs. A new tab, also one of an Agent from the `+` menu, starts where the tab that you last
+had in front in that Space now is. A shell goes on while the window is closed, until it exits, which
+closes its tab, or the Server stops. Windows has no terminals yet.
 
 A Space is named after the directory that its first tab is in, and `~` at home: `cd` there and the
 name follows. Running `ahi` in a directory goes to the oldest open Space that is now in it, and adds
@@ -22,7 +23,7 @@ one when there is none.
 When the Server starts again, the tabs are as you left them, also after it was killed: in their
 order and with their names, each terminal with a new shell in the directory that the last one was
 in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
-again.
+again. Where a directory is gone, a shell starts in your home directory.
 
 Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
 terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
