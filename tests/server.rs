@@ -388,6 +388,25 @@ fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
 }
 
 #[test]
+fn a_wait_by_id_of_another_session_leaves_a_child_for_its_parent_to_be_told_of() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    home.play(&format!(r#"[{{"ahi": ["wait", "{to}"]}}]"#));
+    let other = window.open_session(&home);
+    turn_of(&mut window, other, "one");
+    assert_eq!(told(&window, other), [(to.clone(), "completed".into())]);
+    window.client.send(Request::Close { session: child });
+
+    turn_of(&mut window, parent, "all");
+    assert_eq!(told(&window, parent), [(to, "completed".into())]);
+}
+
+#[test]
 fn ahi_wait_tells_of_a_child_closed_in_its_turn_as_cancelled() {
     let home = Home::new(&format!(
         r#"[{START},
