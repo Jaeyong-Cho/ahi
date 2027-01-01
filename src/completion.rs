@@ -23,6 +23,10 @@ pub struct Token {
     pub query: String,
 }
 
+/// The command of ahi itself, which lists past conversations. An Agent's of the same name gives
+/// way to it.
+pub const RESUME: &str = "resume";
+
 /// The most files the walk takes: an app started from Finder sits in `/`.
 const MOST_FILES: usize = 20_000;
 

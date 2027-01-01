@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
-use crate::connection::{self, Event};
+use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{Awaited, Letter, Message, Reason, Request, Snapshot, VERSION, Waited};
 use crate::question::{Answer, Question};
-use crate::registry::{Registry, SessionId};
+use crate::registry::{Registry, Session, SessionId};
 use crate::store::Store;
 
 /// How long a change waits for more of them before it is saved: a Reply grows many times a second.
@@ -36,6 +36,8 @@ enum Input {
     Agent(SessionId, Event),
     /// The time of the [`Waiter`] of this client is over.
     TimedOut(ClientId),
+    /// What an Agent listed, for the [`Request::Conversations`] of this client about the Session.
+    Listed(ClientId, SessionId, Result<Vec<Listed>, String>),
 }
 
 /// A client of the Server: a window, or one that only commands it.
@@ -231,6 +233,7 @@ impl Server {
                     self.waited(client, &waiter, Reason::Timeout);
                 }
             }
+            Input::Listed(client, session, listed) => self.listed(client, session, listed),
             // Recorded as the prompt was taken, ahead of anything else in the queue.
             Input::Agent(_, Event::Prompted(_)) => {}
             Input::Agent(session, Event::DefaultsRequested { client, save }) => {
@@ -339,6 +342,11 @@ impl Server {
                 }
             }
             Request::Close { session } => self.close(session),
+            Request::Conversations { session } => self.list(client, session),
+            Request::Resume {
+                session,
+                conversation,
+            } => self.open_conversation(client, session, &conversation),
             Request::Seen { session } => {
                 let shown = self.registry.session(session);
                 // A turn that is open now is yet to be seen.
@@ -418,8 +426,85 @@ impl Server {
         );
     }
 
+    /// Asks the Agent of the Session what it has, which comes back as [`Input::Listed`].
+    fn list(&mut self, client: ClientId, session: SessionId) {
+        let Some(open) = self.registry.session(session) else {
+            return;
+        };
+        let (name, directory) = (open.agent.clone(), open.directory.clone());
+        let Some(agent) = self.agent(client, &name) else {
+            return;
+        };
+        let listed = connection::list(&agent, &directory);
+        let inputs = self.inputs.clone();
+        smol::spawn(async move {
+            if let Ok(listed) = listed.recv().await {
+                let _ = inputs.try_send(Input::Listed(client, session, listed));
+            }
+        })
+        .detach();
+    }
+
+    fn listed(&self, client: ClientId, session: SessionId, listed: Result<Vec<Listed>, String>) {
+        let Some(open) = self.registry.session(session) else {
+            return;
+        };
+        let (listed, problem) = match listed {
+            Ok(listed) => (listed, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let mut conversations = self
+            .registry
+            .conversations(&open.agent, &open.directory, listed);
+        // It is what the user would leave.
+        conversations.retain(|past| {
+            let of = self.registry.conversation(&open.agent, &past.id);
+            of.is_none_or(|of| of.id != session)
+        });
+        let message = Message::Conversations {
+            session,
+            conversations,
+            problem,
+        };
+        self.tell(client, message);
+    }
+
+    /// Has `conversation` of the Agent of `current` open in place of that.
+    fn open_conversation(&mut self, client: ClientId, current: SessionId, conversation: &str) {
+        let Some(session) = self.registry.session(current).filter(|s| s.open) else {
+            return;
+        };
+        let (name, directory) = (session.agent.clone(), session.directory.clone());
+        let known = self.registry.conversation(&name, conversation);
+        if let Some(open) = known.filter(|s| s.open) {
+            let session = open.id;
+            return self.tell(client, Message::Resumed { session });
+        }
+        // Before anything is closed for it.
+        if self.agent(client, &name).is_none() {
+            return;
+        }
+        let space = self.registry.space_of(current).expect("found above");
+        let space = space.directory.clone();
+        // Closed first, as the one to open may be below it. Told last, so that no window has
+        // nothing selected in between.
+        let closed = self.registry.close(current);
+        let id = self.registry.reopen(&name, conversation, space, directory);
+        if self.registry.session(id).is_some_and(Session::unread) {
+            self.resume(client, id);
+        }
+        self.opened(client, id);
+        self.closed(closed);
+    }
+
     fn close(&mut self, session: SessionId) {
-        for id in self.registry.close(session) {
+        let closed = self.registry.close(session);
+        self.closed(closed);
+    }
+
+    /// Ends what goes with the Sessions that the Registry closed, and tells the windows.
+    fn closed(&mut self, sessions: Vec<SessionId>) {
+        for id in sessions {
             self.inboxes.remove(&id);
             self.end_waits(id);
             self.end_asks(id);
@@ -431,9 +516,10 @@ impl Server {
 
     /// Tells the windows of the new Session of `id`, which `client` asked for.
     fn opened(&self, client: ClientId, id: SessionId) {
+        let agents = self.config().agents;
         let space = self.registry.space_of(id).expect("just opened");
         let session = self.registry.session(id).expect("just opened");
-        let session = session.snapshot(None);
+        let session = session.snapshot(session.read_only(&agents));
         self.broadcast(|window| Message::SessionOpened {
             directory: space.directory.clone(),
             session: session.clone(),
@@ -691,7 +777,12 @@ impl Server {
             let Some(agent) = self.agent(client, &name) else {
                 return;
             };
+            let unread = self.registry.session(id).is_some_and(Session::unread);
             if let Some(events) = self.registry.resume(id, &agent) {
+                // Ahead of what the Agent replays, and of any prompt.
+                if unread {
+                    self.record(id, Event::Loading);
+                }
                 self.forward(id, events);
             }
         }
@@ -706,6 +797,11 @@ impl Server {
             return false;
         }
         self.resume(client, id);
+        // It may have its history to read first.
+        let session = self.registry.session(id);
+        if session.is_some_and(|s| s.conversation.status().turn_open()) {
+            return false;
+        }
         self.start_turn(id, text)
     }
 

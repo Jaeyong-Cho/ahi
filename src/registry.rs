@@ -5,14 +5,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use smol::channel::Receiver;
 
 use crate::config::Agent;
-use crate::connection::{self, Connection, Event};
+use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
-use crate::protocol::{Message, ReadOnly, SessionSnapshot, SpaceSnapshot};
+use crate::protocol::{Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot};
 use crate::store::{AcpSession, AgentDefaults, ModelDefaults, Record, Store};
 
 /// Tells a Session apart from every other one of a [`Registry`].
@@ -66,6 +67,30 @@ impl Session {
         self.open && self.connection.is_none() && self.acp.as_ref().is_none_or(|acp| acp.loads)
     }
 
+    /// Whether it is the conversation that `agent` knows as `conversation`.
+    fn is_of(&self, agent: &str, conversation: &str) -> bool {
+        let acp = self.acp.as_ref();
+        self.agent == agent && acp.is_some_and(|acp| acp.id == conversation)
+    }
+
+    /// Whether [`Registry::resume`] is to read its history from the Agent.
+    pub fn unread(&self) -> bool {
+        self.acp.as_ref().is_some_and(|acp| acp.unread)
+    }
+
+    /// Why a window is to take no prompt for it. `agents` are those of `config.toml`.
+    pub fn read_only(&self, agents: &[Agent]) -> Option<ReadOnly> {
+        if self.connection.is_some() {
+            None
+        } else if !agents.iter().any(|agent| agent.name == self.agent) {
+            Some(ReadOnly::NoSuchAgent)
+        } else if !self.resumable() {
+            Some(ReadOnly::AgentCannotContinue)
+        } else {
+            None
+        }
+    }
+
     /// As a window is to hold it.
     pub fn snapshot(&self, read_only: Option<ReadOnly>) -> SessionSnapshot {
         SessionSnapshot {
@@ -111,6 +136,14 @@ pub enum Change {
     },
     /// The mirror no longer holds the Session.
     SessionClosed(SessionId),
+    /// What this window asked to list for the Session.
+    Conversations {
+        session: SessionId,
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+    },
+    /// The conversation that this window chose is open in this Session.
+    Resumed(SessionId),
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
@@ -267,17 +300,6 @@ impl Registry {
     /// The open Sessions of all Spaces, for a window that attaches. `agents` are those of
     /// `config.toml`.
     pub fn snapshot(&self, agents: &[Agent]) -> Vec<SpaceSnapshot> {
-        let read_only = |session: &Session| {
-            if session.connection.is_some() {
-                None
-            } else if !agents.iter().any(|agent| agent.name == session.agent) {
-                Some(ReadOnly::NoSuchAgent)
-            } else if !session.resumable() {
-                Some(ReadOnly::AgentCannotContinue)
-            } else {
-                None
-            }
-        };
         self.spaces
             .iter()
             .map(|space| SpaceSnapshot {
@@ -286,7 +308,7 @@ impl Registry {
                     .sessions
                     .iter()
                     .filter(|session| session.open)
-                    .map(|session| session.snapshot(read_only(session)))
+                    .map(|session| session.snapshot(session.read_only(agents)))
                     .collect(),
             })
             .collect()
@@ -328,6 +350,16 @@ impl Registry {
             }
             Message::Problem(problem) => Change::Problem(problem),
             Message::Unsent { session, text } => Change::Unsent { session, text },
+            Message::Conversations {
+                session,
+                conversations,
+                problem,
+            } => Change::Conversations {
+                session,
+                conversations,
+                problem,
+            },
+            Message::Resumed { session } => Change::Resumed(session),
             // Only for `ahi`.
             Message::Started { .. }
             | Message::Sent { .. }
@@ -465,6 +497,7 @@ impl Registry {
         let (directory, key) = (&session.directory, &session.key);
         let settings = session.settings.clone();
         let (connection, events) = match &session.acp {
+            Some(acp) if acp.unread => connection::load(agent, directory, key, &acp.id),
             Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
             None => connection::connect(agent, directory, key, settings),
         };
@@ -519,12 +552,8 @@ impl Registry {
         name: Option<String>,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
+        let (id, now, key) = self.next_session();
         let space = &mut self.spaces[space];
-        self.opened += 1;
-        let id = SessionId(self.opened);
-        let now = now();
-        // Unlike the id, never that of an earlier run, or of another window of the app.
-        let key = format!("{now}-{}-{}", std::process::id(), id);
         let defaults = self
             .agent_defaults
             .get(&agent.name)
@@ -550,6 +579,111 @@ impl Registry {
             read_only: None,
         });
         (id, events)
+    }
+
+    /// The id of a new Session, the time, and what the Store is to know it by.
+    fn next_session(&mut self) -> (SessionId, u64, String) {
+        self.opened += 1;
+        let id = SessionId(self.opened);
+        let now = now();
+        // Unlike the id, never that of an earlier run, or of another window of the app.
+        let key = format!("{now}-{}-{}", std::process::id(), id);
+        (id, now, key)
+    }
+
+    /// The conversations of `agent` in `directory` that can be resumed, the newest first: those of
+    /// the Sessions, open or closed, and those that the Agent `listed`.
+    pub fn conversations(
+        &self,
+        agent: &str,
+        directory: &Path,
+        listed: Vec<Listed>,
+    ) -> Vec<PastConversation> {
+        let mut found: HashMap<String, PastConversation> = HashMap::new();
+        for listed in listed {
+            let updated = listed.updated.as_deref();
+            let updated = updated.and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+            let past = PastConversation {
+                id: listed.id.clone(),
+                title: listed.title,
+                changed: updated.and_then(|at| u64::try_from(at.timestamp_millis()).ok()),
+                open: false,
+            };
+            found.insert(listed.id, past);
+        }
+        let stored = self.sessions().filter(|session| {
+            session.agent == agent
+                && session.directory == directory
+                // One with nothing in it is no conversation to go back to.
+                && !session.conversation.items().is_empty()
+        });
+        for session in stored {
+            let Some(acp) = &session.acp else {
+                continue;
+            };
+            let past = found.entry(acp.id.clone()).or_insert(PastConversation {
+                id: acp.id.clone(),
+                title: None,
+                changed: None,
+                open: false,
+            });
+            past.title = session.title().map(str::to_owned).or(past.title.take());
+            past.changed = past.changed.max(Some(session.changed));
+            past.open |= session.open;
+        }
+        let mut found: Vec<PastConversation> = found.into_values().collect();
+        found.sort_by(|a, b| (b.changed, &a.id).cmp(&(a.changed, &b.id)));
+        found
+    }
+
+    /// The Session of the conversation that `agent` knows as `conversation`, an open one first.
+    pub fn conversation(&self, agent: &str, conversation: &str) -> Option<&Session> {
+        let sessions = self.sessions();
+        let of = sessions.filter(|session| session.is_of(agent, conversation));
+        of.max_by_key(|session| session.open)
+    }
+
+    /// Opens the Session of `conversation` again, or else a new one in the Space of `space` for one
+    /// that ahi does not have, which [`Registry::resume`] then reads from the Agent.
+    pub fn reopen(
+        &mut self,
+        agent: &str,
+        conversation: &str,
+        space: PathBuf,
+        directory: PathBuf,
+    ) -> SessionId {
+        let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
+        if let Some(session) = sessions.find(|s| s.is_of(agent, conversation)) {
+            session.open = true;
+            session.changed = now();
+            session.unsaved = true;
+            return session.id;
+        }
+        let (id, now, key) = self.next_session();
+        let space = self.add_space(space);
+        self.spaces[space].sessions.push(Session {
+            id,
+            agent: agent.to_owned(),
+            conversation: Conversation::default(),
+            directory,
+            parent: None,
+            open: true,
+            parent_key: None,
+            name: None,
+            connection: None,
+            acp: Some(AcpSession {
+                id: conversation.to_owned(),
+                loads: true,
+                unread: true,
+            }),
+            settings: Vec::new(),
+            key,
+            created: now,
+            changed: now,
+            unsaved: false,
+            read_only: None,
+        });
+        id
     }
 
     /// The Space that the Session is in.

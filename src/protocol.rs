@@ -62,6 +62,18 @@ pub enum Request {
     Seen {
         session: SessionId,
     },
+    /// The past conversations of the Agent of the Session in its directory, which `/resume`
+    /// offers. Answered with [`Message::Conversations`].
+    Conversations {
+        session: SessionId,
+    },
+    /// Closes the Session as [`Request::Close`] does, and opens `conversation` of its Agent in its
+    /// place. One that is open already is only selected, by [`Message::Resumed`].
+    Resume {
+        session: SessionId,
+        /// The id by which the Agent knows it.
+        conversation: String,
+    },
     /// The user's choice for the permission request of `request`.
     Answer {
         session: SessionId,
@@ -147,6 +159,18 @@ pub enum Message {
     SessionClosed {
         session: SessionId,
     },
+    /// What a [`Request::Conversations`] of this window came to.
+    Conversations {
+        session: SessionId,
+        /// The newest first.
+        conversations: Vec<PastConversation>,
+        /// Why those that the Agent has are not among them.
+        problem: Option<String>,
+    },
+    /// The conversation that this window chose is open in this Session.
+    Resumed {
+        session: SessionId,
+    },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
     /// A [`Request::Prompt`] of this window that started no turn, with its text.
@@ -171,6 +195,18 @@ pub enum Message {
     /// [`Request::Start`] made no Session, why a [`Request::Send`] was not taken, or why a
     /// [`Request::Wait`] or a [`Request::Ask`] does not go on.
     Refused(String),
+}
+
+/// A conversation that can be resumed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastConversation {
+    /// The id by which the Agent knows it.
+    pub id: String,
+    pub title: Option<String>,
+    /// Milliseconds since the Unix epoch, of its last activity, when that is known.
+    pub changed: Option<u64>,
+    /// Whether a Session of it is open.
+    pub open: bool,
 }
 
 /// As `ahi wait` prints it.
