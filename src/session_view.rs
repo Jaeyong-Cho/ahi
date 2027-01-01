@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
+use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::protocol::{ReadOnly, Request};
@@ -12,7 +13,7 @@ use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
@@ -27,6 +28,7 @@ use smol::channel::Sender;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::tool_call_view::ToolCallView;
@@ -42,9 +44,9 @@ enum Reveal {
     Form(usize),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What floats above the status line.
 enum Panel {
-    Model,
+    Model(Picker),
     Usage,
 }
 
@@ -55,6 +57,10 @@ pub struct SessionView {
     /// To the Server, which has its Agent.
     requests: Sender<Request>,
     panel: Option<Panel>,
+    /// Held by the model picker.
+    picker_focus: FocusHandle,
+    /// Set from the close of a panel until the prompt takes the focus back.
+    refocus: bool,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -110,6 +116,8 @@ impl SessionView {
             id,
             requests,
             panel: None,
+            picker_focus: cx.focus_handle(),
+            refocus: false,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -143,6 +151,72 @@ impl SessionView {
         let _ = self
             .requests
             .try_send(Request::Inspect { session: self.id });
+    }
+
+    /// Opens the model picker with the setting of the id `row` highlighted, or the effort.
+    fn open_picker(&mut self, row: Option<String>, cx: &mut Context<Self>) {
+        self.panel = Some(Panel::Model(Picker::at(row)));
+        self.inspect();
+        cx.notify();
+    }
+
+    pub fn edit_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Picker, &[Setting]),
+    ) {
+        if let Some(Panel::Model(picker)) = &mut self.panel
+            && let Some(session) = self.registry.read(cx).session(self.id)
+        {
+            edit(picker, &session.conversation.settings);
+            cx.notify();
+        }
+    }
+
+    /// Applies what the picker shows, and closes it.
+    pub fn apply_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(Panel::Model(picker)), Some(session)) =
+            (&self.panel, self.registry.read(cx).session(self.id))
+        else {
+            return;
+        };
+        let settings = picker.wanted(&session.conversation.settings);
+        // There is nothing to apply before the Agent offers any.
+        if settings.is_empty() {
+            return;
+        }
+        self.send_request(|session| Request::Apply { session, settings });
+        self.close_panel(window, cx);
+    }
+
+    pub fn send_request(&self, request: impl FnOnce(SessionId) -> Request) {
+        // Fails only once the Server is gone, which the window then says.
+        let _ = self.requests.try_send(request(self.id));
+    }
+
+    pub fn focus_picker(&self, window: &mut Window, cx: &mut App) {
+        self.picker_focus.focus(window, cx);
+    }
+
+    /// Closes the panel and gives the prompt the focus back.
+    fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = None;
+        self.refocus = true;
+        // On the next frame: Reply text under an outside click takes the focus later than this,
+        // in a deferred call of its own.
+        cx.on_next_frame(window, |this, window, cx| {
+            // Not once another panel or Session has taken over.
+            if std::mem::take(&mut this.refocus) && this.panel.is_none() {
+                this.focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Another Session is shown in its place.
+    pub fn hide(&mut self) {
+        self.panel = None;
+        self.refocus = false;
     }
 
     /// Puts the cursor in the prompt input.
@@ -438,7 +512,8 @@ fn reply_style() -> TextViewStyle {
 
 fn status_line(
     c: &ahi::conversation::Conversation,
-    panel: Option<Panel>,
+    panel: Option<&Panel>,
+    picker_focus: &FocusHandle,
     bars: bool,
     cx: &Context<SessionView>,
 ) -> Div {
@@ -465,18 +540,39 @@ fn status_line(
     } else {
         format!("{models} ▾")
     };
-    let model = Button::new("model")
-        .ghost()
-        .xsmall()
-        .label(models)
-        .accessibility_label(tr("Model settings", "모델 설정"))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.panel = (this.panel != Some(Panel::Model)).then_some(Panel::Model);
-            if this.panel.is_some() {
-                this.inspect();
+    let view = cx.entity();
+    let model = Popover::new("model-popover")
+        .anchor(Anchor::BottomLeft)
+        // The picker draws its own, which holds the focus.
+        .appearance(false)
+        .track_focus(picker_focus)
+        .open(matches!(panel, Some(Panel::Model(_))))
+        .on_open_change(cx.listener(|this, &open, window, cx| {
+            if open {
+                this.open_picker(None, cx);
+            } else if matches!(this.panel, Some(Panel::Model(_))) {
+                this.close_panel(window, cx);
             }
-            cx.notify();
-        }));
+        }))
+        .trigger(
+            Button::new("model")
+                .ghost()
+                .xsmall()
+                .label(models)
+                .accessibility_label(tr("Model settings", "모델 설정")),
+        )
+        .content(move |_, _, cx| {
+            view.update(cx, |this, cx| {
+                let session = this.registry.read(cx).session(this.id);
+                match (&this.panel, session) {
+                    (Some(Panel::Model(picker)), Some(session)) => {
+                        model_picker::view(picker, &session.conversation, &this.picker_focus, cx)
+                            .into_any_element()
+                    }
+                    _ => Empty.into_any_element(),
+                }
+            })
+        });
     let mut line = v_flex()
         .px_4()
         .pb_2()
@@ -485,10 +581,16 @@ fn status_line(
         .text_color(cx.theme().muted_foreground)
         .child(h_flex().flex_wrap().gap_1().child(model).child(usage(
             c,
-            panel == Some(Panel::Usage),
+            matches!(panel, Some(Panel::Usage)),
             bars,
             cx,
         )));
+    if c.applying() && c.status() != Status::Done {
+        line = line.child(tr(
+            "Model settings apply from the next prompt.",
+            "모델 설정은 다음 프롬프트부터 적용됩니다.",
+        ));
+    }
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
     }
@@ -505,9 +607,6 @@ fn status_line(
                     .overflow_y_scroll()
                     .children(c.default_failures.iter().cloned()),
             );
-    }
-    if panel == Some(Panel::Model) {
-        line = line.child(model_settings(c, cx));
     }
     line
 }
@@ -557,16 +656,11 @@ fn usage(
             if open {
                 this.panel = Some(Panel::Usage);
                 this.inspect();
-            } else {
-                // The model settings may have taken its place.
-                if this.panel == Some(Panel::Usage) {
-                    this.panel = None;
-                }
-                // On the next frame: Reply text under an outside click takes the focus later
-                // than this, in a deferred call of its own.
-                cx.on_next_frame(window, |this, window, cx| this.focus(window, cx));
+                cx.notify();
+            } else if matches!(this.panel, Some(Panel::Usage)) {
+                // Else the model picker has taken its place.
+                this.close_panel(window, cx);
             }
-            cx.notify();
         }))
         .trigger(
             Button::new("usage")
@@ -650,93 +744,6 @@ fn level(id: impl Into<ElementId>, percent: Option<f64>, bar: bool, cx: &App) ->
     )
 }
 
-fn model_settings(
-    c: &ahi::conversation::Conversation,
-    cx: &Context<SessionView>,
-) -> impl IntoElement {
-    let mut details = v_flex()
-        .id("model-settings")
-        .max_h(px(190.))
-        .overflow_y_scroll()
-        .gap_1();
-    if c.settings.is_empty() {
-        details = details.child(tr(
-            "No model settings available.",
-            "사용 가능한 모델 설정이 없습니다.",
-        ));
-    }
-    for (index, s) in c.settings.iter().enumerate() {
-        details = details.child(match s.name.as_str() {
-            "Model" => tr("Model", "모델").to_owned(),
-            "Reasoning Effort" | "Reasoning effort" | "Effort" => {
-                tr("Reasoning effort", "추론 강도").to_owned()
-            }
-            "Context window size" | "Context Window Size" => {
-                tr("Context window size", "컨텍스트 창 크기").to_owned()
-            }
-            _ => s.name.clone(),
-        });
-        let mut choices = h_flex().flex_wrap().gap_1();
-        for (i, (value, name)) in s.choices.iter().enumerate() {
-            let id = s.id.clone();
-            let value = value.clone();
-            let label = if value == s.current {
-                format!("✓ {name}")
-            } else {
-                name.clone()
-            };
-            choices = choices.child(
-                Button::new((SharedString::from(format!("setting-{index}")), i))
-                    .ghost()
-                    .xsmall()
-                    .label(label)
-                    .accessibility_label(name.clone())
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        let _ = this.requests.try_send(Request::Select {
-                            session: this.id,
-                            id: id.clone(),
-                            value: value.clone(),
-                        });
-                    })),
-            );
-        }
-        details = details.child(choices);
-    }
-    let actions = h_flex()
-        .gap_1()
-        .child(
-            Button::new("save-agent-defaults")
-                .ghost()
-                .xsmall()
-                .label(tr(
-                    "Save as Agent Model Defaults",
-                    "Agent Model Defaults로 저장",
-                ))
-                .disabled(c.settings.is_empty())
-                .on_click(cx.listener(|this, _, _, _| {
-                    let _ = this
-                        .requests
-                        .try_send(Request::SaveAgentDefaults { session: this.id });
-                })),
-        )
-        .child(
-            Button::new("clear-agent-defaults")
-                .ghost()
-                .xsmall()
-                .label(tr(
-                    "Clear Agent Model Defaults",
-                    "Agent Model Defaults 해제",
-                ))
-                .on_click(cx.listener(|this, _, _, _| {
-                    let _ = this
-                        .requests
-                        .try_send(Request::ClearAgentDefaults { session: this.id });
-                })),
-        );
-    let picker = v_flex().gap_1().child(details).child(actions);
-    picker.children(c.defaults_feedback.iter().cloned())
-}
-
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting: Vec<(usize, u64, Question)> = self
@@ -813,7 +820,13 @@ impl Render for SessionView {
             .map(|(index, item)| self.item(index, item, cx))
             .collect();
         let bars = window.viewport_size().width >= BARS_FROM;
-        let line = status_line(&session.conversation, self.panel, bars, cx);
+        let line = status_line(
+            &session.conversation,
+            self.panel.as_ref(),
+            &self.picker_focus,
+            bars,
+            cx,
+        );
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             if answered {

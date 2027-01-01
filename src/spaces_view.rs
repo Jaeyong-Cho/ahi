@@ -396,7 +396,10 @@ impl SpacesView {
     }
 
     fn select(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(id);
+        let old = self.selected.replace(id).filter(|old| *old != id);
+        if let Some(view) = old.and_then(|old| self.views.get(&old)) {
+            view.update(cx, |view, _| view.hide());
+        }
         // Else it could be under a collapsed Parent, with no row to show it.
         for ancestor in self.registry.read(cx).ancestors(id) {
             self.collapsed.remove(&ancestor);

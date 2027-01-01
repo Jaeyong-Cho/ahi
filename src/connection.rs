@@ -66,13 +66,20 @@ pub enum Event {
     Commands(Vec<Command>),
     Settings(Vec<Setting>),
     SettingFailed(String),
+    /// Model settings wait for the Agent, which takes them between turns.
+    Applying,
+    /// The Agent went through the settings that `client` asked for. `failures` says which it does
+    /// not hold.
+    Applied {
+        client: u64,
+        failures: Vec<String>,
+    },
     DefaultsFeedback(String),
     DefaultsFailed(Vec<String>),
-    /// The Agent confirmed every selection asked for before `client` asked to save its settings as
-    /// Agent Model Defaults, or to clear those. For the Server alone.
-    DefaultsRequested {
+    /// The Agent went through every apply asked for before `client` asked to clear its Agent
+    /// Model Defaults. For the Server alone.
+    ClearRequested {
         client: u64,
-        save: bool,
     },
     Usage {
         context: Option<(u64, u64)>,
@@ -147,6 +154,8 @@ pub struct Setting {
     pub choices: Vec<(String, String)>,
     /// Whether it picks the model.
     pub model: bool,
+    /// Whether it picks how hard the model reasons.
+    pub effort: bool,
     /// Whether it is on or off, as the values `true` and `false`.
     pub toggle: bool,
 }
@@ -182,6 +191,8 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 return None;
             }
             let model = matches!(o.category, Some(Category::Model)) || &*o.id.0 == "model";
+            let effort = matches!(o.category, Some(Category::ThoughtLevel))
+                || matches!(&*o.id.0, "reasoning_effort" | "effort" | "thought_level");
             let (current, choices, toggle) = match o.kind {
                 SessionConfigKind::Select(select) => {
                     let values = match select.options {
@@ -212,6 +223,7 @@ fn model_settings(options: Vec<SessionConfigOption>) -> Vec<Setting> {
                 current,
                 choices,
                 model,
+                effort,
                 toggle,
             })
         })
@@ -371,7 +383,11 @@ async fn apply_settings(
                 )
                 .to_owned()
             });
-            format!("{id} = {value}. {reason}")
+            let now = held.iter().find(|(held, _)| held == &id);
+            let now = now.map_or_else(String::new, |(_, now)| {
+                tr(format!(" It is {now}."), format!(" 현재 값은 {now}입니다."))
+            });
+            format!("{id} = {value}. {reason}{now}")
         })
         .collect())
 }
@@ -393,11 +409,13 @@ fn quota(pools: Vec<QuotaPool>) -> Event {
 
 enum Operation {
     Prompt(String),
-    Select(String, String),
-    /// [`Connection::change_defaults`] behind a selection.
-    ChangeDefaults {
+    Apply {
         client: u64,
-        save: bool,
+        settings: ModelDefaults,
+    },
+    /// [`Connection::clear_defaults`] behind an apply.
+    ClearDefaults {
+        client: u64,
     },
 }
 
@@ -413,8 +431,8 @@ struct Channels {
     cancels: Receiver<()>,
     events: Sender<Event>,
     permissions: Permissions,
-    /// How many selections are not through yet.
-    selecting: Arc<AtomicUsize>,
+    /// How many applies are not through yet.
+    applying: Arc<AtomicUsize>,
 }
 
 /// A running Agent. Dropping it kills the process.
@@ -425,7 +443,7 @@ pub struct Connection {
     stale_cancels: Receiver<()>,
     events: Sender<Event>,
     permissions: Permissions,
-    selecting: Arc<AtomicUsize>,
+    applying: Arc<AtomicUsize>,
     /// Closing the channel stops the thread.
     running: Option<(Sender<()>, JoinHandle<()>)>,
 }
@@ -443,23 +461,25 @@ impl Connection {
         while self.stale_cancels.try_recv().is_ok() {}
         let _ = self.prompts.try_send(Operation::Prompt(text));
     }
-    pub fn select(&self, id: String, value: String) {
-        self.selecting.fetch_add(1, Ordering::SeqCst);
-        let _ = self.prompts.try_send(Operation::Select(id, value));
+    /// Brings the session to `settings`, the model first, once no turn is open.
+    /// [`Event::Applied`] ends it.
+    pub fn apply(&self, client: u64, settings: ModelDefaults) {
+        self.applying.fetch_add(1, Ordering::SeqCst);
+        // Sent first, so that it comes before what the apply comes to.
+        let _ = self.events.try_send(Event::Applying);
+        let _ = self.prompts.try_send(Operation::Apply { client, settings });
     }
 
-    /// Has [`Event::DefaultsRequested`] follow what the selections before it came to. Without any
-    /// it follows at once, and does not wait for a turn to end.
-    pub(crate) fn change_defaults(&self, client: u64, save: bool) {
-        let queued = self.selecting.load(Ordering::SeqCst) > 0
+    /// Has [`Event::ClearRequested`] follow the applies before it. Without any it follows at once,
+    /// and does not wait for a turn to end.
+    pub(crate) fn clear_defaults(&self, client: u64) {
+        let queued = self.applying.load(Ordering::SeqCst) > 0
             && self
                 .prompts
-                .try_send(Operation::ChangeDefaults { client, save })
+                .try_send(Operation::ClearDefaults { client })
                 .is_ok();
         if !queued {
-            let _ = self
-                .events
-                .try_send(Event::DefaultsRequested { client, save });
+            let _ = self.events.try_send(Event::ClearRequested { client });
         }
     }
 
@@ -541,13 +561,13 @@ fn spawn(
     let directory = directory.to_owned();
     let servers = mcp_servers(id);
     let permissions = Permissions::default();
-    let selecting = Arc::new(AtomicUsize::new(0));
+    let applying = Arc::new(AtomicUsize::new(0));
     let channels = Channels {
         prompts: queued,
         cancels: cancelled,
         events: events.clone(),
         permissions: permissions.clone(),
-        selecting: selecting.clone(),
+        applying: applying.clone(),
     };
     let agent = agent.clone();
     let thread = thread::spawn(move || {
@@ -576,8 +596,8 @@ fn spawn(
                 && let Ok(operation) = channels.prompts.recv().await
             {
                 match operation {
-                    Operation::ChangeDefaults { client, save } => {
-                        let event = Event::DefaultsRequested { client, save };
+                    Operation::ClearDefaults { client } => {
+                        let event = Event::ClearRequested { client };
                         let _ = channels.events.try_send(event);
                     }
                     _ => report(&channels.events, &agent, describe(&error), need),
@@ -594,7 +614,7 @@ fn spawn(
         stale_cancels,
         events,
         permissions,
-        selecting,
+        applying,
         running: Some((stop, thread)),
     };
     (connection, received)
@@ -612,7 +632,7 @@ async fn run(
         cancels,
         events,
         permissions,
-        selecting,
+        applying,
     } = channels;
     // The names of the skills, from each list of commands.
     let (listed, lists) = channel::unbounded();
@@ -874,16 +894,16 @@ async fn run(
                 };
                 let text = match text {
                     Operation::Prompt(text) => skills.as_sent(text).await,
-                    Operation::Select(id, value) => {
-                        if let Err(e) = select(&connection, &session, &offered, &id, &value).await {
-                            let _ = events.try_send(Event::SettingFailed(describe(&e)));
-                        }
-                        // After what it came to is sent, for `change_defaults` to follow it.
-                        selecting.fetch_sub(1, Ordering::SeqCst);
+                    Operation::Apply { client, settings } => {
+                        let failures =
+                            apply_settings(&connection, &session, &offered, settings).await?;
+                        let _ = events.try_send(Event::Applied { client, failures });
+                        // After what it came to is sent, for `clear_defaults` to follow it.
+                        applying.fetch_sub(1, Ordering::SeqCst);
                         continue;
                     }
-                    Operation::ChangeDefaults { client, save } => {
-                        let _ = events.try_send(Event::DefaultsRequested { client, save });
+                    Operation::ClearDefaults { client } => {
+                        let _ = events.try_send(Event::ClearRequested { client });
                         continue;
                     }
                 };

@@ -179,6 +179,9 @@ pub struct Conversation {
     commands: Vec<Command>,
     pub settings: Vec<crate::connection::Setting>,
     pub setting_error: Option<String>,
+    /// How many applies of model settings wait for the Agent.
+    #[serde(default)]
+    applying: usize,
     #[serde(default)]
     pub defaults_feedback: Option<String>,
     #[serde(default)]
@@ -206,6 +209,7 @@ impl Conversation {
     /// Ends the open turn when its Agent is gone and can tell no more.
     pub fn close(&mut self) {
         self.working = false;
+        self.applying = 0;
         for item in &mut self.items {
             if let Item::Reply { ended, .. } = item {
                 *ended = true;
@@ -229,6 +233,11 @@ impl Conversation {
                 Item::Reply { text, .. } => Some(text.as_str()),
                 _ => None,
             })
+    }
+
+    /// Whether model settings wait for the Agent.
+    pub fn applying(&self) -> bool {
+        self.applying > 0
     }
 
     pub fn commands(&self) -> &[Command] {
@@ -267,9 +276,14 @@ impl Conversation {
                 self.setting_error = None;
             }
             Event::SettingFailed(error) => self.setting_error = Some(error),
+            Event::Applying => self.applying += 1,
+            Event::Applied { failures, .. } => {
+                self.applying = self.applying.saturating_sub(1);
+                self.setting_error = (!failures.is_empty()).then(|| failures.join("\n"));
+            }
             Event::DefaultsFeedback(message) => self.defaults_feedback = Some(message),
             Event::DefaultsFailed(failures) => self.default_failures = failures,
-            Event::DefaultsRequested { .. } => {}
+            Event::ClearRequested { .. } => {}
             Event::Usage { context, cost } => {
                 self.context = context;
                 self.cost = cost;
@@ -386,6 +400,8 @@ impl Conversation {
                 self.stop_tool_calls();
             }
             Event::Failed(why) => {
+                // A dead Agent takes no more of what waits.
+                self.applying = 0;
                 self.end_turn();
                 self.stop_tool_calls();
                 let error = Item::Error(why);
