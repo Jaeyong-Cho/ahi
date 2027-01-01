@@ -346,27 +346,13 @@ impl SpacesView {
             return self.send(Request::Close { session: id });
         }
         let title = shown_title(session);
-        let view = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            dialog
-                .confirm()
-                .title(tr(
-                    format!("Close {title}?"),
-                    format!("{title}을(를) 닫을까요?"),
-                ))
-                .description(tr(
-                    "Its Agent, or that of a Child Session, is still at work.",
-                    "이 Session이나 Child Session의 Agent가 아직 작업 중입니다.",
-                ))
-                .ok_text(tr("Close Session", "Session 닫기"))
-                .cancel_text(tr("Cancel", "취소"))
-                .on_ok(move |_, _, cx| {
-                    // Fails only once the window is gone.
-                    let _ = view.update(cx, |this, _| this.send(Request::Close { session: id }));
-                    true
-                })
-        });
+        let title = tr(
+            format!("Close {title}?"),
+            format!("{title}을(를) 닫을까요?"),
+        );
+        let ok = tr("Close Session", "Session 닫기");
+        let request = move || Request::Close { session: id };
+        confirm_end(title, ok, request, self.requests.clone(), window, cx);
     }
 
     /// Shows the last tab of the Space of `directory`, which is added, and given a Terminal, unless
@@ -424,7 +410,7 @@ impl SpacesView {
                 terminal,
                 yours: true,
             } => self.select(Tab::Terminal(terminal), window, cx),
-            Change::TabClosed { tab, space } => {
+            Change::TabClosed { tab, space, place } => {
                 match tab {
                     Tab::Session(id) => {
                         self.views.remove(&id);
@@ -438,12 +424,22 @@ impl SpacesView {
                     self.selected = None;
                     let spaces = self.registry.read(cx).spaces();
                     let beside = spaces.iter().find(|s| s.directory == space);
-                    let beside = beside.and_then(|s| s.tab_beside(tab));
+                    let beside = beside.and_then(|s| s.tab_beside(place));
                     if let Some(next) = beside.or_else(|| self.any_tab(cx)) {
                         self.select(next, window, cx);
                     }
                 }
             }
+            Change::Conversations {
+                session,
+                conversations,
+                problem,
+            } => {
+                if let Some(view) = self.views.get(&session) {
+                    view.update(cx, |view, cx| view.listed(conversations, problem, cx));
+                }
+            }
+            Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
             Change::Unsent { session, text } => {
                 if let Some(view) = self.views.get(&session) {
                     view.update(cx, |view, cx| view.take_back(&text, window, cx));
@@ -905,6 +901,35 @@ impl SpacesView {
                 cx.listener(move |this, _, window, cx| this.select(Tab::Session(id), window, cx)),
             )
     }
+}
+
+/// Asks before `request` ends a Session whose Agent, or that of a Child, has a turn open.
+pub(crate) fn confirm_end(
+    title: String,
+    ok: &'static str,
+    request: impl Fn() -> Request + 'static,
+    requests: Sender<Request>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let request = Rc::new(request);
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let (request, requests) = (request.clone(), requests.clone());
+        dialog
+            .confirm()
+            .title(title.clone())
+            .description(tr(
+                "Its Agent, or that of a Child Session, is still at work.",
+                "이 Session이나 Child Session의 Agent가 아직 작업 중입니다.",
+            ))
+            .ok_text(ok)
+            .cancel_text(tr("Cancel", "취소"))
+            .on_ok(move |_, _, _| {
+                // Fails only once the Server is gone, which the window then says.
+                let _ = requests.try_send(request());
+                true
+            })
+    });
 }
 
 fn heading(text: &'static str) -> impl IntoElement {

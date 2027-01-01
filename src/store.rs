@@ -33,6 +33,10 @@ pub struct AcpSession {
     pub id: String,
     /// Whether the Agent said that it can load it again.
     pub loads: bool,
+    /// Whether ahi has yet to read its history, as of one made outside: loading it keeps what the
+    /// Agent replays.
+    #[serde(default)]
+    pub unread: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

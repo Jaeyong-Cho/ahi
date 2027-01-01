@@ -312,6 +312,23 @@ impl Conversation {
             // The Registry's to keep.
             Event::Started(_) => {}
             Event::Seen => self.unseen = false,
+            // All of it is about to be replayed, whatever an earlier try left.
+            Event::Loading => {
+                self.items.clear();
+                self.working = true;
+            }
+            Event::Recalled(text) => match self.items.last_mut() {
+                // The blocks of one message.
+                Some(Item::User(sent)) => {
+                    sent.push('\n');
+                    sent.push_str(&text);
+                }
+                _ => {
+                    self.end_reply();
+                    self.items.push(Item::User(text));
+                }
+            },
+            Event::Loaded => self.close(),
             Event::Prompted(text) => {
                 self.working = true;
                 self.unseen = true;

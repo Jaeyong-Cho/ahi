@@ -12,6 +12,8 @@ driver = ["gpui-kit/driver-in-release"]
 [dependencies]
 # Pinned. Cargo.lock holds the transitive GPUI crates at 1.1.0 too; CI builds with --locked.
 gpui-kit = { version = "=1.1.0", features = ["syntect"] }
+# The times that an Agent lists its sessions by, and that `/resume` shows. Others already build it.
+chrono = "0.4"
 # The ACP client that starts an Agent and talks to it.
 agent-client-protocol = { version = "5.10", features = ["process", "unstable_quota", "unstable_token_usage"] }
 dirs = "6"

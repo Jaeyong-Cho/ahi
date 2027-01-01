@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use ahi::completion::RESUME;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
-use ahi::protocol::{ReadOnly, Request};
+use ahi::protocol::{PastConversation, ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use gpui_kit::component::{
@@ -25,6 +26,7 @@ use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
+use crate::spaces_view::confirm_end;
 use crate::tool_call_view::ToolCallView;
 
 /// A card that a key is meant for.
@@ -91,6 +93,7 @@ impl SessionView {
                 |this, _, event, window, cx| match event {
                     ComposerEvent::Submit(text) => this.send(text, window, cx),
                     ComposerEvent::Cancel => this.cancel(cx),
+                    ComposerEvent::Resume(past) => this.resume(past, window, cx),
                 },
             ),
             cx.observe(&registry, |this, _, cx| {
@@ -148,18 +151,64 @@ impl SessionView {
         {
             return;
         }
-        let prompt = Request::Prompt {
-            session: self.id,
-            text: text.to_string(),
+        let resume = text.trim().strip_prefix('/') == Some(RESUME);
+        let request = if resume {
+            Request::Conversations { session: self.id }
+        } else {
+            Request::Prompt {
+                session: self.id,
+                text: text.to_string(),
+            }
         };
         // It fails once the Server is gone, and the text stays.
-        if self.requests.try_send(prompt).is_err() {
+        if self.requests.try_send(request).is_err() {
             return;
         }
-        self.composer
-            .update(cx, |composer, cx| composer.clear(window, cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.clear(window, cx);
+            if resume {
+                composer.list_past(cx);
+            }
+        });
         self.following = true;
         self.pinned = false;
+    }
+
+    /// Has `past` open in place of this Session, asking first when that ends a turn below it.
+    fn resume(&self, past: &PastConversation, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
+        else {
+            return;
+        };
+        let (current, conversation) = (self.id, past.id.clone());
+        let request = move || Request::Resume {
+            session: current,
+            conversation: conversation.clone(),
+        };
+        // One that is open is only selected, and nothing closes.
+        if past.open || !space.busy(session) {
+            let _ = self.requests.try_send(request());
+            return;
+        }
+        let title = tr(
+            "Close this Session and open the other?",
+            "이 Session을 닫고 다른 대화를 열까요?",
+        );
+        let ok = tr("Close and open", "닫고 열기");
+        confirm_end(title.into(), ok, request, self.requests.clone(), window, cx);
+    }
+
+    /// What `/resume` of this Session has to pick from.
+    pub fn listed(
+        &mut self,
+        conversations: Vec<PastConversation>,
+        problem: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |composer, cx| {
+            composer.listed(conversations, problem, cx)
+        });
     }
 
     /// Puts a prompt that the Server did not take back into the input.
