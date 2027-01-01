@@ -237,6 +237,7 @@ pub fn save_machine(file: &Path, name: Option<&str>) -> io::Result<()> {
     save(file, "attached", name.map(toml_edit::Value::from))
 }
 
+/// Keeps whether the list of machines in the window is open.
 pub fn save_machines_open(file: &Path, open: bool) -> io::Result<()> {
     save(file, "machines_open", Some(open.into()))
 }
