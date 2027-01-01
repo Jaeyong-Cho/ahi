@@ -10,7 +10,7 @@ use ahi::config::{Agent, Config, Hint};
 use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
 use ahi::conversation::{
     ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
-    ToolContent, ToolKind, ToolStatus,
+    ToolContent, ToolKind, ToolStatus, TurnEnd,
 };
 use ahi::guidance::{Guidance, Need};
 use common::fake;
@@ -1087,4 +1087,28 @@ fn an_apply_still_waits_once_the_history_is_read() {
     conversation.apply(Event::Loaded);
     assert!(conversation.applying());
     assert_eq!(conversation.status(), Status::Idle);
+}
+
+#[test]
+fn only_a_turn_ends_as_completed_failed_or_cancelled() {
+    let mut conversation = Conversation::default();
+    // Reading its history is no turn, however it ends.
+    conversation.apply(Event::Loading);
+    conversation.apply(Event::Loaded);
+    assert_eq!(conversation.turn_end, None);
+    conversation.apply(Event::Loading);
+    conversation.close();
+    assert_eq!(conversation.turn_end, None);
+
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.apply(Event::TurnEnded);
+    // The Agent that dies afterwards fails no turn.
+    conversation.apply(Event::Failed("gone".into()));
+    conversation.close();
+    assert_eq!(conversation.turn_end, Some(TurnEnd::Completed));
+
+    conversation.apply(Event::Prompted("on".into()));
+    assert_eq!(conversation.turn_end, None);
+    conversation.close();
+    assert_eq!(conversation.turn_end, Some(TurnEnd::Cancelled));
 }

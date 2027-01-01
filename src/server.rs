@@ -16,11 +16,11 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
-use crate::conversation::{QuestionOutcome, Status};
+use crate::conversation::{QuestionOutcome, Status, TurnEnd};
 use crate::language::{Language, tr};
 use crate::protocol::{
-    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
-    Waited, child_not_cleared,
+    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot,
+    TurnOutcome, VERSION, Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
@@ -1335,10 +1335,9 @@ impl Server {
         let from = waiting.id;
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
-            let children = space
-                .sessions
-                .iter()
-                .filter(|s| s.open && s.parent == Some(from) && !self.starting.contains_key(&s.id));
+            let children = space.sessions.iter().filter(|s| {
+                (s.open || s.untold) && s.parent == Some(from) && !self.starting.contains_key(&s.id)
+            });
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -1407,18 +1406,34 @@ impl Server {
         }
     }
 
-    fn waited(&self, client: ClientId, waiter: &Waiter, reason: Reason) {
+    fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             let reply = session.conversation.latest_reply().map(str::to_owned);
+            let (outcome, error) = match &session.conversation.turn_end {
+                Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
+                Some(TurnEnd::Cancelled) => (Some(TurnOutcome::Cancelled), None),
+                Some(TurnEnd::Failed(why)) => (Some(TurnOutcome::Failed), Some(why.clone())),
+                None => (None, None),
+            };
             Some(Awaited {
                 id: self.registry.key(id)?.to_owned(),
+                outcome,
+                error,
                 status: session.status(),
                 reply,
             })
         });
         let sessions = sessions.collect();
         self.tell(client, Message::Waited(Waited { reason, sessions }));
+        for &id in &waiter.awaited {
+            // Only its Parent, and only of a turn that is over.
+            if self.registry.session(id).is_some_and(|session| {
+                session.parent == Some(waiter.from) && !session.status().turn_open()
+            }) {
+                self.registry.told(id);
+            }
+        }
     }
 
     /// Ends what the Agent of `session` waits for, as its turn is over.

@@ -67,6 +67,10 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "allow_other",
             "\"answers\"",
             "longest shell timeout",
+            // What `ahi wait` says of each.
+            "`outcome`",
+            "`error`",
+            "closed child is told once",
         ] {
             assert!(instructions.contains(part), "no {part}: {instructions}");
         }
