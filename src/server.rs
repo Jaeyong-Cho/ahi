@@ -16,11 +16,11 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
-use crate::conversation::{QuestionOutcome, Status};
+use crate::conversation::{QuestionOutcome, Status, TurnEnd};
 use crate::language::{Language, tr};
 use crate::protocol::{
-    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
-    Waited, child_not_cleared,
+    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot,
+    TurnOutcome, VERSION, Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
@@ -1411,8 +1411,16 @@ impl Server {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             let reply = session.conversation.latest_reply().map(str::to_owned);
+            let (outcome, error) = match &session.conversation.turn_end {
+                Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
+                Some(TurnEnd::Cancelled) => (Some(TurnOutcome::Cancelled), None),
+                Some(TurnEnd::Failed(why)) => (Some(TurnOutcome::Failed), Some(why.clone())),
+                None => (None, None),
+            };
             Some(Awaited {
                 id: self.registry.key(id)?.to_owned(),
+                outcome,
+                error,
                 status: session.conversation.status(),
                 reply,
             })

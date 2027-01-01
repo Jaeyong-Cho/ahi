@@ -1607,13 +1607,13 @@ fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
         {"when": ["fast", [{"reply": "quick"}]]},
         {"when": ["slow", [{"wait": 60000}]]},
         {"when": ["later", [{"wait": 1000}, {"reply": "late"}]]}"#;
-    let session = |id: &str, status: &str, reply: serde_json::Value| serde_json::json!({"id": id, "status": status, "reply": reply});
+    let session = |id: &str, status: &str, reply: serde_json::Value, outcome: serde_json::Value| serde_json::json!({"id": id, "status": status, "reply": reply, "outcome": outcome});
 
     let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["start", "fast"]}, {"ahi": ["wait"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "done", "sessions": [
-        session(&ids[0], "working", None::<&str>.into()),
-        session(&ids[1], "done", "quick".into()),
+        session(&ids[0], "working", None::<&str>.into(), None::<&str>.into()),
+        session(&ids[1], "done", "quick".into(), "completed".into()),
     ]});
     assert_eq!(printed, expected);
 
@@ -1621,8 +1621,8 @@ fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
         {"ahi": ["wait", "--all"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "done", "sessions": [
-        session(&ids[0], "done", "quick".into()),
-        session(&ids[1], "done", "late".into()),
+        session(&ids[0], "done", "quick".into(), "completed".into()),
+        session(&ids[1], "done", "late".into(), "completed".into()),
     ]});
     assert_eq!(printed, expected);
 }
@@ -1672,9 +1672,50 @@ fn ahi_wait_returns_once_a_child_needs_the_user_or_the_time_is_over() {
     let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["wait", "--timeout", "1"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "timeout", "sessions": [
-        {"id": ids[0], "status": "working", "reply": null},
+        {"id": ids[0], "status": "working", "reply": null, "outcome": null},
     ]});
     assert_eq!(printed, expected);
+}
+
+#[test]
+fn ahi_wait_says_whether_the_turn_of_each_child_failed_or_was_cancelled() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "fine"]}, {"ahi": ["start", "broken"]},
+                {"ahi": ["start", "slow"]}, {"ahi": ["wait"]}]]},
+            {"when": ["again", [{"ahi": ["wait", "--all"]}]]},
+            {"when": ["fine", [{"reply": "quick"}]]},
+            {"when": ["broken", [{"fail": "boom"}]]},
+            {"when": ["slow", [{"wait": 60000}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let children = [window.child(), window.child(), window.child()];
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(children[1], done);
+    window.client.send(Request::Cancel {
+        session: children[2],
+    });
+    window.until(children[2], done);
+
+    window.prompt(parent, "again");
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    let told: Vec<_> = (0..3)
+        .map(|i| {
+            let session = &printed["sessions"][i];
+            (session["outcome"].clone(), session.get("error").cloned())
+        })
+        .collect();
+    let expected = [
+        ("completed".into(), None),
+        ("failed".into(), Some("boom".into())),
+        ("cancelled".into(), None),
+    ];
+    assert_eq!(told, expected, "{printed}");
 }
 
 #[test]
