@@ -15,7 +15,8 @@ use agent_client_protocol::v1::schema::{
     LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StopReason,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
+    SystemPrompt, ToolCallContent, ToolCallStatus, ToolCallUpdate as AcpToolCallUpdate,
+    ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, Responder, V1,
@@ -41,6 +42,10 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a first prompt that names a command waits for the Agent to list them.
 const LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// The name by which `codex-acp` says what it is. It does not give its model the instructions of
+/// an MCP server that has no tools, as that of ahi is.
+const CODEX: &str = "@agentclientprotocol/codex-acp";
 
 /// What happened in a Session, in the order it happened.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -372,16 +377,26 @@ async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(process, async |connection: ConnectionTo<Peer>| {
-            let loads = connection
+            let initialized = connection
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
-                .await?
-                .agent_capabilities
-                .load_session;
+                .await?;
+            let loads = initialized.agent_capabilities.load_session;
+            let session_capabilities = initialized.agent_capabilities.session_capabilities;
+            // Codex gets them here instead, after the developer instructions of its user.
+            let system_prompt = (session_capabilities.system_prompt.is_some()
+                && initialized
+                    .agent_info
+                    .is_some_and(|info| info.name == CODEX))
+            .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
             let session = match resumed {
                 None => {
                     connection
-                        .send_request(NewSessionRequest::new(directory).mcp_servers(servers))
+                        .send_request(
+                            NewSessionRequest::new(directory)
+                                .mcp_servers(servers)
+                                .system_prompt(system_prompt),
+                        )
                         .block_task()
                         .await?
                         .session_id
@@ -393,7 +408,9 @@ async fn run(
                     let id = SessionId::new(id);
                     connection
                         .send_request(
-                            LoadSessionRequest::new(id.clone(), directory).mcp_servers(servers),
+                            LoadSessionRequest::new(id.clone(), directory)
+                                .mcp_servers(servers)
+                                .system_prompt(system_prompt),
                         )
                         .block_task()
                         .await?;
