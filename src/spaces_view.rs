@@ -75,6 +75,8 @@ pub struct SpacesView {
     views: HashMap<SessionId, Entity<SessionView>>,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     selected: Option<Tab>,
+    /// The tab of each Space that this window last had in front.
+    front: HashMap<SpaceId, Tab>,
     /// The Parents whose Children the sidebar leaves out.
     collapsed: HashSet<SessionId>,
     shortcuts: Shortcuts,
@@ -160,6 +162,7 @@ impl SpacesView {
             views: HashMap::new(),
             terminals: HashMap::new(),
             selected: None,
+            front: HashMap::new(),
             collapsed: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
             _subscriptions: [observed, activated, typed],
@@ -213,6 +216,7 @@ impl SpacesView {
         self.views.clear();
         self.terminals.clear();
         self.selected = None;
+        self.front.clear();
         self.collapsed.clear();
         self.shortcuts.reset();
         self.path
@@ -421,7 +425,8 @@ impl SpacesView {
     }
 
     fn open_terminal(&self, space: SpaceId) {
-        self.send(Request::OpenTerminal { space });
+        let from = self.front.get(&space).copied();
+        self.send(Request::OpenTerminal { space, from });
     }
 
     /// The Session that changed last, else a Terminal.
@@ -553,11 +558,15 @@ impl SpacesView {
         self.send(Request::OpenSession {
             space,
             agent: agent.name.clone(),
+            from: self.front.get(&space).copied(),
         });
     }
 
     fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let old = self.selected.replace(tab).filter(|old| *old != tab);
+        if let Some(space) = self.registry.read(cx).space_holding(tab) {
+            self.front.insert(space.id, tab);
+        }
         if let Some(Tab::Session(old)) = old
             && let Some(view) = self.views.get(&old)
         {
@@ -780,10 +789,10 @@ impl SpacesView {
         )
     }
 
-    /// The Space at `index`, which shows [`shown_tab`] of it when clicked.
+    /// The Space at `index`, which shows [`Space::shown_tab`] of it when clicked.
     fn space_row(&self, index: usize, space: &Space, cx: &Context<Self>) -> AnyElement {
         let name: SharedString = space_name(&space.directory).into();
-        let latest = shown_tab(space);
+        let latest = space.shown_tab();
         let selected = self.selected.is_some_and(|tab| space.holds(tab));
         h_flex()
             .gap_1()
@@ -1052,12 +1061,6 @@ pub(crate) fn confirm_end(
 
 fn heading(text: &'static str) -> impl IntoElement {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
-}
-
-/// What choosing `space` shows: the latest of its Sessions, else its last Terminal.
-fn shown_tab(space: &Space) -> Option<Tab> {
-    let latest = space.latest().map(|s| Tab::Session(s.id));
-    latest.or_else(|| space.tabs().last().copied())
 }
 
 /// What a row calls `session`.

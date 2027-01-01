@@ -163,6 +163,7 @@ impl Window {
         self.client.send(Request::OpenSession {
             space,
             agent: agent.into(),
+            from: None,
         });
         loop {
             if let Change::SessionOpened { session, yours } = self.next() {
@@ -175,7 +176,7 @@ impl Window {
     /// A new Terminal in the Space of the HOME of `home`.
     fn open_terminal(&mut self, home: &Home) -> TerminalId {
         let space = self.space(home.0.path());
-        self.client.send(Request::OpenTerminal { space });
+        self.client.send(Request::OpenTerminal { space, from: None });
         self.terminal_opened()
     }
 
@@ -3130,6 +3131,7 @@ fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_sessi
     window.client.send(Request::OpenSession {
         space,
         agent: "Claude Code".into(),
+        from: None,
     });
     let current = loop {
         if let Change::SessionOpened { session, .. } = window.next() {
@@ -3262,7 +3264,7 @@ fn closing_a_space_ends_its_terminals_and_sessions_and_no_others() {
     let session = window.open_session(&home);
     let elsewhere = tempfile::tempdir_in("/tmp").unwrap();
     let space = window.space(elsewhere.path());
-    window.client.send(Request::OpenTerminal { space });
+    window.client.send(Request::OpenTerminal { space, from: None });
     let kept = loop {
         if let Change::TerminalOpened { terminal, .. } = window.next() {
             break terminal;
@@ -3294,6 +3296,7 @@ impl Window {
         self.client.send(Request::OpenSession {
             space,
             agent: "Fake".into(),
+            from: None,
         });
         loop {
             if let Change::SessionOpened { session, yours } = self.next() {
@@ -3383,7 +3386,7 @@ fn two_spaces_of_a_directory_keep_their_tabs_and_order_over_a_restart() {
     let fix = window.session_in(spaces[0]);
     window
         .client
-        .send(Request::OpenTerminal { space: spaces[0] });
+        .send(Request::OpenTerminal { space: spaces[0], from: None });
     let logs = window.terminal_opened();
     for (tab, name) in [
         (Tab::Terminal(build), "build"),
@@ -4198,4 +4201,177 @@ fn a_window_learns_the_model_settings_once_the_agent_has_started_even_when_it_ha
     window.until(session, |s| {
         s.conversation.offered_settings() == Some(&[][..])
     });
+}
+
+/// Moves the shell of the Terminal to `directory`, which is made.
+fn cd(window: &mut Window, terminal: TerminalId, directory: &Path) {
+    let directory = directory.display();
+    let command = format!("mkdir -p {directory} && cd {directory} && echo moved\r");
+    window.type_in(terminal, &command);
+    window.until_line(terminal, "moved");
+}
+
+impl Window {
+    fn space_of_tab(&self, tab: Tab) -> SpaceId {
+        self.registry.space_holding(tab).unwrap().id
+    }
+
+    /// A new Terminal in the Space, opened with `from` in front.
+    fn terminal_from(&mut self, space: SpaceId, from: Option<Tab>) -> TerminalId {
+        self.client.send(Request::OpenTerminal { space, from });
+        loop {
+            // Past those that other windows ask for.
+            if let Change::TerminalOpened {
+                terminal,
+                yours: true,
+            } = self.next()
+            {
+                self.until_prompt(terminal);
+                return terminal;
+            }
+        }
+    }
+
+    /// Where the shell of the Terminal is, as it says.
+    fn pwd(&mut self, terminal: TerminalId) -> PathBuf {
+        self.type_in(terminal, "clear; echo \"at=$(pwd -P)=\"\r");
+        let found = |screen: &str| {
+            let line = screen.lines().find(|line| line.starts_with("at=/"))?;
+            Some(PathBuf::from(line.strip_prefix("at=")?.strip_suffix('=')?))
+        };
+        self.until_screen(terminal, |screen| found(screen).is_some());
+        found(&self.screen(terminal)).unwrap()
+    }
+}
+
+#[test]
+fn a_new_tab_opens_where_the_shell_of_the_tab_in_front_is() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let front = window.open_terminal(&home);
+    window.open_terminal(&home);
+    let sub = home.0.path().join("sub");
+    cd(&mut window, front, &sub);
+    let space = window.space_of_tab(Tab::Terminal(front));
+
+    let new = window.terminal_from(space, Some(Tab::Terminal(front)));
+
+    assert_eq!(window.pwd(new), sub.canonicalize().unwrap());
+}
+
+impl Window {
+    /// Where the Agent of a new Session of the Space works, opened with `from` in front.
+    fn agent_directory_from(&mut self, space: SpaceId, from: Option<Tab>) -> PathBuf {
+        self.client.send(Request::OpenSession {
+            space,
+            agent: "Fake".into(),
+            from,
+        });
+        let session = loop {
+            if let Change::SessionOpened { session, .. } = self.next() {
+                break session;
+            }
+        };
+        PathBuf::from(replied(&turn(self, session, "cwd")))
+    }
+}
+
+const CWD: &str = r#"[{"when": ["cwd", ["cwd"]]}]"#;
+
+#[test]
+fn a_new_agent_works_where_the_tab_in_front_is_a_shell_or_a_session() {
+    let home = Home::new(CWD);
+    let mut window = home.window();
+    let front = window.open_terminal(&home);
+    let sub = home.0.path().join("sub");
+    cd(&mut window, front, &sub);
+    let space = window.space_of_tab(Tab::Terminal(front));
+    let sub = sub.canonicalize().unwrap();
+
+    // From the shell, then from the Session that this opens.
+    assert_eq!(window.agent_directory_from(space, Some(Tab::Terminal(front))), sub);
+    let session = Tab::Session(window.registry.latest().unwrap());
+    assert_eq!(window.agent_directory_from(space, Some(session)), sub);
+    let new = window.terminal_from(space, Some(session));
+    assert_eq!(window.pwd(new), sub);
+}
+
+#[test]
+fn each_window_and_each_space_follows_the_tab_that_it_names() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let mut second = home.window();
+    let first = window.new_space();
+    let other = window.new_space();
+    let [one, two] = ["one", "two"].map(|name| home.0.path().join(name));
+    let [space, elsewhere] = [first, other].map(|id| window.space_of_tab(Tab::Terminal(id)));
+    let beside = window.terminal_from(space, Some(Tab::Terminal(first)));
+    cd(&mut window, first, &one);
+    cd(&mut window, beside, &two);
+    cd(&mut window, other, &two);
+    while second.registry.terminal(beside).is_none() {
+        second.next();
+    }
+
+    let mine = window.terminal_from(space, Some(Tab::Terminal(first)));
+    let theirs = second.terminal_from(space, Some(Tab::Terminal(beside)));
+    let there = window.terminal_from(elsewhere, Some(Tab::Terminal(other)));
+
+    assert_eq!(window.pwd(mine), one.canonicalize().unwrap());
+    assert_eq!(second.pwd(theirs), two.canonicalize().unwrap());
+    assert_eq!(window.pwd(there), two.canonicalize().unwrap());
+}
+
+#[test]
+fn a_window_that_has_seen_no_tab_of_a_space_follows_the_one_that_choosing_it_shows() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let first = window.open_terminal(&home);
+    let last = window.open_terminal(&home);
+    let [one, two] = ["one", "two"].map(|name| home.0.path().join(name));
+    cd(&mut window, first, &one);
+    cd(&mut window, last, &two);
+    let space = window.space_of_tab(Tab::Terminal(first));
+
+    let new = window.terminal_from(space, None);
+
+    assert_eq!(window.pwd(new), two.canonicalize().unwrap());
+}
+
+#[test]
+fn a_new_tab_opens_at_home_once_the_directory_of_the_tab_in_front_is_gone() {
+    let home = Home::new(CWD);
+    let mut window = home.window();
+    let front = window.open_terminal(&home);
+    let gone = home.0.path().join("gone");
+    cd(&mut window, front, &gone);
+    std::fs::remove_dir(&gone).unwrap();
+    let space = window.space_of_tab(Tab::Terminal(front));
+    let from = Some(Tab::Terminal(front));
+
+    let directory = window.agent_directory_from(space, from);
+    let new = window.terminal_from(space, from);
+
+    assert_eq!(directory.canonicalize().unwrap(), home.0.path().canonicalize().unwrap());
+    assert_eq!(window.pwd(new), home.0.path().canonicalize().unwrap());
+}
+
+#[test]
+fn a_restored_shell_whose_directory_is_gone_starts_at_home() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let project = home.0.path().join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let space = window.space(&project);
+    let terminal = window.terminal_from(space, None);
+    cd(&mut window, terminal, &sub);
+    home.stop();
+    std::fs::remove_dir(&sub).unwrap();
+
+    let mut window = home.window();
+
+    let restored = window.registry.spaces()[0].terminals[0].id;
+    window.until_prompt(restored);
+    assert_eq!(window.pwd(restored), home.0.path().canonicalize().unwrap());
 }

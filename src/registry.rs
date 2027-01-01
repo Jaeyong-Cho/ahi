@@ -337,9 +337,12 @@ impl Space {
         most_urgent.expect("`of` is in its own tree")
     }
 
-    /// Its Session that changed last.
-    pub fn latest(&self) -> Option<&Session> {
-        self.sessions.iter().max_by_key(|session| session.changed)
+    /// What choosing it shows: the latest of its open Sessions, else its last Terminal.
+    pub fn shown_tab(&self) -> Option<Tab> {
+        let open = self.sessions.iter().filter(|session| session.open);
+        let latest = open.max_by_key(|session| session.changed);
+        let latest = latest.map(|session| Tab::Session(session.id));
+        latest.or_else(|| self.tabs().last().copied())
     }
 
     /// Whether `of` or one below it has a turn open, which closing it would end.

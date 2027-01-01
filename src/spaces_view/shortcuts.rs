@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use super::{FIRST_AGENT, SpacesView, TERMINALS, heading, shown_tab};
+use super::{FIRST_AGENT, SpacesView, TERMINALS, heading};
 
 pub(super) struct Shortcuts {
     prefix: Prefix,
@@ -175,7 +175,7 @@ impl SpacesView {
                 let spaces = self.registry.read(cx).spaces();
                 let listed = spaces.iter().filter_map(|space| {
                     let name = SharedString::from(space_name(&space.directory));
-                    shown_tab(space).map(|tab| (name, tab, space))
+                    space.shown_tab().map(|tab| (name, tab, space))
                 });
                 let listed: Vec<(SharedString, Tab, &Space)> = listed.collect();
                 let selected = self
