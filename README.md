@@ -35,7 +35,7 @@ An Agent that ahi runs can also use these commands in its shell. They are not av
 so an Agent there cannot ask you Questions with `ahi ask`.
 
 - `ahi ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
-- `ahi start`: hands a task to another Agent, in a Session under its own, with the model and effort
+- `ahi start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role
   that it chooses.
 - `ahi send`: says something to another Session.
 - `ahi wait`: waits for the Sessions it started.

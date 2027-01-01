@@ -44,6 +44,9 @@ pub struct Session {
     /// The model settings its Agent is to hold: the Agent Model Defaults it was opened with, until
     /// the Agent confirms its own. Empty in a mirror.
     settings: ModelDefaults,
+    /// The Role its Agent is to have. With one, `settings` holds only what was asked for, as the
+    /// Role says the rest. `None` in a mirror.
+    role: Option<String>,
     /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
     key: String,
     /// That of `parent`. Empty in a mirror.
@@ -209,6 +212,7 @@ impl Registry {
                 connection: None,
                 acp: record.acp,
                 settings: record.settings,
+                role: record.role,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
@@ -331,6 +335,7 @@ impl Registry {
             connection: None,
             acp: None,
             settings: Vec::new(),
+            role: None,
             key: String::new(),
             parent_key: None,
             created: 0,
@@ -369,6 +374,7 @@ impl Registry {
                     agent: session.agent.clone(),
                     acp: session.acp.clone(),
                     settings: session.settings.clone(),
+                    role: session.role.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
                     created: session.created,
@@ -434,9 +440,16 @@ impl Registry {
         }
         let (directory, key) = (&session.directory, &session.key);
         let settings = session.settings.clone();
+        let role = session.role.clone();
         let (connection, events) = match &session.acp {
-            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
-            None => connection::connect(agent, directory, key, settings, Choices::default()),
+            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings, role),
+            None => {
+                let choices = Choices {
+                    role,
+                    ..Choices::default()
+                };
+                connection::connect(agent, directory, key, settings, choices)
+            }
         };
         session.connection = Some(connection);
         Some(events)
@@ -502,6 +515,7 @@ impl Registry {
             .get(&agent.name)
             .cloned()
             .unwrap_or_default();
+        let role = choices.role.clone();
         let (connection, events) =
             connection::connect(agent, &directory, &key, defaults.clone(), choices);
         space.sessions.push(Session {
@@ -515,6 +529,7 @@ impl Registry {
             connection: Some(connection),
             acp: None,
             settings: defaults,
+            role,
             key,
             created: now,
             changed: now,
@@ -573,8 +588,17 @@ impl Registry {
                 session.acp = Some(acp.clone());
                 session.unsaved = true;
             }
+            Event::Asked(settings) => session.settings = settings.clone(),
             Event::Settings(settings) => {
-                let confirmed = connection::values(settings);
+                let mut confirmed = connection::values(settings);
+                if session.role.is_some() {
+                    // What was asked for, and what changed since it was last told.
+                    let told = connection::values(&session.conversation.settings);
+                    confirmed.retain(|(id, value)| {
+                        session.settings.iter().any(|(asked, _)| asked == id)
+                            || told.iter().any(|(was, from)| was == id && from != value)
+                    });
+                }
                 if session.settings != confirmed {
                     session.settings = confirmed;
                     session.unsaved = true;

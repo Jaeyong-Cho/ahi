@@ -117,6 +117,7 @@ pub enum Request {
 pub struct Choices {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

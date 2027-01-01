@@ -79,6 +79,11 @@ enum Step {
     LoadSession(Vec<Step>),
     /// Starts no session until the user signs in. Not in a turn.
     SignedOut,
+    /// Offers the Role `reviewer`, which runs the model `b` until a model is selected, whatever the
+    /// model setting says. With `status`. Not in a turn.
+    Roles,
+    /// Replies with the Role and the model that runs, as `<role>/<model>`.
+    Role,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +93,11 @@ struct ModelSettings {
     context: String,
     #[serde(default)]
     fast: bool,
+    #[serde(default)]
+    role: Option<String>,
+    /// Whether the model of the Role runs, and not that of `model`.
+    #[serde(default)]
+    of_role: bool,
 }
 
 impl Default for ModelSettings {
@@ -97,11 +107,18 @@ impl Default for ModelSettings {
             effort: "Medium".into(),
             context: "32K".into(),
             fast: false,
+            role: None,
+            of_role: false,
         }
     }
 }
 
-fn models(id: &str, current: &ModelSettings, toggle: bool) -> Vec<SessionConfigOption> {
+fn models(
+    id: &str,
+    current: &ModelSettings,
+    toggle: bool,
+    roles: bool,
+) -> Vec<SessionConfigOption> {
     let mut options = vec![
         SessionConfigOption::new(
             id.to_owned(),
@@ -153,6 +170,19 @@ fn models(id: &str, current: &ModelSettings, toggle: bool) -> Vec<SessionConfigO
             )
             .category(SessionConfigOptionCategory::ModelConfig),
         );
+    }
+    if roles {
+        options.push(SessionConfigOption::new(
+            "agent",
+            "Agent",
+            SessionConfigKind::Select(SessionConfigSelect::new(
+                current.role.clone().unwrap_or_else(|| "default".into()),
+                vec![
+                    SessionConfigSelectOption::new("default", "Default"),
+                    SessionConfigSelectOption::new("reviewer", "reviewer"),
+                ],
+            )),
+        ));
     }
     options
 }
@@ -207,6 +237,7 @@ fn main() -> Result<()> {
     });
     let signed_out = steps.iter().any(|step| matches!(step, Step::SignedOut));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
+    let roles = steps.iter().any(|step| matches!(step, Step::Roles));
     let by_update = steps
         .iter()
         .any(|step| matches!(step, Step::LoadOptionsByUpdate));
@@ -237,8 +268,16 @@ fn main() -> Result<()> {
                                 *current = ModelSettings {
                                     model: value.to_string(),
                                     fast: current.fast,
+                                    role: current.role.take(),
                                     ..ModelSettings::default()
                                 };
+                            }
+                            SessionConfigOptionValue::ValueId { value }
+                                if roles && id == "agent" =>
+                            {
+                                let value = value.to_string();
+                                current.role = (value != "default").then_some(value);
+                                current.of_role = current.role.is_some();
                             }
                             SessionConfigOptionValue::ValueId { value }
                                 if tunable && id == "effort" =>
@@ -258,7 +297,7 @@ fn main() -> Result<()> {
                         }
                         let toggle = toggle.load(Ordering::Relaxed);
                         responder.respond(SetSessionConfigOptionResponse::new(models(
-                            &model_id, &current, toggle,
+                            &model_id, &current, toggle, roles,
                         )))
                     }
                 },
@@ -312,6 +351,7 @@ fn main() -> Result<()> {
                                 &model_id,
                                 &ModelSettings::default(),
                                 toggle,
+                                roles,
                             ));
                         }
                         responder.respond(response)?;
@@ -356,7 +396,7 @@ fn main() -> Result<()> {
                                 *current = serde_json::from_slice(&contents)?;
                             }
                             let toggle = toggle.load(Ordering::Relaxed);
-                            let options = models(&model_id, &current, toggle);
+                            let options = models(&model_id, &current, toggle, roles);
                             if by_update {
                                 cx.send_notification(SessionNotification::new(
                                     id.clone(),
@@ -486,8 +526,14 @@ fn main() -> Result<()> {
                                 | Step::Toggle
                                 | Step::LoadOptionsByUpdate
                                 | Step::SignedOut
+                                | Step::Roles
                                 | Step::When(..) => {}
                                 Step::Model => reply(model.model.clone())?,
+                                Step::Role => {
+                                    let role = model.role.as_deref().unwrap_or("default");
+                                    let runs = if model.of_role { "b" } else { &model.model };
+                                    reply(format!("{role}/{runs}"))?
+                                }
                                 Step::ModelSettings => {
                                     let fast = if model.fast { "/fast" } else { "" };
                                     reply(format!(

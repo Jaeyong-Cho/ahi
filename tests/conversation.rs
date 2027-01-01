@@ -44,7 +44,7 @@ impl Session {
     /// As [`Self::of`], with the session the Agent knows as `earlier`.
     fn resumed(agent: Agent, dir: tempfile::TempDir) -> Self {
         let (connection, events) =
-            connection::resume(&agent, dir.path(), "7", "earlier", Vec::new());
+            connection::resume(&agent, dir.path(), "7", "earlier", Vec::new(), None);
         Self {
             connection,
             events,
@@ -916,7 +916,8 @@ fn defaults_are_checked_against_choices_told_by_an_update_during_replay() {
         r#"["status","load_options_by_update",{"load_session":[]},"model"]"#,
     );
     let defaults = vec![("model".into(), "b".into())];
-    let (connection, events) = connection::resume(&agent, dir.path(), "7", "earlier", defaults);
+    let (connection, events) =
+        connection::resume(&agent, dir.path(), "7", "earlier", defaults, None);
     let mut s = Session {
         connection,
         events,
