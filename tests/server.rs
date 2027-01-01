@@ -16,7 +16,9 @@ use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::picks::Picks;
-use ahi::protocol::{Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION};
+use ahi::protocol::{
+    Choices, Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION,
+};
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
@@ -66,11 +68,17 @@ impl Home {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
         let path = std::env::var("PATH").unwrap();
+        // So that an Agent runs this `ahi`, not one that is installed.
+        let built = std::path::Path::new(env!("CARGO_BIN_EXE_ahi"));
+        let built = built.parent().unwrap().display();
         command
             .args(args)
             .env("HOME", self.0.path())
             .env("SHELL", "/bin/sh")
-            .env("PATH", format!("{}/bin:{path}", self.0.path().display()));
+            .env(
+                "PATH",
+                format!("{}/bin:{built}:{path}", self.0.path().display()),
+            );
         command
     }
 
@@ -956,6 +964,393 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
         assert!(said.contains(why), "no {why:?}: {said}");
     }
     assert_eq!(window.sessions().count(), 1);
+}
+
+#[test]
+fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
+    let defaults = r#"[["model","a"],["context_window_size","128K"]]"#;
+    let home = home_with_defaults(
+        r#"["status",{"load_session":[]},
+            {"when":["go",[{"ahi":["start","task","--model","b","--effort","High"]}]]},
+            "model_settings"]"#,
+        defaults,
+    );
+    let file = home.directory().join("agent-model-defaults.json");
+    let saved = std::fs::read(&file).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+    window.until(child, |s| done(s) && s.conversation.items().len() == 2);
+
+    assert_eq!(window.reply_of(child), "b/High/128K");
+    window.until(parent, done);
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+    // Reopened, it keeps them, even if its Agent forgot.
+    window.client.close();
+    home.stop();
+    forget(&home);
+    let mut window = home.window();
+    let child = window.sessions().find(|s| s.parent.is_some()).unwrap().id;
+    assert_eq!(replied(&turn(&mut window, child, "again")), "b/High/128K");
+}
+
+#[test]
+fn ahi_start_chooses_effort_for_the_default_model() {
+    let home = home_with_defaults(
+        r#"["status",
+            {"when":["go",[{"ahi":["start","task","--effort","High"]}]]},
+            "model_settings"]"#,
+        r#"[["model","b"]]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+
+    let child = window.child();
+    window.until(child, |s| done(s) && s.conversation.items().len() == 2);
+
+    assert_eq!(window.reply_of(child), "b/High/32K");
+}
+
+#[test]
+fn ahi_start_with_a_value_not_offered_says_what_is_and_leaves_no_child() {
+    let home = Home::new(
+        r#"["status",
+            {"when":["go",[
+                {"ahi":["start","task","--model","z"]},
+                {"ahi":["start","task","--model","b","--effort","Max"]},
+                {"ahi":["start","task","--effort","High"]}
+            ]]},
+            "model_settings"]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    for why in [
+        "The model `z` is not available. Available: a, b",
+        "The effort `Max` is not available. Available: Medium, High",
+        "This Agent offers no effort to choose.",
+    ] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+    assert!(!said.contains("\"session\""), "{said}");
+    assert_eq!(window.sessions().count(), 1);
+    window.client.close();
+    home.stop();
+    assert_eq!(home.window().sessions().count(), 1);
+}
+
+#[test]
+fn ahi_start_with_choices_says_why_the_child_did_not_start() {
+    let home = Home::new(
+        r#"[{"when":["go",[
+            {"ahi":["start","task","--agent","Broken","--model","b"]},
+            {"ahi":["start","task","--agent","Locked","--model","b"]}
+        ]]}]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let mut agents = std::fs::read_to_string(&config).unwrap();
+    let locked = home.0.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let signed_out = fake(&locked, r#"["signed_out"]"#);
+    agents += &format!(
+        "[[agents]]\nname = \"Locked\"\ncommand = {:?}\nargs = {:?}\n\
+         [[agents]]\nname = \"Broken\"\ncommand = \"ahi-no-such-agent\"\n",
+        signed_out.command, signed_out.args
+    );
+    std::fs::write(&config, agents).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    for why in ["No such file or directory", "Authentication required"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+    assert!(!said.contains("\"session\""), "{said}");
+    assert_eq!(window.sessions().count(), 1);
+}
+
+/// Forgets what the fake Agent holds of its sessions, as one that restarts without it.
+fn forget(home: &Home) {
+    for entry in std::fs::read_dir(home.0.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.starts_with("fake-model-") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Opens a Parent and says `go` to it. The Child that it starts, once that replied to its task.
+fn child_started_with(home: &Home, window: &mut Window) -> SessionId {
+    let parent = window.open_session(home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| done(s) && s.conversation.items().len() == 2);
+    window.until(parent, done);
+    child
+}
+
+/// Reopens the only Child of `home` with an Agent that forgot its session, and prompts it.
+fn reopened_child(home: &Home) -> (Window, SessionId, String) {
+    home.stop();
+    forget(home);
+    let mut window = home.window();
+    let child = window.sessions().find(|s| s.parent.is_some()).unwrap().id;
+    let said = replied(&turn(&mut window, child, "again")).to_owned();
+    (window, child, said)
+}
+
+/// A scenario of an Agent that offers a Role whose model is `b`, whose `go` starts a Child with
+/// `options`.
+fn with_role(options: &str) -> String {
+    format!(
+        r#"["status","roles",{{"load_session":[]}},
+            {{"when":["go",[{{"ahi":["start","task",{options}]}}]]}},
+            "role","model_settings"]"#
+    )
+}
+
+#[test]
+fn ahi_start_gives_the_child_its_role_and_keeps_it_when_reopened() {
+    let home = Home::new(&with_role(r#""--role","reviewer""#));
+    let mut window = home.window();
+    let child = child_started_with(&home, &mut window);
+    assert_eq!(window.reply_of(child), "reviewer/ba/Medium/32K");
+    window.client.send(Request::Apply {
+        session: child,
+        settings: vec![("model".into(), "b".into())],
+    });
+    window.until(child, |s| {
+        s.conversation.settings.iter().any(|s| s.current == "b")
+    });
+    window.client.close();
+
+    // The Role's model stays, as no one chose another, and so does what the user chose since.
+    let (_window, _, said) = reopened_child(&home);
+
+    assert_eq!(said, "reviewer/bb/Medium/32K");
+}
+
+#[test]
+fn ahi_start_chooses_the_model_over_that_of_the_role() {
+    // The value that the Agent already says it holds, which is not what the Role runs.
+    let home = Home::new(&with_role(r#""--role","reviewer","--model","a""#));
+    let mut window = home.window();
+    let child = child_started_with(&home, &mut window);
+    assert_eq!(window.reply_of(child), "reviewer/aa/Medium/32K");
+    window.client.close();
+
+    let (_window, _, said) = reopened_child(&home);
+
+    assert_eq!(said, "reviewer/aa/Medium/32K");
+}
+
+#[test]
+fn ahi_start_with_a_role_keeps_the_agent_model_defaults_over_that_of_the_role() {
+    let home = home_with_defaults(&with_role(r#""--role","reviewer""#), r#"[["model","a"]]"#);
+    let file = home.directory().join("agent-model-defaults.json");
+    let saved = std::fs::read(&file).unwrap();
+    let mut window = home.window();
+
+    let child = child_started_with(&home, &mut window);
+
+    assert_eq!(window.reply_of(child), "reviewer/aa/Medium/32K");
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+}
+
+#[test]
+fn a_role_that_is_gone_when_the_child_reopens_is_reported() {
+    let home = Home::new(&with_role(r#""--role","reviewer""#));
+    let mut window = home.window();
+    child_started_with(&home, &mut window);
+    window.client.close();
+    home.stop();
+    home.play(r#"["status",{"load_session":[]},"model"]"#);
+
+    let (window, child, _) = reopened_child(&home);
+
+    let failures = &window.session(child).conversation.default_failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].starts_with("agent = reviewer."), "{failures:?}");
+}
+
+#[test]
+fn a_value_picked_for_a_role_child_that_its_agent_already_reports_is_applied_and_kept() {
+    // The Agent says it holds `a`, which is not what the Role runs.
+    let home = Home::new(&with_role(r#""--role","reviewer""#));
+    let mut window = home.window();
+    let child = child_started_with(&home, &mut window);
+
+    apply(&mut window, child, &[("model", "a")]);
+
+    let said = replied(&turn(&mut window, child, "more")).to_owned();
+    assert_eq!(said, "reviewer/aa/Medium/32K");
+    window.client.close();
+    let (_window, _, said) = reopened_child(&home);
+    assert_eq!(said, "reviewer/aa/Medium/32K");
+}
+
+#[test]
+fn a_role_child_without_an_acp_session_reports_its_gone_role_and_takes_the_rest() {
+    let home = Home::new(&with_role(r#""--role","reviewer","--model","b""#));
+    let mut window = home.window();
+    child_started_with(&home, &mut window);
+    window.client.close();
+    home.stop();
+    // As a record whose Agent never made a session.
+    for entry in std::fs::read_dir(home.directory().join("sessions")).unwrap() {
+        let file = entry.unwrap().path().join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if !record["role"].is_null() {
+            record.as_object_mut().unwrap().remove("acp");
+            std::fs::write(&file, record.to_string()).unwrap();
+        }
+    }
+    home.play(r#"["status","model_settings"]"#);
+
+    let (window, child, said) = reopened_child(&home);
+
+    assert_eq!(said, "b/Medium/32K");
+    let failures = &window.session(child).conversation.default_failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].starts_with("agent = reviewer."), "{failures:?}");
+}
+
+#[test]
+fn a_start_of_an_ahi_that_sends_no_choices_is_taken() {
+    let line = r#"{"start":{"parent":"p","task":"t","agent":null,"title":null,"directory":null}}"#;
+
+    let request: Request = serde_json::from_str(line).unwrap();
+
+    assert!(matches!(request, Request::Start { choices, .. } if choices == Choices::default()));
+}
+
+#[test]
+fn a_refusal_in_korean_names_the_model_and_the_effort_in_korean() {
+    let home = Home::new(
+        r#"["status",
+            {"when":["go",[
+                {"ahi":["start","task","--model","z"]},
+                {"ahi":["start","task","--effort","High"]}
+            ]]},
+            "model_settings"]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    for why in ["모델 `z`", "선택할 추론 강도"] {
+        assert!(said.contains(why), "no {why:?}: {said}");
+    }
+}
+
+#[test]
+fn ahi_start_with_a_role_not_offered_says_what_is_and_leaves_no_child() {
+    for (scenario, why) in [
+        (
+            r#""status","roles","#,
+            "The Role `writer` is not available. Available: default, reviewer",
+        ),
+        (r#""status","#, "This Agent offers no Role to choose."),
+    ] {
+        let home = Home::new(&format!(
+            r#"[{scenario}{{"when":["go",[{{"ahi":["start","task","--role","writer"]}}]]}}]"#
+        ));
+        let config = home.directory().join("config.toml");
+        let agents = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+        let mut window = home.window();
+        let parent = window.open_session(&home);
+
+        let items = turn(&mut window, parent, "go");
+
+        let said = replied(&items);
+        assert!(said.contains(why), "no {why:?}: {said}");
+        assert_eq!(window.sessions().count(), 1);
+    }
+}
+
+impl Home {
+    /// `ahi start <task> --model b` as the Session `from` runs it, left running.
+    fn starting(&self, from: &str) -> std::process::Child {
+        let mut command = self.command(&["start", "later", "--model", "b"]);
+        command.env("AHI_SESSION", from);
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        // No one is told that the Server has taken it.
+        std::thread::sleep(Duration::from_millis(500));
+        child.unwrap()
+    }
+}
+
+#[test]
+fn a_child_is_a_session_only_once_its_agent_took_the_choices() {
+    let (home, mut window, parent, key) = asker("");
+    home.play(r#"["status","model",{"slow_select":2000}]"#);
+
+    let starting = home.starting(&key);
+
+    assert_eq!(home.window().sessions().count(), 2);
+    // Only the Child that there already was.
+    let waited = home.waiting(&key).wait_with_output().unwrap();
+    let waited: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(waited["sessions"].as_array().unwrap().len(), 1, "{waited}");
+    let child = window.child();
+    assert_eq!(window.session(child).parent, Some(parent));
+    let output = over(starting);
+    assert!(output.status.success(), "{output:?}");
+    window.until(child, |s| done(s) && s.conversation.items().len() == 2);
+    assert_eq!(window.reply_of(child), "b");
+}
+
+#[test]
+fn a_child_whose_ahi_start_is_killed_before_it_started_is_removed() {
+    let (home, mut window, _, key) = asker("");
+    home.play(r#"["status","model",{"slow_select":2000}]"#);
+    let mut starting = home.starting(&key);
+
+    starting.kill().unwrap();
+    starting.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+
+    // The next Session is one that this window opens, not that Child.
+    window.open_session(&home);
+    assert_eq!(home.window().sessions().count(), 3);
+}
+
+#[test]
+fn closing_the_parent_of_a_child_that_has_yet_to_start_refuses_its_start() {
+    let (home, mut window, parent, key) = asker("");
+    home.play(r#"["status","model",{"slow_select":2000}]"#);
+    let starting = home.starting(&key);
+
+    window.client.send(Request::Close { session: parent });
+
+    let output = over(starting);
+    assert!(!output.status.success(), "{output:?}");
+    // Nothing comes of the choices that the Agent takes late.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(home.window().sessions().count(), 0);
 }
 
 /// Lets an Agent start a Child that is prompted with the id of its Parent, and returns both, each

@@ -14,7 +14,7 @@ use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status};
 use crate::language::tr;
 use crate::protocol::{
-    Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
+    Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
 };
 use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
@@ -85,6 +85,9 @@ pub struct Session {
     /// The model settings its Agent is to hold: the Agent Model Defaults it was opened with, until
     /// the Agent confirms its own. Empty in a mirror.
     settings: ModelDefaults,
+    /// The Role its Agent is to have. With one, `settings` holds only what was asked for, as the
+    /// Role says the rest. `None` in a mirror.
+    role: Option<String>,
     /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
     key: String,
     /// That of `parent`. Empty in a mirror.
@@ -115,6 +118,7 @@ impl Session {
             connection: None,
             acp: None,
             settings: Vec::new(),
+            role: None,
             key: String::new(),
             parent_key: None,
             created: 0,
@@ -396,6 +400,7 @@ impl Registry {
                 name: record.name,
                 acp: record.acp,
                 settings: record.settings,
+                role: record.role,
                 key: session.key,
                 created: record.created,
                 changed: record.changed,
@@ -675,6 +680,7 @@ impl Registry {
                     agent: session.agent.clone(),
                     acp: session.acp.clone(),
                     settings: session.settings.clone(),
+                    role: session.role.clone(),
                     title: session.title().map(str::to_owned),
                     status: session.conversation.status(),
                     open: session.open,
@@ -753,10 +759,17 @@ impl Registry {
         }
         let (directory, key) = (&session.directory, &session.key);
         let settings = session.settings.clone();
+        let role = session.role.clone();
         let (connection, events) = match &session.acp {
             Some(acp) if acp.unread => connection::load(agent, directory, key, &acp.id, settings),
-            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings),
-            None => connection::connect(agent, directory, key, settings),
+            Some(acp) => connection::resume(agent, directory, key, &acp.id, settings, role),
+            None => {
+                let choices = Choices {
+                    role,
+                    ..Choices::default()
+                };
+                connection::connect(agent, directory, key, settings, choices)
+            }
         };
         session.connection = Some(connection);
         Some(events)
@@ -784,7 +797,15 @@ impl Registry {
     /// the receiver gets to [`Registry::apply`].
     pub fn open_session(&mut self, space: usize, agent: &Agent) -> (SessionId, Receiver<Event>) {
         let directory = self.spaces[space].directory.clone();
-        self.open(space, agent, directory, None, None, None)
+        self.open(
+            space,
+            agent,
+            directory,
+            None,
+            None,
+            None,
+            Choices::default(),
+        )
     }
 
     /// As [`Registry::open_session`], for a Child of `parent`, which is in the Space of that and
@@ -795,10 +816,11 @@ impl Registry {
         agent: &Agent,
         directory: PathBuf,
         name: Option<String>,
+        choices: Choices,
     ) -> Option<(SessionId, Receiver<Event>)> {
         let mut spaces = self.spaces.iter();
         let space = spaces.position(|space| space.sessions.iter().any(|s| s.id == parent))?;
-        Some(self.open(space, agent, directory, Some(parent), name, None))
+        Some(self.open(space, agent, directory, Some(parent), name, None, choices))
     }
 
     /// As [`Registry::open_session`], for one that a command asks for: it works in `directory`,
@@ -810,7 +832,8 @@ impl Registry {
         directory: PathBuf,
         model: Option<String>,
     ) -> (SessionId, Receiver<Event>) {
-        self.open(space, agent, directory, None, None, model)
+        let choices = Choices::default();
+        self.open(space, agent, directory, None, None, model, choices)
     }
 
     fn open(
@@ -821,6 +844,7 @@ impl Registry {
         parent: Option<SessionId>,
         name: Option<String>,
         model: Option<String>,
+        choices: Choices,
     ) -> (SessionId, Receiver<Event>) {
         let parent_key = parent.and_then(|id| self.key(id)).map(str::to_owned);
         let (id, now, key) = self.next_session();
@@ -833,13 +857,16 @@ impl Registry {
         if let Some(model) = model {
             choose_model(&mut defaults, model);
         }
-        let (connection, events) = connection::connect(agent, &directory, &key, defaults.clone());
+        let role = choices.role.clone();
+        let (connection, events) =
+            connection::connect(agent, &directory, &key, defaults.clone(), choices);
         space.sessions.push(Session {
             parent,
             parent_key,
             name,
             connection: Some(connection),
             settings: defaults,
+            role,
             key,
             created: now,
             changed: now,
@@ -1061,6 +1088,13 @@ impl Registry {
         id
     }
 
+    /// Takes out a Session that holds nothing, and so was never saved, and ends its Agent.
+    pub(crate) fn discard(&mut self, id: SessionId) {
+        for space in &mut self.spaces {
+            space.sessions.retain(|session| session.id != id);
+        }
+    }
+
     /// The Space that the Session is in.
     pub fn space_of(&self, id: SessionId) -> Option<&Space> {
         let mut spaces = self.spaces.iter();
@@ -1133,8 +1167,26 @@ impl Registry {
                 session.acp = Some(acp.clone());
                 session.unsaved = true;
             }
+            Event::Asked(asked) => {
+                for (id, value) in asked {
+                    match session.settings.iter_mut().find(|(held, _)| held == id) {
+                        Some((_, held)) if held == value => continue,
+                        Some((_, held)) => held.clone_from(value),
+                        None => session.settings.push((id.clone(), value.clone())),
+                    }
+                    session.unsaved = true;
+                }
+            }
             Event::Settings(settings) => {
-                let confirmed = connection::values(settings);
+                let mut confirmed = connection::values(settings);
+                if session.role.is_some() {
+                    // What was asked for, and what changed since it was last told.
+                    let told = connection::values(&session.conversation.settings);
+                    confirmed.retain(|(id, value)| {
+                        session.settings.iter().any(|(asked, _)| asked == id)
+                            || told.iter().any(|(was, from)| was == id && from != value)
+                    });
+                }
                 if session.settings != confirmed {
                     session.settings = confirmed;
                     session.unsaved = true;

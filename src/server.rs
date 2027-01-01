@@ -19,7 +19,8 @@ use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status};
 use crate::language::{Language, tr};
 use crate::protocol::{
-    Awaited, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION, Waited,
+    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
+    Waited,
 };
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, Tab, TerminalId};
@@ -169,6 +170,13 @@ struct Waiter {
     _timeout: smol::Task<()>,
 }
 
+/// A [`Request::Start`] with choices that its Agent has yet to take. Until it does, its Child is
+/// no Session to anyone: no window has it, `ahi wait` does not await it and it is not prompted.
+struct Starting {
+    client: ClientId,
+    task: String,
+}
+
 struct Server {
     directory: PathBuf,
     registry: Registry,
@@ -177,6 +185,8 @@ struct Server {
     /// By the Session they are for, the oldest first. Only one with a turn open has any, and they
     /// end with the Server.
     inboxes: HashMap<SessionId, VecDeque<Letter>>,
+    /// By the Child.
+    starting: HashMap<SessionId, Starting>,
     /// By the client that waits. They end with the turn of the Session they are of.
     waiters: HashMap<ClientId, Waiter>,
     /// By the client that asks, the Session and the Question it waits with. They end with the
@@ -219,6 +229,7 @@ async fn serve(
         registry,
         problems,
         inboxes: HashMap::new(),
+        starting: HashMap::new(),
         waiters: HashMap::new(),
         askers: HashMap::new(),
         commands: HashMap::new(),
@@ -290,6 +301,13 @@ impl Server {
                 for terminal in self.terminals.values_mut() {
                     terminal.typist.take_if(|typist| *typist == id);
                 }
+                self.starting.retain(|&child, starting| {
+                    let stays = starting.client != id;
+                    if !stays {
+                        self.registry.discard(child);
+                    }
+                    stays
+                });
                 if let Some((session, question)) = self.askers.remove(&id) {
                     self.cancel_question(session, question);
                 }
@@ -334,6 +352,18 @@ impl Server {
                 failures.extend(self.set_agent_defaults(client, session, true));
                 self.record(session, Event::Applied { client, failures });
             }
+            Input::Agent(session, Event::ChoicesChecked(checked)) => {
+                if let Some(starting) = self.starting.remove(&session) {
+                    match checked {
+                        Ok(()) => self.begin_child(starting.client, session, &starting.task),
+                        Err(why) => self.refuse_child(starting.client, session, why),
+                    }
+                }
+            }
+            Input::Agent(session, Event::Failed(why)) if self.starting.contains_key(&session) => {
+                let starting = self.starting.remove(&session).expect("just found");
+                self.refuse_child(starting.client, session, why);
+            }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
@@ -349,8 +379,13 @@ impl Server {
                 let mut problems = self.problems.clone();
                 // A window on another machine cannot read the file itself.
                 problems.extend(config.shown_problems());
+                let mut spaces = self.registry.snapshot(&config.agents);
+                for space in &mut spaces {
+                    let sessions = &mut space.sessions;
+                    sessions.retain(|session| !self.starting.contains_key(&session.id));
+                }
                 let snapshot = Snapshot {
-                    spaces: self.registry.snapshot(&config.agents),
+                    spaces,
                     agents: config
                         .agents
                         .into_iter()
@@ -434,7 +469,8 @@ impl Server {
                 agent,
                 title,
                 directory,
-            } => self.start_child(client, &parent, &task, agent, title, directory),
+                choices,
+            } => self.start_child(client, &parent, task, agent, title, directory, choices),
             Request::Send { from, to, text } => self.send(client, from, &to, text),
             Request::Wait {
                 from,
@@ -739,6 +775,20 @@ impl Server {
     /// Ends what goes with the Sessions that the Registry closed, and tells the windows.
     fn closed(&mut self, sessions: Vec<SessionId>) {
         for id in sessions {
+            // One that had yet to start is not to start now.
+            if let Some(starting) = self.starting.remove(&id) {
+                let key = self
+                    .registry
+                    .key(id)
+                    .expect("closed, not removed")
+                    .to_owned();
+                let why = tr(
+                    format!("The Session {key} was closed before it started."),
+                    format!("{key} Session은 시작하기 전에 닫혔습니다."),
+                );
+                self.refuse_child(starting.client, id, why);
+                continue;
+            }
             self.inboxes.remove(&id);
             self.end_waits(id);
             self.end_asks(id);
@@ -1075,14 +1125,16 @@ impl Server {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_child(
         &mut self,
         client: ClientId,
         parent: &str,
-        task: &str,
+        task: String,
         agent: Option<String>,
         title: Option<String>,
         directory: Option<PathBuf>,
+        choices: Choices,
     ) {
         let Some(parent) = self.registry.keyed(parent).filter(|parent| parent.open) else {
             return self.tell(client, Message::Refused(no_session(parent)));
@@ -1096,13 +1148,32 @@ impl Server {
         let Some(agent) = self.agent(client, &name) else {
             return;
         };
-        let opened = self.registry.open_child(parent, &agent, directory, title);
+        let at_once = choices == Choices::default();
+        let opened = self
+            .registry
+            .open_child(parent, &agent, directory, title, choices);
         let (id, events) = opened.expect("the Parent is there");
         self.forward(id, events);
+        if at_once {
+            self.begin_child(client, id, &task);
+        } else {
+            self.starting.insert(id, Starting { client, task });
+        }
+    }
+
+    /// Shows the Child of `id` to the windows, prompts it with its task and tells `client`, which
+    /// asked for it, what it is.
+    fn begin_child(&mut self, client: ClientId, id: SessionId, task: &str) {
         self.opened(client, id);
         self.prompt(client, id, task);
         let session = self.registry.key(id).expect("just opened").to_owned();
         self.tell(client, Message::Started { session });
+    }
+
+    /// Removes a Child that did not start, and tells `client` why.
+    fn refuse_child(&mut self, client: ClientId, id: SessionId, why: String) {
+        self.registry.discard(id);
+        self.tell(client, Message::Refused(why));
     }
 
     fn send(&mut self, client: ClientId, from: String, to: &str, text: String) {
@@ -1152,8 +1223,10 @@ impl Server {
         let from = waiting.id;
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
-            let children = space.sessions.iter();
-            let children = children.filter(|s| s.open && s.parent == Some(from));
+            let children = space
+                .sessions
+                .iter()
+                .filter(|s| s.open && s.parent == Some(from) && !self.starting.contains_key(&s.id));
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -1419,6 +1492,12 @@ impl Server {
             let session = registry.session(session);
             session.is_some_and(|session| session.conversation.status().turn_open())
         };
+        // Its snapshot, once it begins, holds what came of this. An Agent that was removed may
+        // still have events on their way.
+        if self.starting.contains_key(&session) || self.registry.session(session).is_none() {
+            self.registry.apply(session, event);
+            return;
+        }
         let was_open = open(&self.registry);
         let needs_you = self.registry.apply(session, event.clone());
         self.broadcast(|_| Message::Event {
