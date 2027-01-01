@@ -2231,6 +2231,31 @@ fn a_command_of_codex_that_goes_on_after_the_turn_keeps_the_child_working() {
 }
 
 #[test]
+fn a_command_of_codex_that_goes_on_after_a_failed_turn_keeps_the_child_working() {
+    let home = Home::new(&format!(
+        r#"[
+            {{"named": "@agentclientprotocol/codex-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"tool": {{"toolCallId": "1", "title": "sleep 9", "kind": "execute",
+                    "status": "in_progress"}}}},
+                {{"fail": "boom"}}
+            ]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        matches!(s.conversation.items().last(), Some(Item::Error(_)))
+    });
+    window.settled(&home);
+    assert_eq!(window.session(child).status(), Status::Working);
+}
+
+#[test]
 fn a_session_with_no_parent_is_done_while_its_shell_runs() {
     let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
     let mut window = home.window();

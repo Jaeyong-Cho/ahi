@@ -1491,10 +1491,16 @@ async fn run(
                     waiting.responders.clear();
                     std::mem::take(&mut waiting.cancelled)
                 };
+                // Returned, it becomes the exit status of an Agent that failed.
+                let outcome = match outcome {
+                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                    outcome => outcome,
+                };
+                // Its commands go on, however the turn ended. Told before the end, so that no wait
+                // sees the work over in between.
+                background.update(|work| work.left.extend(work.commands.drain()));
                 match outcome {
                     Ok(response) => {
-                        // Before the turn ends, so that no wait sees it over in between.
-                        background.update(|work| work.left.extend(work.commands.drain()));
                         let stopped = cancelled || response.stop_reason == StopReason::Cancelled;
                         let _ = events.try_send(if stopped {
                             Event::TurnCancelled
@@ -1502,8 +1508,6 @@ async fn run(
                             Event::TurnEnded
                         });
                     }
-                    // Returned, it becomes the exit status of an Agent that failed.
-                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
                     Err(error) => report(events, agent, describe(&error), need(&error)),
                 }
             }
