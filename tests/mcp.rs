@@ -43,6 +43,15 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         // Else the shell ends `ahi wait` before it returns.
         assert!(instructions.contains("longer timeout"), "{instructions}");
         assert!(instructions.contains("still working"), "{instructions}");
+        // What to do instead of the tools that are off.
+        assert!(
+            instructions.contains("`Agent` and `Workflow` tools are off"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("asks for a subagent"),
+            "{instructions}"
+        );
         // How to ask, as no tool says what `ahi ask` takes.
         for part in [
             "ahi ask",

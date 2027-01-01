@@ -47,6 +47,9 @@ works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both
 is a custom agent of Claude Code, such as one of a plugin. A value its agent does not offer is \
 refused, with those it does.
 
+In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
+asks for a subagent or a workflow, run `ahi start` for each part of it instead, then `ahi wait`.
+
 To talk to another Session, run `ahi send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \
 user. For a child to report, give it your $AHI_SESSION in the task.

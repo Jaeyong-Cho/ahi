@@ -68,6 +68,8 @@ enum Step {
     Named(String),
     /// Replies with the system prompt of the session, as ACP writes it.
     SystemPrompt,
+    /// Replies with the `_meta` of the request that made or loaded the session.
+    Meta,
     /// Plays these steps, only for a prompt of this text.
     When(String, Vec<Step>),
     /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
@@ -218,6 +220,7 @@ fn main() -> Result<()> {
         _ => None,
     });
     let system_prompt = Arc::new(Mutex::new(String::new()));
+    let meta = Arc::new(Mutex::new(String::new()));
     // A cancel of the client ends the turn that is waiting.
     let (cancel, cancelled) = smol::channel::unbounded::<()>();
 
@@ -333,6 +336,7 @@ fn main() -> Result<()> {
                     let servers = servers.clone();
                     let commands = commands.clone();
                     let system_prompt = system_prompt.clone();
+                    let meta = meta.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
@@ -343,6 +347,7 @@ fn main() -> Result<()> {
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         *system_prompt.lock().unwrap() =
                             serde_json::to_string(&request.system_prompt)?;
+                        *meta.lock().unwrap() = serde_json::to_string(&request.meta)?;
                         let session = format!("session-{}", std::process::id());
                         let mut response = NewSessionResponse::new(session.clone());
                         if status {
@@ -365,6 +370,7 @@ fn main() -> Result<()> {
                     let directory = directory.clone();
                     let servers = servers.clone();
                     let system_prompt = system_prompt.clone();
+                    let meta = meta.clone();
                     let model = model.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
@@ -373,6 +379,7 @@ fn main() -> Result<()> {
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
                         *system_prompt.lock().unwrap() =
                             serde_json::to_string(&request.system_prompt)?;
+                        *meta.lock().unwrap() = serde_json::to_string(&request.meta)?;
                         let id = request.session_id.to_string();
                         for step in history.iter().flatten() {
                             let update = match step.clone() {
@@ -430,6 +437,7 @@ fn main() -> Result<()> {
                     let directory = directory.lock().unwrap().display().to_string();
                     let servers = servers.lock().unwrap().clone();
                     let system_prompt = system_prompt.lock().unwrap().clone();
+                    let meta = meta.lock().unwrap().clone();
                     // A turn that waits must not hold up the messages after it.
                     cx.spawn(async move {
                         let update = |update: SessionUpdate| {
@@ -572,6 +580,7 @@ fn main() -> Result<()> {
                                 Step::Pid => reply(std::process::id().to_string())?,
                                 Step::McpServers => reply(servers.clone())?,
                                 Step::SystemPrompt => reply(system_prompt.clone())?,
+                                Step::Meta => reply(meta.clone())?,
                             }
                         }
                         responder.respond(PromptResponse::new(StopReason::EndTurn))

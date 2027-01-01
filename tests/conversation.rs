@@ -853,10 +853,10 @@ fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
     );
 }
 
-/// What the Agent of the scenario was given as its system prompt, new or resumed.
-fn system_prompt(named: &str, resumed: bool) -> serde_json::Value {
+/// What the Agent of this name replies to `step` about its session, new or resumed.
+fn given(named: &str, step: &str, resumed: bool) -> serde_json::Value {
     let dir = tempfile::tempdir().unwrap();
-    let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "system_prompt"]"#);
+    let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "{step}"]"#);
     let agent = fake(dir.path(), &scenario);
     let mut session = if resumed {
         Session::resumed(agent, dir)
@@ -873,7 +873,7 @@ fn system_prompt(named: &str, resumed: bool) -> serde_json::Value {
 #[test]
 fn codex_gets_the_instructions_of_the_mcp_server_as_its_system_prompt() {
     for resumed in [false, true] {
-        let prompt = system_prompt("@agentclientprotocol/codex-acp", resumed);
+        let prompt = given("@agentclientprotocol/codex-acp", "system_prompt", resumed);
 
         assert_eq!(prompt["mode"], "append", "resumed: {resumed}");
         let text = prompt["content"][0]["text"].as_str().unwrap_or_default();
@@ -884,9 +884,40 @@ fn codex_gets_the_instructions_of_the_mcp_server_as_its_system_prompt() {
 #[test]
 fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
     for resumed in [false, true] {
-        let prompt = system_prompt("@agentclientprotocol/claude-agent-acp", resumed);
+        let named = "@agentclientprotocol/claude-agent-acp";
+        let prompt = given(named, "system_prompt", resumed);
 
         assert_eq!(prompt, serde_json::Value::Null, "resumed: {resumed}");
+    }
+}
+
+#[test]
+fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
+    // Without a Unix socket it cannot, so it keeps them.
+    let meta = if cfg!(unix) {
+        serde_json::json!({"claudeCode": {"options": {
+            "disallowedTools": ["Agent", "Workflow"],
+            "settings": {"autoMode": {"allow": ["$defaults",
+                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                 this Session in ahi, which shows them every Child Session, to read and type into."
+            ]}},
+        }}})
+    } else {
+        serde_json::Value::Null
+    };
+    for resumed in [false, true] {
+        let received = given("@agentclientprotocol/claude-agent-acp", "meta", resumed);
+
+        assert_eq!(received, meta, "resumed: {resumed}");
+    }
+}
+
+#[test]
+fn another_agent_is_not_told_which_tools_to_leave_out() {
+    for resumed in [false, true] {
+        let received = given("@agentclientprotocol/codex-acp", "meta", resumed);
+
+        assert_eq!(received, serde_json::Value::Null, "resumed: {resumed}");
     }
 }
 
