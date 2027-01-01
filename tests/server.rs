@@ -4328,6 +4328,14 @@ fn a_session_stays_open_when_no_new_one_can_be_opened() {
     assert!(problem(&mut window).contains("project"));
     std::fs::create_dir(home.0.path().join("project")).unwrap();
 
+    // Looked for on `PATH`, and at a path.
+    for program in ["no-such-agent", "/no/such/agent"] {
+        let config = format!("[[agents]]\nname = \"Fake\"\ncommand = \"{program}\"\n");
+        std::fs::write(home.directory().join("config.toml"), config).unwrap();
+        window.client.send(Request::Clear { session });
+        assert!(problem(&mut window).contains(program));
+    }
+
     std::fs::write(home.directory().join("config.toml"), "").unwrap();
     window.client.send(Request::Clear { session });
     assert!(problem(&mut window).contains("Fake"));

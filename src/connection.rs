@@ -40,6 +40,7 @@ use crate::language::tr;
 use crate::mcp;
 use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
+use crate::search_path;
 use crate::store::{AcpSession, ModelDefaults};
 
 /// How long after its stdout closes an Agent has to exit.
@@ -1455,6 +1456,13 @@ fn tool_call_update(update: AcpToolCallUpdate) -> ToolCallUpdate {
         status: update.fields.status.map(tool_status),
         content: update.fields.content.map(tool_content),
     }
+}
+
+/// Whether there is a program to start `agent` with.
+pub fn has_program(agent: &Agent) -> bool {
+    let path = path_with_this_program().map(Into::into);
+    let path = path.or_else(|| std::env::var_os("PATH"));
+    search_path::finds(&agent.command, &path.unwrap_or_default())
 }
 
 /// The `PATH` of this process, with the directory of this program last, so that an Agent finds

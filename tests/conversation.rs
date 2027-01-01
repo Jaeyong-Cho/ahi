@@ -94,6 +94,16 @@ fn reply(text: &str, ended: bool) -> Item {
 }
 
 #[test]
+fn a_conversation_whose_history_is_loading_is_not_new() {
+    let mut conversation = Conversation::default();
+    assert!(conversation.is_new());
+
+    conversation.apply(Event::Loading);
+
+    assert!(!conversation.is_new());
+}
+
+#[test]
 fn the_reply_streams_and_the_turn_ends() {
     let mut session = Session::start(r#"[{"reply": "Hel"}, {"wait": 200}, {"reply": "lo"}]"#);
 

@@ -731,6 +731,11 @@ impl Server {
         let Some(agent) = self.agent(client, &name) else {
             return;
         };
+        if !connection::has_program(&agent) {
+            let why = tr("no such program", "프로그램이 없습니다");
+            let why = format!("{why}: {}", agent.command);
+            return self.tell(client, Message::Problem(why));
+        }
         let held = self.held.remove(&current);
         let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
         // Told last, so that no window has nothing selected in between.

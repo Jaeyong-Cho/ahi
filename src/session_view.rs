@@ -419,7 +419,7 @@ impl SessionView {
             return;
         };
         let (child, busy) = (session.parent.is_some(), space.busy(session));
-        let empty = session.conversation.items().is_empty();
+        let empty = session.conversation.is_new();
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
         if child {
