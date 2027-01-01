@@ -71,6 +71,8 @@ pub struct SpacesView {
     c_down: CKeyDown,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     selected: Option<Tab>,
+    /// The Session that the Server was last told this window shows.
+    told_shown: Option<SessionId>,
     /// The tab of each Space that this window last had in front.
     front: HashMap<SpaceId, Tab>,
     /// The Parents whose Children the sidebar leaves out.
@@ -131,6 +133,8 @@ impl SpacesView {
                 });
             });
         });
+        // Every change of what is selected notifies.
+        cx.observe_self(|this, _| this.tell_shown()).detach();
         let mut this = Self {
             machine,
             machines,
@@ -148,6 +152,7 @@ impl SpacesView {
             c_down: CKeyDown::default(),
             terminals: HashMap::new(),
             selected: None,
+            told_shown: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
@@ -231,6 +236,8 @@ impl SpacesView {
         match connected {
             Ok((client, snapshot)) => {
                 self.requests = client.requests();
+                // It knows of none from this client.
+                self.told_shown = None;
                 self.agents = snapshot.agents;
                 // Those of the same `config.toml` are there already.
                 for problem in snapshot.problems {
@@ -344,6 +351,18 @@ impl SpacesView {
             self.send(Request::Seen {
                 session: session.id,
             });
+        }
+    }
+
+    /// Tells the Server which Session this window shows, when that is another than it last told.
+    fn tell_shown(&mut self) {
+        let shown = match self.selected {
+            Some(Tab::Session(id)) => Some(id),
+            _ => None,
+        };
+        if shown != self.told_shown {
+            self.told_shown = shown;
+            self.send(Request::Showing { session: shown });
         }
     }
 
