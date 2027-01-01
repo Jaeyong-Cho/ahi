@@ -65,6 +65,8 @@ pub enum Event {
     /// The commands the Agent has now, in place of any it had.
     Commands(Vec<Command>),
     Settings(Vec<Setting>),
+    /// The session has started: the Agent has told its model settings, if it has any.
+    Ready,
     SettingFailed(String),
     /// Model settings wait for the Agent, which takes them between turns.
     Applying,
@@ -921,6 +923,7 @@ async fn run(
                 offered.release();
                 let _ = events.try_send(Event::DefaultsFailed(failures));
             }
+            let _ = events.try_send(Event::Ready);
             if initialized.agent_capabilities.quota.is_some() {
                 let agent = connection.clone();
                 let events = events.clone();

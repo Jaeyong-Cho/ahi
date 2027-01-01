@@ -10,6 +10,7 @@ pub mod guidance;
 pub mod language;
 pub mod machines;
 pub mod mcp;
+pub mod model_command;
 pub mod protocol;
 pub mod question;
 pub mod registry;

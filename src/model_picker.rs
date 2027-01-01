@@ -62,6 +62,8 @@ pub struct Picker {
     scroll: ScrollHandle,
     /// Whether the current model was scrolled into view, once the Agent offered the models.
     shown: Cell<bool>,
+    /// The title of a setting and what was typed for it that no choice of it has.
+    pub unmatched: Option<(String, String)>,
 }
 
 impl Picker {
@@ -178,6 +180,12 @@ pub fn view(
         .overflow_y_scroll()
         .gap_2()
         .text_xs();
+    if let Some((setting, value)) = &picker.unmatched {
+        panel = panel.child(div().text_color(cx.theme().warning).child(tr(
+            format!("{setting}: no value matches “{value}”."),
+            format!("{setting}: “{value}”에 맞는 값이 없습니다."),
+        )));
+    }
     if c.settings.is_empty() {
         panel = panel.child(tr(
             "No model settings available.",

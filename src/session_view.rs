@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
+use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{ReadOnly, Request};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
@@ -61,6 +62,9 @@ pub struct SessionView {
     picker_focus: FocusHandle,
     /// Set from the close of a panel until the prompt takes the focus back.
     refocus: bool,
+    /// A `/model` or `/effort` that waits for the Agent to tell its settings. The composer keeps
+    /// it meanwhile, and editing it there calls it off.
+    waiting: Option<SharedString>,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -106,18 +110,19 @@ impl SessionView {
                     ComposerEvent::Cancel => this.cancel(cx),
                 },
             ),
-            cx.observe(&registry, |this, _, cx| {
-                this.take_commands(cx);
+            cx.observe_in(&registry, window, |this, _, window, cx| {
+                this.send_waiting(window, cx);
                 cx.notify();
             }),
         ];
-        let this = Self {
+        Self {
             registry,
             id,
             requests,
             panel: None,
             picker_focus: cx.focus_handle(),
             refocus: false,
+            waiting: None,
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -131,18 +136,6 @@ impl SessionView {
             asked: None,
             pinned: false,
             _subscriptions: subscriptions,
-        };
-        // A Session that another window left may have them already.
-        this.take_commands(cx);
-        this
-    }
-
-    /// Has the composer complete the commands that the Agent has.
-    fn take_commands(&self, cx: &mut Context<Self>) {
-        if let Some(session) = self.registry.read(cx).session(self.id) {
-            let commands = session.conversation.commands().to_vec();
-            self.composer
-                .update(cx, |composer, cx| composer.set_commands(&commands, cx));
         }
     }
 
@@ -218,6 +211,7 @@ impl SessionView {
     pub fn hide(&mut self) {
         self.panel = None;
         self.refocus = false;
+        self.waiting = None;
     }
 
     /// Puts the cursor in the prompt input.
@@ -226,29 +220,70 @@ impl SessionView {
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// One turn at a time: what is typed while the Agent works stays in the input.
+    /// `/model` and `/effort` are for ahi where the Agent offers the setting, and work while it
+    /// does. The rest is a prompt, one turn at a time: what is typed while the Agent works stays
+    /// in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        if text.trim().is_empty()
-            || session.conversation.status() != Status::Done
-            || session.read_only.is_some()
-        {
+        if text.trim().is_empty() || session.read_only.is_some() {
             return;
         }
-        let prompt = Request::Prompt {
-            session: self.id,
-            text: text.to_string(),
-        };
-        // It fails once the Server is gone, and the text stays.
-        if self.requests.try_send(prompt).is_err() {
-            return;
+        let settings = session.conversation.offered_settings();
+        match model_command::interpret(text, settings) {
+            ModelCommand::Pass => {
+                if session.conversation.status() != Status::Done {
+                    return;
+                }
+                let prompt = Request::Prompt {
+                    session: self.id,
+                    text: text.to_string(),
+                };
+                // It fails once the Server is gone, and the text stays.
+                if self.requests.try_send(prompt).is_err() {
+                    return;
+                }
+                self.following = true;
+                self.pinned = false;
+            }
+            ModelCommand::Wait => {
+                self.waiting = Some(text.to_owned().into());
+                self.inspect();
+                return;
+            }
+            ModelCommand::Open { row, unmatched } => {
+                self.open_picker(row, cx);
+                if let Some(Panel::Model(picker)) = &mut self.panel {
+                    picker.unmatched = unmatched;
+                }
+            }
+            ModelCommand::Apply { id, value } => {
+                // Resumes the Session first, if it has no Agent.
+                self.inspect();
+                let settings = vec![(id, value)];
+                self.send_request(|session| Request::Apply { session, settings });
+            }
         }
         self.composer
             .update(cx, |composer, cx| composer.clear(window, cx));
-        self.following = true;
-        self.pinned = false;
+    }
+
+    /// Sends the command that waits, once the Agent has told its settings.
+    fn send_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self
+            .registry
+            .read(cx)
+            .session(self.id)
+            .is_some_and(|session| session.conversation.offered_settings().is_some());
+        if !known {
+            return;
+        }
+        if let Some(text) = self.waiting.take()
+            && self.composer.read(cx).value(cx) == text
+        {
+            self.send(&text, window, cx);
+        }
     }
 
     /// Puts a prompt that the Server did not take back into the input.
@@ -814,6 +849,10 @@ impl Render for SessionView {
                 format!("읽기 전용: config.toml에 {name} Agent가 없습니다."),
             ),
         });
+        let commands = model_command::completions(
+            session.conversation.commands(),
+            &session.conversation.settings,
+        );
         let items: Vec<AnyElement> = session
             .conversation
             .items()
@@ -831,6 +870,7 @@ impl Render for SessionView {
         );
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
+            composer.set_commands(&commands, cx);
             if answered {
                 composer.focus(window, cx);
             }

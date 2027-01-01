@@ -179,6 +179,9 @@ pub struct Conversation {
     commands: Vec<Command>,
     pub settings: Vec<crate::connection::Setting>,
     pub setting_error: Option<String>,
+    /// Whether the Agent has started, and so told what settings it has.
+    #[serde(default)]
+    ready: bool,
     /// How many applies of model settings wait for the Agent.
     #[serde(default)]
     applying: usize,
@@ -240,6 +243,11 @@ impl Conversation {
         self.applying > 0
     }
 
+    /// The model settings of the Agent, or `None` while it has yet to tell whether it has any.
+    pub fn offered_settings(&self) -> Option<&[crate::connection::Setting]> {
+        (self.ready || !self.settings.is_empty()).then_some(&self.settings[..])
+    }
+
     pub fn commands(&self) -> &[Command] {
         &self.commands
     }
@@ -275,6 +283,7 @@ impl Conversation {
                 self.settings = settings;
                 self.setting_error = None;
             }
+            Event::Ready => self.ready = true,
             Event::SettingFailed(error) => self.setting_error = Some(error),
             Event::Applying => self.applying += 1,
             Event::Applied { failures, .. } => {

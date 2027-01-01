@@ -2053,3 +2053,26 @@ fn a_boolean_model_setting_is_selected_saved_and_restored() {
         "a/Medium/32K/fast"
     );
 }
+
+#[test]
+fn a_window_learns_the_model_settings_once_the_agent_has_started_even_when_it_has_none() {
+    let home = Home::new(r#"["prompt",{"load_session":[]}]"#);
+    let mut window = home.window();
+    let session = window.open_session(&home);
+    window.until(session, |s| {
+        s.conversation.offered_settings() == Some(&[][..])
+    });
+    turn(&mut window, session, "first");
+
+    // Restored, nothing is known until its Agent is started again.
+    home.stop();
+    let mut window = home.window();
+    assert_eq!(
+        window.session(session).conversation.offered_settings(),
+        None
+    );
+    window.client.send(Request::Inspect { session });
+    window.until(session, |s| {
+        s.conversation.offered_settings() == Some(&[][..])
+    });
+}

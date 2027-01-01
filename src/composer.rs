@@ -91,6 +91,10 @@ impl Composer {
         prompt.value().is_empty() && !prompt.is_composing()
     }
 
+    pub fn value(&self, cx: &App) -> SharedString {
+        self.prompt.read(cx).value()
+    }
+
     pub fn set_placeholder(
         &mut self,
         placeholder: SharedString,

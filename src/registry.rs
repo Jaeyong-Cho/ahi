@@ -573,6 +573,7 @@ impl Registry {
             // Not stored.
             Event::Commands(_)
             | Event::ClearRequested { .. }
+            | Event::Ready
             | Event::Applying
             | Event::Applied { .. }
             | Event::SettingFailed(_)
