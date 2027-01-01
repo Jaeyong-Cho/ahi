@@ -25,7 +25,7 @@ A computer whose Server the window can attach to: this computer, or one reached 
 _Avoid_: Host, remote
 
 **Session**:
-One conversation with one **Agent** in a **Space**. It is open until the user closes it, and a closed one can be resumed.
+One conversation with one **Agent** in a **Space**. It is open until the user closes it, or ahi does as for a **Child Session**, and a closed one can be resumed.
 _Avoid_: Chat, thread, pane, tab
 
 **Clear**:
@@ -48,7 +48,7 @@ The cumulative input tokens, output tokens and cost of a **Session**.
 The share of an account’s allowance consumed across its **Sessions** and other activity during a given period.
 
 **Child Session**:
-A **Session** that the **Agent** of another **Session** started.
+A **Session** that the **Agent** of another **Session** started. It closes by itself once its turn is over, unless the user has prompted it, and a message from another **Agent** opens it again under its **Parent**.
 _Avoid_: subagent, helper, worker
 
 **Parent**:
@@ -63,7 +63,7 @@ What an **Agent** lists as runnable by a prompt that starts with `/` and its nam
 _Avoid_: slash command, action
 
 **Status**:
-Where a **Session** stands: working (the **Agent** is busy), needs you (the **Agent** waits on the user), done (the **Agent** finished its turn and the user has not seen it), or idle (the user has).
+Where a **Session** stands: working (the **Agent** is busy, or that of a **Child Session** has work in the background), needs you (the **Agent** waits on the user), done (the **Agent** finished its turn and the user has not seen it), or idle (the user has).
 _Avoid_: State, activity
 
 **Reply**:

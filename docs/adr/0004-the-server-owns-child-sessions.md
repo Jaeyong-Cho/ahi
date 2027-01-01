@@ -6,6 +6,16 @@ So that the user sees all of that work, ahi turns off the subagent tools of Clau
 
 The auto mode of Claude Code blocks that command without more: its classifier reads it as undermining oversight. ahi therefore passes those Sessions an `autoMode.allow` exception for `ahi start`, beside the built-in rules (`$defaults`). The classifier goes on checking, and no settings file of the user changes.
 
+A Child whose work is over only filled the sidebar until the user closed it. The Server therefore closes a Child once its turn ends, also when it failed or was cancelled. It stays open while any of these holds, and closes when none does:
+
+- A message waits for it, which starts its next turn.
+- Its Agent has work in the background, such as a shell, for as long as that runs. The Child counts as working until then, for `ahi wait` too, but still takes prompts.
+- A Session below it is open, as closing it would close that one too.
+- The user has it in front of them.
+- The user has prompted it. Answering a Question or a permission request does not count.
+
+Closing must not cost the Parent anything, so `ahi send` to a closed Child opens it again under its Parent, as long as that is open, even when the user closed it. `ahi wait` without ids includes, once, a closed Child whose result it has not told yet, and says of each Child whether its turn failed or was cancelled.
+
 ## Considered Options
 
 - **hc itself**: it runs Agents in terminals and draws their TUIs, so there is no conversation for ahi to draw (ADR 0003).
@@ -13,6 +23,9 @@ The auto mode of Claude Code blocks that command without more: its classifier re
 - **Only advising `ahi start` in the instructions**: Claude Code mostly used its own subagents all the same, and the user did not see them.
 - **An allow rule for `ahi start`**: a rule has the command run without the classifier, and it did not help, as Claude chains `ahi wait` to it and every part of a command needs a rule.
 - **MCP tools**: a command in the shell works the same for every Agent, so the MCP server only gives instructions that name it. `ahi ask` is a command for the same reason (ADR 0002).
+- **Closing a Child when the turn of its Parent ends**: the Parent could still send it more without opening it again, but finished Children would stay for as long as that turn, which can be hours.
+- **A command `ahi close` for the Parent**: the most exact, but a Child stays when the Agent forgets it.
+- **A time limit on work in the background**: it would also end a long build.
 
 ## Consequences
 
@@ -25,3 +38,6 @@ The auto mode of Claude Code blocks that command without more: its classifier re
 - The exception is prose for a classifier, so a later Claude Code may judge it differently.
 - `$defaults` brings the built-in rules back for a user who replaced them in `autoMode.allow`, in the Sessions of ahi alone.
 - Codex keeps its own subagents. `agents.enabled=false` in `CODEX_CONFIG` turns them off (`features.multi_agent=false` alone does not), but its default sandbox blocks the socket that `ahi start` speaks to, so it would be left unable to hand out work. A permission profile that opens that socket alone, passed per session, is refused by `codex-acp` 2.18.0, which does not list such a profile as a mode. Opening more than that was rejected. `ahi ask`, `send` and `wait` use the same socket and are likely blocked for Codex too, which is untested.
+- ahi knows of work in the background only from an Agent that reports it. The adapters of Claude Code and Codex do so for a client that asks with the `asyncTasks` extension, made for JetBrains AIR. A Child of any other Agent closes when its turn ends, which can end such work.
+- A Child that leaves a server running stays open and working until the user closes it, and an `ahi wait` for it runs into its timeout.
+- A closed Child that the user resumes has no Parent any more, as any resumed Session.
