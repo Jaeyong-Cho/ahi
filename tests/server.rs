@@ -2030,6 +2030,57 @@ fn a_child_with_a_message_waiting_takes_it_as_its_next_turn_before_it_closes() {
     window.until_closed(child);
 }
 
+/// A Child that is sent two messages in its turn, and whose Agent then dies.
+const DIES_WITH_LETTERS: &str = r#"[
+    {"load_session": []},
+    {"when": ["go", [{"ahi": ["start", "work"]}]]},
+    {"when": ["work", [{"ahi": ["send", "$AHI_SESSION", "next"]},
+        {"ahi": ["send", "$AHI_SESSION", "last"]}, {"await_file": "shown"}, {"exit": 3}]]}
+]"#;
+
+/// The Child of [`DIES_WITH_LETTERS`], once both are queued.
+fn child_with_letters(window: &mut Window, home: &Home) -> SessionId {
+    let parent = window.open_session(home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| {
+        matches!(s.conversation.items().last(),
+            Some(Item::Reply { text, .. }) if text.matches("true").count() == 2)
+    });
+    child
+}
+
+#[test]
+fn a_message_waiting_for_a_child_whose_agent_died_starts_the_agent_again() {
+    let home = Home::new(DIES_WITH_LETTERS);
+    let mut window = home.window();
+    let child = child_with_letters(&mut window, &home);
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    for text in [">next</ahi>", ">last</ahi>"] {
+        window.until(child, |s| {
+            let items = s.conversation.items();
+            items
+                .iter()
+                .any(|item| matches!(item, Item::User(sent) if sent.ends_with(text)))
+        });
+    }
+    window.until_closed(child);
+}
+
+#[test]
+fn a_child_closes_when_its_agent_cannot_start_again_for_a_message() {
+    let home = Home::new(DIES_WITH_LETTERS);
+    let mut window = home.window();
+    let child = child_with_letters(&mut window, &home);
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until_closed(child);
+}
+
 #[test]
 fn a_child_with_an_open_session_below_it_closes_after_that_one() {
     let home = Home::new(

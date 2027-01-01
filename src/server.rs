@@ -1656,16 +1656,27 @@ impl Server {
         letter.wrapped(title)
     }
 
-    /// Starts a turn of `id` with the oldest letter for it.
+    /// Starts a turn of `id` with the oldest letter for it, and its Agent again should that have
+    /// died. A letter is taken once, so that an Agent that keeps dying ends with them.
     fn deliver(&mut self, id: SessionId) {
-        let Some(letter) = self.inboxes.get(&id).and_then(VecDeque::front) else {
+        let Some(letter) = self.inboxes.get_mut(&id).and_then(VecDeque::pop_front) else {
             return;
         };
-        let text = self.wrapped(letter);
-        if self.start_turn(id, &text)
-            && let Some(inbox) = self.inboxes.get_mut(&id)
-        {
-            inbox.pop_front();
+        let text = self.wrapped(&letter);
+        let session = self.registry.session(id).filter(|s| s.resumable());
+        if let Some(name) = session.map(|s| s.agent.clone()) {
+            let mut agents = self.config().agents.into_iter();
+            if let Some(agent) = agents.find(|agent| agent.name == name) {
+                self.start_again(id, &agent);
+            }
+        }
+        let session = self.registry.session(id);
+        if session.is_some_and(|s| s.conversation.turn_open()) {
+            // Its history is being read, and it is prompted after that.
+            self.queued.insert(id, text);
+        } else if !self.start_turn(id, &text) {
+            // No Agent is left to take any of them.
+            self.inboxes.remove(&id);
         }
     }
 
@@ -1678,14 +1689,19 @@ impl Server {
             let Some(agent) = self.agent(client, &name) else {
                 return;
             };
-            let unread = self.registry.session(id).is_some_and(Session::unread);
-            if let Some(events) = self.registry.resume(id, &agent) {
-                // Ahead of what the Agent replays, and of any prompt.
-                if unread {
-                    self.record(id, Event::Loading);
-                }
-                self.forward(id, events);
+            self.start_again(id, &agent);
+        }
+    }
+
+    /// Starts an Agent to go on with the Session of `id`, which is resumable.
+    fn start_again(&mut self, id: SessionId, agent: &Agent) {
+        let unread = self.registry.session(id).is_some_and(Session::unread);
+        if let Some(events) = self.registry.resume(id, agent) {
+            // Ahead of what the Agent replays, and of any prompt.
+            if unread {
+                self.record(id, Event::Loading);
             }
+            self.forward(id, events);
         }
     }
 
