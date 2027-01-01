@@ -17,6 +17,7 @@ use ahi::language::tr;
 use ahi::machines::{self, Machine};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
+use ahi::shortcuts::CKeyDown;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
@@ -66,6 +67,8 @@ pub struct SpacesView {
     /// Until the Server has answered, or has not.
     connecting: bool,
     views: HashMap<SessionId, Entity<SessionView>>,
+    /// `c` is down since a `Ctrl+C` in a Session view, on Linux.
+    c_down: CKeyDown,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     selected: Option<Tab>,
     /// The tab of each Space that this window last had in front.
@@ -142,6 +145,7 @@ impl SpacesView {
             mismatch: None,
             connecting: true,
             views: HashMap::new(),
+            c_down: CKeyDown::default(),
             terminals: HashMap::new(),
             selected: None,
             front: HashMap::new(),
@@ -383,6 +387,8 @@ impl SpacesView {
         );
         let lost = [agent.then(at_work), program.then_some(running)];
         let lost = lost.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        // The dialog takes the focus, and the release of a `c` still down with it.
+        self.c_down.release();
         let request = move || closing.request();
         let requests = self.requests.clone();
         confirm_end(title, lost, ok, request, requests, window, cx);
@@ -574,7 +580,8 @@ impl SpacesView {
             let directory = session
                 .filter(|_| self.machine.is_none())
                 .map(|session| session.directory.clone());
-            cx.new(|cx| SessionView::new(registry, id, requests, directory, window, cx))
+            let c_down = self.c_down.clone();
+            cx.new(|cx| SessionView::new(registry, id, requests, directory, c_down, window, cx))
         });
         view.update(cx, |view, cx| view.focus(window, cx));
         self.see(window, cx);
@@ -1163,6 +1170,13 @@ impl Render for SpacesView {
             .flex()
             .flex_1()
             .min_h_0()
+            // Here, as the view that took the press may be gone. Whatever the modifiers: Ctrl
+            // may come up first.
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "c" {
+                    this.c_down.release();
+                }
+            }))
             .child(self.sidebar(cx))
             .child(
                 v_flex()

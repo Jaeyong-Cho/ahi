@@ -55,6 +55,15 @@ give it to the shell or the prompt.
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
 
+In a conversation, `Ctrl+C` (Ctrl on macOS too) does the first of these that applies:
+
+1. On Linux and Windows, copies the selected text.
+2. Clears what is typed in the prompt.
+3. Cancels the turn of the Agent, as Esc does.
+4. Closes the conversation, as `/exit` does, when pressed twice within two seconds.
+
+In a terminal it goes to the shell.
+
 Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
 that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
 Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
@@ -113,7 +122,9 @@ login = "Run `gemini` in a terminal and sign in, then send your message again."
 ```
 
 Type a prompt and press Enter to send it. Shift+Enter starts a new line. `/resume` opens a past
-conversation in place of this one, and `/exit` closes it.
+conversation in place of this one, and `/exit` closes it. `/clear` and `/new` both close it and
+start a new one in its place, with the same Agent, directory, model and effort, and `/resume` brings
+the old one back. A conversation that another one started cannot be cleared.
 
 When the Agent asks for permission, choose on the card. To use the keys (y: allow once, a: always
 allow, n: reject), click the card or press Tab in an empty prompt. A key answers only a card

@@ -3,17 +3,19 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use ahi::completion::{EXIT, RESUME};
+use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
 use ahi::conversation::{Item, QuestionOutcome, Status};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
-use ahi::protocol::{Closing, PastConversation, ReadOnly, Request};
+use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
+use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptAction};
 use ahi::usage::{nearly_full, short_count, time_left};
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -70,8 +72,13 @@ pub struct SessionView {
     /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
     /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
-    /// What became of the Agent Model Defaults, with the task that takes it away.
+    /// What to tell the user for a while, with the task that takes it away.
     notice: Option<(String, Task<()>)>,
+    interrupt: Interrupt,
+    /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
+    closing_hint: Option<Task<()>>,
+    /// Holds the keys of a read-only Session, which has no prompt to hold them.
+    read_only_focus: FocusHandle,
     composer: Entity<Composer>,
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
@@ -104,6 +111,8 @@ impl SessionView {
         requests: Sender<Request>,
         // Of the Space, when it is on this computer.
         directory: Option<PathBuf>,
+        // Of the window, as `Interrupt` takes it.
+        c_down: CKeyDown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -133,6 +142,9 @@ impl SessionView {
             refocus: false,
             waiting: None,
             notice: None,
+            interrupt: Interrupt::new(c_down),
+            closing_hint: None,
+            read_only_focus: cx.focus_handle(),
             composer,
             scroll: ScrollHandle::new(),
             following: true,
@@ -232,17 +244,23 @@ impl SessionView {
         self.panel = None;
         self.refocus = false;
         self.waiting = None;
+        self.interrupt.disarm();
+        self.closing_hint = None;
     }
 
     /// Puts the cursor in the prompt input.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        let session = self.registry.read(cx).session(self.id);
+        if session.is_some_and(|session| session.read_only.is_some()) {
+            return self.read_only_focus.focus(window, cx);
+        }
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// `/exit` is taken at any time. `/model` and `/effort` are for ahi where the Agent offers the
-    /// setting, and work while it does. `/resume` and a prompt take one turn at a time: what is
-    /// typed while the Agent works stays in the input.
+    /// `/exit`, `/clear` and `/new` are taken at any time. `/model` and `/effort` are for ahi where
+    /// the Agent offers the setting, and work while it does. `/resume` and a prompt take one turn at
+    /// a time: what is typed while the Agent works stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.trim().strip_prefix('/') == Some(EXIT) {
             self.composer
@@ -254,6 +272,9 @@ impl SessionView {
         };
         if text.trim().is_empty() || session.read_only.is_some() {
             return;
+        }
+        if matches!(text.trim().strip_prefix('/'), Some(CLEAR | NEW)) {
+            return self.clear(window, cx);
         }
         if text.trim().strip_prefix('/') == Some(RESUME) {
             // It fails once the Server is gone, and the text stays.
@@ -329,15 +350,19 @@ impl SessionView {
         }
     }
 
-    /// Shows what became of the Agent Model Defaults, for [`NOTICE`].
+    /// Shows what became of the Agent Model Defaults.
     fn take_feedback(&mut self, cx: &mut Context<Self>) {
         let id = self.id;
         let feedback = self
             .registry
             .update(cx, |registry, _| registry.take_defaults_feedback(id));
-        let Some(feedback) = feedback else {
-            return;
-        };
+        if let Some(feedback) = feedback {
+            self.show_notice(feedback, cx);
+        }
+    }
+
+    /// Tells the user `text`, for [`NOTICE`].
+    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         let expiry = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE).await;
             let _ = this.update(cx, |this, cx| {
@@ -346,7 +371,8 @@ impl SessionView {
             });
         });
         // Dropping the task of an earlier one stops it from taking this one away.
-        self.notice = Some((feedback, expiry));
+        self.notice = Some((text, expiry));
+        cx.notify();
     }
 
     /// Closes this Session and its Children. The Server asks first when that ends a turn.
@@ -383,6 +409,41 @@ impl SessionView {
         confirm_end(title.into(), at_work, ok, request, requests, window, cx);
     }
 
+    /// Has a new Session open in place of this one, asking first when that ends a turn in it or
+    /// below it. One with no conversation is new already, and a Child says why it cannot.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let registry = self.registry.read(cx);
+        let Some((space, session)) = registry.space_of(self.id).zip(registry.session(self.id))
+        else {
+            return;
+        };
+        let (child, busy) = (session.parent.is_some(), space.busy(session));
+        let empty = session.conversation.is_new();
+        self.composer
+            .update(cx, |composer, cx| composer.clear(window, cx));
+        if child {
+            return self.show_notice(child_not_cleared().to_owned(), cx);
+        }
+        if empty {
+            return;
+        }
+        let current = self.id;
+        let request = move || Request::Clear { session: current };
+        if !busy {
+            // Fails only once the Server is gone, which the window then says.
+            let _ = self.requests.try_send(request());
+            return;
+        }
+        let title = tr(
+            "Close this Session and start a new one?",
+            "이 Session을 닫고 새로 시작할까요?",
+        );
+        let ok = tr("Close and start", "닫고 시작");
+        let at_work = at_work().to_owned();
+        let requests = self.requests.clone();
+        confirm_end(title.into(), at_work, ok, request, requests, window, cx);
+    }
+
     /// What `/resume` of this Session has to pick from.
     pub fn listed(
         &mut self,
@@ -408,6 +469,58 @@ impl SessionView {
             let session = self.id;
             let _ = self.requests.try_send(Request::Cancel { session });
         }
+    }
+
+    /// `Ctrl+C`, wherever the focus is in the Session. It comes after the key bindings, so one
+    /// that copied a selection never gets here. Not a binding itself, as an action does not tell a
+    /// held key from a pressed one.
+    fn ctrl_c(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.key != "c" || stroke.modifiers != Modifiers::control() {
+            return;
+        }
+        let Some(session) = self.registry.read(cx).session(self.id) else {
+            return;
+        };
+        let turn_open = session.conversation.status().turn_open();
+        let prompt = session.read_only.is_none() && !self.composer.read(cx).is_empty(cx);
+        let press = CtrlCContext {
+            mac: cfg!(target_os = "macos"),
+            linux: cfg!(target_os = "linux"),
+            selection: !TextSelection::selected_text(window, cx).trim().is_empty(),
+            prompt,
+            turn_open,
+            held: event.is_held,
+        };
+        match self.interrupt.press(press, Instant::now()) {
+            // The key bindings copy.
+            InterruptAction::Copy => return,
+            InterruptAction::Ignore => {}
+            InterruptAction::ClearPrompt => {
+                self.closing_hint = None;
+                self.composer
+                    .update(cx, |composer, cx| composer.clear(window, cx));
+            }
+            InterruptAction::Cancel => {
+                self.closing_hint = None;
+                self.cancel(cx);
+            }
+            InterruptAction::Hint => {
+                self.closing_hint = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CLOSE_WITHIN).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.closing_hint = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            InterruptAction::Close => {
+                self.closing_hint = None;
+                self.exit();
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Puts the keys on the permission request that waits, from a prompt with nothing typed.
@@ -1024,6 +1137,10 @@ impl Render for SessionView {
         v_flex()
             .flex_1()
             .min_h_0()
+            .when(read_only.is_some(), |this| {
+                this.track_focus(&self.read_only_focus)
+            })
+            .on_key_down(cx.listener(Self::ctrl_c))
             .capture_action(
                 cx.listener(|this, _: &IndentInline, window, cx| this.focus_permission(window, cx)),
             )
@@ -1057,6 +1174,19 @@ impl Render for SessionView {
                         .child(why),
                 ),
                 None => this.child(self.composer.clone()).child(line),
+            })
+            .when(self.closing_hint.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_4()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(
+                            "Press Ctrl+C again to close this Session",
+                            "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
+                        )),
+                )
             })
     }
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
+use crate::language::tr;
 use crate::question::{Answer, Question};
 use crate::registry::{SessionId, SpaceId, Tab, Terminal, TerminalId};
 use crate::screen::{Place, ScreenUpdate, Size};
@@ -144,6 +145,11 @@ pub enum Request {
         /// The id by which the Agent knows it.
         conversation: String,
     },
+    /// Closes the Session as [`Request::Close`] does, and opens a new one of the same Agent in its
+    /// place, in the same directory and with the same model settings. A Child is not cleared.
+    Clear {
+        session: SessionId,
+    },
     /// The user's choice for the permission request of `request`.
     Answer {
         session: SessionId,
@@ -223,6 +229,14 @@ impl Closing {
             Self::Space(space) => Request::CloseSpace { space },
         }
     }
+}
+
+/// Why a [`Request::Clear`] of a Child Session is refused.
+pub fn child_not_cleared() -> &'static str {
+    tr(
+        "A Child Session cannot be cleared: its Parent knows it by its id.",
+        "Child Session은 clear할 수 없습니다. Parent가 ID로 기억합니다.",
+    )
 }
 
 /// What `ahi start` chooses for its Child alone, in place of the Agent Model Defaults: the ids of

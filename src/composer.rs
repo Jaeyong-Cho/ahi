@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ahi::completion::{self, EXIT, Kind, RESUME, Token};
+use ahi::completion::{self, CLEAR, EXIT, Kind, NEW, OWN, RESUME, Token};
 use ahi::connection::Command;
 use ahi::language::tr;
 use ahi::protocol::PastConversation;
@@ -240,8 +240,8 @@ impl Composer {
         let candidates: Vec<&str> = match token.kind {
             Kind::Command => {
                 let agents = self.commands.iter().map(|c| c.name.as_str());
-                let agents = agents.filter(|&name| name != RESUME && name != EXIT);
-                [RESUME, EXIT].into_iter().chain(agents).collect()
+                let agents = agents.filter(|name| !OWN.contains(name));
+                OWN.into_iter().chain(agents).collect()
             }
             Kind::File => self.files.iter().map(String::as_str).collect(),
         };
@@ -255,6 +255,9 @@ impl Composer {
                         "지난 대화를 이 자리에서 열기",
                     )
                     .to_owned(),
+                    Kind::Command if value == CLEAR || value == NEW => {
+                        tr("Start a new Session here", "이 자리에서 새 Session 시작").to_owned()
+                    }
                     Kind::Command if value == EXIT => {
                         tr("Close this Session", "이 Session 닫기").to_owned()
                     }

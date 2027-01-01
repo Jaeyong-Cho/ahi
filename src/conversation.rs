@@ -240,6 +240,11 @@ impl Conversation {
         &self.items
     }
 
+    /// Whether nothing has been said in it: none of it is there, or on its way.
+    pub fn is_new(&self) -> bool {
+        self.items.is_empty() && !self.working
+    }
+
     /// The last Reply of the latest turn, as far as it is written.
     pub fn latest_reply(&self) -> Option<&str> {
         let newest_first = self.items.iter().rev();

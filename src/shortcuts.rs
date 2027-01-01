@@ -1,5 +1,9 @@
 //! The chords and the `Ctrl+A` prefix that work on the tabs and the Spaces of a window, wherever
-//! its focus is. Independent of GPUI.
+//! its focus is, and what `Ctrl+C` does in a Session. Independent of GPUI.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::keys::Key;
 
@@ -145,6 +149,86 @@ impl Prefix {
             .map(|&(_, _, command)| command)
             .or_else(|| digit(name).filter(|_| !shift).map(Command::SelectTab));
         command.map_or(Press::Disarm, Press::Run)
+    }
+}
+
+/// How soon after the first closing `Ctrl+C` the second one closes.
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(2);
+
+/// What a `Ctrl+C` in a Session finds there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CtrlCContext {
+    pub mac: bool,
+    /// Linux does not mark the repeat of a held key, so the key is down until its release.
+    pub linux: bool,
+    /// Text of the window is selected.
+    pub selection: bool,
+    /// The prompt has text.
+    pub prompt: bool,
+    pub turn_open: bool,
+    /// The repeat of a key that is held down.
+    pub held: bool,
+}
+
+/// What a `Ctrl+C` in a Session asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptAction {
+    Copy,
+    ClearPrompt,
+    Cancel,
+    /// Tells that the next one closes.
+    Hint,
+    Close,
+    Ignore,
+}
+
+/// Whether `c` is down since a press on Linux. One for all the Sessions of a window: a held key goes
+/// on into the Session that a close shows next.
+#[derive(Clone, Default)]
+pub struct CKeyDown(Rc<Cell<bool>>);
+
+impl CKeyDown {
+    pub fn release(&self) {
+        self.0.set(false);
+    }
+}
+
+#[derive(Default)]
+pub struct Interrupt {
+    /// When the first closing press was.
+    first: Option<Instant>,
+    down: CKeyDown,
+}
+
+impl Interrupt {
+    /// Who hears the release of `c` releases `down`.
+    pub fn new(down: CKeyDown) -> Self {
+        Self { first: None, down }
+    }
+
+    pub fn disarm(&mut self) {
+        self.first = None;
+    }
+
+    pub fn press(&mut self, key: CtrlCContext, now: Instant) -> InterruptAction {
+        if key.held || self.down.0.get() {
+            return InterruptAction::Ignore;
+        }
+        self.down.0.set(key.linux);
+        if key.selection && !key.mac {
+            return InterruptAction::Copy;
+        }
+        let first = self.first.take();
+        if key.prompt {
+            InterruptAction::ClearPrompt
+        } else if key.turn_open {
+            InterruptAction::Cancel
+        } else if first.is_some_and(|first| now.duration_since(first) <= CLOSE_WITHIN) {
+            InterruptAction::Close
+        } else {
+            self.first = Some(now);
+            InterruptAction::Hint
+        }
     }
 }
 
