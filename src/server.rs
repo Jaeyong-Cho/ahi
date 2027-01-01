@@ -435,9 +435,12 @@ impl Server {
             } => {
                 if let Some(open) = self.terminals.get_mut(&terminal) {
                     open.typist = Some(client);
-                    open.shell.write(text);
                     let scrolled = open.shell.scroll_to_bottom();
+                    // Before the input, so that what reads it is at the size of who typed it.
                     self.resize(terminal, size);
+                    if let Some(open) = self.terminals.get(&terminal) {
+                        open.shell.write(text);
+                    }
                     if scrolled {
                         self.flush(terminal);
                     }
