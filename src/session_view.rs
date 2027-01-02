@@ -91,6 +91,8 @@ pub struct SessionView {
     picker_focus: FocusHandle,
     /// Set from the close of a panel until the prompt takes the focus back.
     refocus: bool,
+    /// Whether the focus of the window is on it.
+    focused: bool,
     /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
     /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
@@ -187,6 +189,7 @@ impl SessionView {
             panel: None,
             picker_focus: cx.focus_handle(),
             refocus: false,
+            focused: false,
             waiting: None,
             notice: None,
             spun: 0,
@@ -311,13 +314,21 @@ impl SessionView {
         }
     }
 
-    /// Another Session is shown in its place.
+    /// Whether the focus of the window is on it. Where that leaves, its panel and what a next
+    /// key would do go too.
+    pub fn set_focused(&mut self, focused: bool) {
+        if std::mem::replace(&mut self.focused, focused) && !focused {
+            self.panel = None;
+            self.refocus = false;
+            self.interrupt.disarm();
+            self.closing_hint = None;
+        }
+    }
+
+    /// It is not on screen, so that nothing is to be sent for it later.
     pub fn hide(&mut self) {
-        self.panel = None;
-        self.refocus = false;
+        self.set_focused(false);
         self.waiting = None;
-        self.interrupt.disarm();
-        self.closing_hint = None;
     }
 
     /// Puts the cursor in the prompt input.
@@ -404,17 +415,22 @@ impl SessionView {
 
     /// Sends the command that waits, once it no longer has to.
     fn send_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ready = self.registry.read(cx).session(self.id).is_some_and(|s| {
+        let command = self.registry.read(cx).session(self.id).and_then(|s| {
             let c = &s.conversation;
-            self.waiting.as_ref().is_some_and(|text| {
-                model_command::interpret(text, c.offered_settings(), c.applying())
-                    != ModelCommand::Wait
-            })
+            let text = self.waiting.as_ref()?;
+            Some(model_command::interpret(
+                text,
+                c.offered_settings(),
+                c.applying(),
+            ))
         });
-        if !ready {
+        let Some(command) = command.filter(|command| *command != ModelCommand::Wait) else {
             return;
-        }
+        };
+        // The picker would take the focus. The input keeps the command instead.
+        let opens = matches!(command, ModelCommand::Open { .. });
         if let Some(text) = self.waiting.take()
+            && (self.focused || !opens)
             && self.composer.read(cx).value(cx) == text
         {
             self.send(&text, window, cx);

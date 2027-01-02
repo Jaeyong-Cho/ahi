@@ -86,14 +86,8 @@ impl SpacesView {
 
     /// Puts `panes` on screen, and leaves the keys where they are.
     fn show(&mut self, panes: Panes, window: &mut Window, cx: &mut Context<Self>) {
-        let old = self.focused();
         self.panes = Some(panes);
         let tab = panes.focused();
-        if let Some(Tab::Session(old)) = old.filter(|old| *old != tab)
-            && let Some(shown) = self.views.get(&old)
-        {
-            shown.view.update(cx, |view, _| view.hide());
-        }
         if let Some(space) = self.registry.read(cx).space_holding(tab) {
             self.front.insert(space.id, tab);
         }
@@ -115,15 +109,23 @@ impl SpacesView {
     }
 
     /// Makes the view of each Session on screen that has none, such as a Child that just opened,
-    /// and tells each whether a Pane holds it.
+    /// and tells each whether a Pane holds it and whether it has the focus.
     fn make_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let left = self.panes.map(|panes| panes.left());
-        for id in self.visible(cx) {
+        let visible = self.visible(cx);
+        for (id, shown) in &self.views {
+            if !visible.contains(id) {
+                shown.view.update(cx, |view, _| view.hide());
+            }
+        }
+        for id in visible {
             let in_pane = left != Some(Tab::Session(id));
+            let focused = self.focused() == Some(Tab::Session(id));
             if let Some(shown) = self.views.get(&id) {
-                shown
-                    .view
-                    .update(cx, |view, cx| view.set_in_pane(in_pane, cx));
+                shown.view.update(cx, |view, cx| {
+                    view.set_in_pane(in_pane, cx);
+                    view.set_focused(focused);
+                });
                 continue;
             }
             let (registry, requests) = (self.registry.clone(), self.requests.clone());
@@ -134,7 +136,10 @@ impl SpacesView {
             let c_down = self.c_down.clone();
             let view = cx
                 .new(|cx| SessionView::new(registry, id, requests, directory, c_down, window, cx));
-            view.update(cx, |view, cx| view.set_in_pane(in_pane, cx));
+            view.update(cx, |view, cx| {
+                view.set_in_pane(in_pane, cx);
+                view.set_focused(focused);
+            });
             let within = cx.focus_handle();
             self.views.insert(id, Shown { view, within });
         }
