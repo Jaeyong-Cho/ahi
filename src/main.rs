@@ -165,7 +165,7 @@ fn without_system_settings(mut args: Vec<OsString>) -> Vec<OsString> {
 fn main() -> ExitCode {
     cli::select_printed_language();
     // SAFETY: no other thread has started yet.
-    unsafe { ahi::search_path::add_homebrew() };
+    unsafe { ahi::search_path::add_installed() };
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // `ahi-app --connect <host>`: the window is that of the Server of another machine.
     let host = match window_arguments(without_system_settings(args)) {

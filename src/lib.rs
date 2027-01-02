@@ -8,6 +8,7 @@ pub mod conversation;
 pub mod diff;
 pub mod guidance;
 pub mod keys;
+mod kiro;
 pub mod language;
 pub mod machines;
 pub mod mcp;

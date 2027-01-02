@@ -10,6 +10,13 @@ pub fn with_homebrew(mut path: OsString) -> OsString {
     path
 }
 
+/// `path` with where the installer of Kiro puts `kiro-cli` under `home` after it.
+pub fn with_local_bin(mut path: OsString, home: &Path) -> OsString {
+    path.push(":");
+    path.push(home.join(".local/bin"));
+    path
+}
+
 /// Whether a process given `path` as its `PATH` finds `program` to run.
 pub fn finds(program: &str, path: &OsStr) -> bool {
     let mut program = PathBuf::from(program);
@@ -36,15 +43,23 @@ fn runs(file: &Path) -> bool {
     file.is_file()
 }
 
-/// Has this process, and what it starts, search [`with_homebrew`] too, on macOS.
+/// Has this process, and what it starts, search [`with_local_bin`] too, on macOS after
+/// [`with_homebrew`].
 ///
 /// # Safety
 ///
 /// No other thread may have started.
-pub unsafe fn add_homebrew() {
-    if cfg!(target_os = "macos") {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        // SAFETY: the caller's.
-        unsafe { std::env::set_var("PATH", with_homebrew(path)) };
+pub unsafe fn add_installed() {
+    if cfg!(windows) {
+        return;
     }
+    let mut path = std::env::var_os("PATH").unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        path = with_homebrew(path);
+    }
+    if let Some(home) = dirs::home_dir() {
+        path = with_local_bin(path, &home);
+    }
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var("PATH", path) };
 }

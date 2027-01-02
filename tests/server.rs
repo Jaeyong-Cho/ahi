@@ -77,6 +77,8 @@ impl Home {
         command
             .args(args)
             .env("HOME", self.0.path())
+            // The fake Kiro and ahi then use `.kiro` of this HOME.
+            .env_remove("KIRO_HOME")
             .env("SHELL", "/bin/dash")
             .env(
                 "PATH",
@@ -7207,4 +7209,289 @@ fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
 
     let over = waited_of(waiting);
     assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
+}
+
+/// A HOME whose Agent is Kiro, and the file of the agent that ahi writes there.
+fn kiro_home(scenario: &str) -> (Home, PathBuf) {
+    let home = Home::new(&format!(
+        r#"["kiro", "status", {{"load_session": []}}{scenario}]"#
+    ));
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    let file = home.0.path().join(".kiro/agents/ahi.md");
+    (home, file)
+}
+
+fn error_of(items: &[Item]) -> &str {
+    let failed = items.iter().find_map(|item| match item {
+        Item::Error(why) => Some(why),
+        _ => None,
+    });
+    failed.unwrap_or_else(|| panic!("no failure: {items:?}"))
+}
+
+/// Prompts a Session whose Agent cannot start, and returns what it says.
+fn unstarted(window: &mut Window, id: SessionId, text: &str) -> Vec<Item> {
+    let before = window.items(id).len();
+    window.prompt(id, text);
+    window.until(id, |s| {
+        let items = &s.conversation.items()[before..];
+        items.iter().any(|item| matches!(item, Item::Error(_)))
+    });
+    window.items(id)[before..].to_vec()
+}
+
+#[test]
+fn kiro_runs_the_agent_of_ahi_and_gets_no_mcp_server() {
+    let (home, file) =
+        kiro_home(r#", {"when": ["meta", ["meta"]]}, {"when": ["mcp", ["mcp_servers"]]}"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let meta = replied(&turn(&mut window, id, "meta")).to_owned();
+    let servers = replied(&turn(&mut window, id, "mcp")).to_owned();
+
+    assert!(meta.contains(r#""modeId":"ahi""#), "{meta}");
+    assert_eq!(servers, "[]");
+    let agent = std::fs::read_to_string(file).unwrap();
+    for part in [
+        "name: ahi\n",
+        r#"tools: ["read", "write", "shell", "web", "@mcp"]"#,
+        // What the MCP server would have said.
+        "a ```mermaid block",
+        "ahi-cli ask",
+    ] {
+        assert!(agent.contains(part), "no {part:?} in {agent}");
+    }
+}
+
+#[test]
+fn the_agent_file_of_the_user_is_left_as_it_is_until_they_move_it() {
+    let (home, file) = kiro_home(r#", "session""#);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "mine").unwrap();
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let items = unstarted(&mut window, id, "one");
+
+    let why = error_of(&items);
+    assert!(why.contains(file.to_str().unwrap()), "{why}");
+    assert!(
+        !items.iter().any(|item| matches!(item, Item::Guidance(_))),
+        "{items:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+    std::fs::remove_file(&file).unwrap();
+    let items = turn(&mut window, id, "two");
+
+    assert!(replied(&items).starts_with("session-"), "{items:?}");
+}
+
+#[test]
+fn an_agent_file_that_ahi_wrote_is_brought_up_to_date() {
+    let (home, file) = kiro_home(r#", "session""#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    turn(&mut window, id, "one");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let older = format!("{written}older\n");
+    std::fs::write(&file, older).unwrap();
+
+    let second = window.open_session(&home);
+    turn(&mut window, second, "one");
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+}
+
+#[test]
+fn kiro_without_the_agent_of_ahi_gets_no_prompt_and_says_why() {
+    for (scenario, workspace, why) in [
+        (r#", "keeps_mode""#, false, "did not apply the agent `ahi`"),
+        (
+            "",
+            true,
+            "change its `name:` line, or move the file out of `agents`",
+        ),
+    ] {
+        let (home, _) = kiro_home(&format!(r#"{scenario}, "session""#));
+        if workspace {
+            let own = home.0.path().join(".kiro-of-workspace");
+            std::fs::create_dir_all(own.join(".kiro/agents")).unwrap();
+            let theirs = "---\nname: ahi\n---\n";
+            std::fs::write(own.join(".kiro/agents/theirs.md"), theirs).unwrap();
+        }
+        let mut window = home.window();
+        let directory = match workspace {
+            true => home.0.path().join(".kiro-of-workspace"),
+            false => home.0.path().to_owned(),
+        };
+        let space = window.space(&directory);
+        window.client.send(Request::OpenSession {
+            space,
+            agent: "Fake".into(),
+            from: None,
+        });
+        let id = loop {
+            if let Change::SessionOpened { session, .. } = window.next() {
+                break session;
+            }
+        };
+
+        let items = unstarted(&mut window, id, "one");
+
+        let said = error_of(&items);
+        assert!(said.contains(why), "no {why:?}: {said}");
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
+            "{items:?}"
+        );
+    }
+}
+
+#[test]
+fn another_agent_of_the_user_named_ahi_gets_no_prompt_until_it_is_named_otherwise() {
+    // Kiro runs the later of two files that say `name: ahi`, whatever the files are called.
+    for other in ["mine.md", "zz-mine.md"] {
+        let (home, file) = kiro_home(r#", "session""#);
+        let theirs = file.with_file_name(other);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "---\nname: ahi\ndescription: my own\n---\n").unwrap();
+        let mut window = home.window();
+        let id = window.open_session(&home);
+
+        let items = unstarted(&mut window, id, "one");
+
+        let why = error_of(&items);
+        assert!(
+            why.contains("change its `name:` line, or move the file out of `agents`"),
+            "{why}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
+            "{items:?}"
+        );
+
+        std::fs::write(&theirs, "---\nname: mine\ndescription: my own\n---\n").unwrap();
+        let items = turn(&mut window, id, "two");
+
+        assert!(replied(&items).starts_with("session-"), "{items:?}");
+    }
+}
+
+#[test]
+fn a_kiro_conversation_made_outside_ahi_is_switched_to_the_agent_of_ahi() {
+    let (home, _) =
+        kiro_home(r#", {"listed": [["outside", "Earlier", "2000-01-01T00:00:00Z"]]}, "session""#);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: "outside".into(),
+    });
+    let id = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+
+    let items = turn(&mut window, id, "one");
+
+    assert_eq!(replied(&items), "outside");
+}
+
+#[test]
+fn a_child_of_kiro_has_the_model_and_effort_it_is_started_with() {
+    // Also when Kiro tells of its models only after it has the session.
+    for later in ["", r#", "models_later""#] {
+        let (home, _) = kiro_home(&format!(
+            r#"{later},
+            {{"when": ["go", [
+                {{"ahi": ["start", "settings", "--model", "b", "--effort", "High"]}},
+                {{"ahi": ["wait"]}}
+            ]]}},
+            {{"when": ["settings", ["model_settings"]]}}"#
+        ));
+        let mut window = home.window();
+        let parent = window.open_session(&home);
+
+        let items = turn(&mut window, parent, "go");
+
+        let said = replied(&items);
+        assert!(said.contains("b/High/32K"), "{said}");
+    }
+}
+
+#[test]
+fn ahi_start_with_a_role_is_refused_by_kiro_which_has_none() {
+    let (home, _) =
+        kiro_home(r#", {"when": ["go", [{"ahi": ["start", "task", "--role", "reviewer"]}]]}"#);
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    assert!(
+        said.contains("This Agent offers no Role to choose."),
+        "{said}"
+    );
+    assert_eq!(window.sessions().count(), 1);
+}
+
+#[test]
+fn the_command_of_the_agent_of_ahi_is_not_offered() {
+    let (home, _) = kiro_home(r#", {"commands": [["compact", "Compact"]]}"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "one");
+    window.until(id, |s| !s.conversation.commands().is_empty());
+
+    let commands = &window.session(id).conversation.commands();
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["compact"]);
+}
+
+/// A sandbox of an Agent refuses the socket as the system does a file without the permission.
+#[test]
+fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server() {
+    let home = Home::new(START);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    // One that nothing listens on will do, as the permission is checked first.
+    let socket = home.directory().join("server.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0)).unwrap();
+
+    for args in [&["ask"][..], &["start", "task"], &["wait"]] {
+        let mut command = home.command(args);
+        command
+            .env("AHI_SESSION", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let question = r#"{"questions": [{"prompt": "?", "kind": "text"}]}"#;
+        let mut stdin = child.stdin.take().unwrap();
+        // Only `ask` reads it.
+        let _ = stdin.write_all(question.as_bytes());
+        drop(stdin);
+        let output = over(child);
+
+        assert!(!output.status.success(), "{args:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            said.contains("sandbox of this Agent blocks the Server of ahi"),
+            "{args:?}: {said}"
+        );
+    }
+    // So that dropping `home` does not wait on it.
+    std::fs::remove_file(socket).unwrap();
 }
