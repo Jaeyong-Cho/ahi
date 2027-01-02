@@ -6415,7 +6415,7 @@ fn a_cancelled_turn_gets_no_correction() {
 }
 
 #[test]
-fn the_correction_goes_ahead_of_a_queued_prompt_and_that_ahead_of_a_letter() {
+fn a_queued_prompt_waits_so_no_correction_goes_before_it_or_a_letter() {
     let home = Home::new(&format!(
         r#"[{START}, {{"when": ["break", [{BROKEN}, {{"wait": 1500}}]]}}]"#
     ));
@@ -6438,8 +6438,7 @@ fn the_correction_goes_ahead_of_a_queued_prompt_and_that_ahead_of_a_letter() {
         .iter()
         .filter(|item| matches!(item, Item::User(_) | Item::Correction(_)))
         .collect();
-    let corrected = Item::Correction(correction(&[UNCLOSED]));
-    assert_eq!(said, [&user("break"), &corrected, &user("mine"), &letter]);
+    assert_eq!(said, [&user("break"), &user("mine"), &letter]);
 }
 
 #[test]

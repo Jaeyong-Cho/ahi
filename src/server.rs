@@ -1994,8 +1994,8 @@ impl Server {
         // The prompt of a command, which waited for the history to be read.
         if let Some(prompt) = self.awaiting_history.remove(&id) {
             self.start_turn(id, prompt.into());
-        } else if !(matches!(ended, Event::TurnEnded) && self.correct(id))
-            && !self.change_queue(id, |server| server.send_queued(id))
+        } else if !self.change_queue(id, |server| server.send_queued(id))
+            && !(matches!(ended, Event::TurnEnded) && self.correct(id))
         {
             self.deliver(id);
         }
