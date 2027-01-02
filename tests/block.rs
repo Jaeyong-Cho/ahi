@@ -969,6 +969,17 @@ fn a_diagram_with_nothing_in_it_says_so() {
 }
 
 #[test]
+fn a_panic_while_a_diagram_is_laid_out_is_an_error_of_that_diagram() {
+    let panics: Measure = Arc::new(|_, _, _| panic!("as the library might"));
+    for source in [
+        "flowchart TD\n  A[a] --> B[b]",
+        "sequenceDiagram\n  A->>B: hi",
+    ] {
+        assert!(diagram::build(source, panics.clone()).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn what_is_no_diagram_that_ahi_draws_is_an_error() {
     for source in [
         "flowchart TD\n  A[start] -->",

@@ -10,6 +10,7 @@ mod xychart;
 
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use merman::model::SemanticDiagramModel;
@@ -151,6 +152,17 @@ pub struct Scene {
 /// The Scene of a mermaid flowchart, sequence diagram, state diagram, ER diagram, pie chart or XY
 /// chart, or why there is none.
 pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
+    // The Server builds what an Agent wrote: a panic in the library must not end it.
+    panic::catch_unwind(AssertUnwindSafe(|| laid_out(source, measure))).unwrap_or_else(|_| {
+        Err(tr(
+            "the diagram could not be laid out",
+            "다이어그램을 배치할 수 없습니다",
+        )
+        .into())
+    })
+}
+
+fn laid_out(source: &str, measure: Measure) -> Result<Scene, String> {
     // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
     let site = SourcePresentationConfig::from_value(serde_json::json!({
         "fontSize": TEXT,
