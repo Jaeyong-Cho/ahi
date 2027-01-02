@@ -1339,14 +1339,13 @@ fn a_turn_on_a_machine_goes_on_once_the_window_has_left() {
     assert_eq!(back.items(id), [user("hi"), reply("Hello", true)]);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_terminal_on_a_machine_goes_on_once_the_window_has_left() {
     let home = Home::new("[]");
     let connect = || Window::of(client::through(stand_in_for_ssh(&home)).unwrap());
     let mut window = connect();
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "sleep 0.5; echo do''ne\n");
+    window.type_in(terminal, "sleep 1; echo do''ne\r");
 
     window.client.close();
 
