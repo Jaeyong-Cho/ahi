@@ -23,6 +23,13 @@ use crate::session_view::one_row;
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;
 
+/// The most rows the input grows to before it scrolls.
+const ROWS: usize = 8;
+/// In a Pane, which is low: as many as fit one of three in the smallest window that the screen
+/// checks use, and one while a list needs the room.
+const PANE_ROWS: usize = 3;
+const PANE_ROWS_BESIDE_LIST: usize = 1;
+
 pub enum ComposerEvent {
     /// `Enter` on this text. It stays until [`Composer::clear`].
     Submit(SharedString),
@@ -58,8 +65,10 @@ struct Choice {
 
 pub struct Composer {
     prompt: Entity<TextareaState>,
-    /// Set in a Pane, which may be low: less space under the input.
+    /// Set in a Pane, which may be low: less space under the input, which grows less.
     pub in_pane: bool,
+    /// The limit on the rows of the input, as it was last given.
+    rows: usize,
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
@@ -85,7 +94,7 @@ impl Composer {
     pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, ROWS)
                 .submit_on_enter(true)
         });
         let subscription = cx.subscribe(&prompt, |this, prompt, event, cx| match event {
@@ -98,6 +107,7 @@ impl Composer {
         Self {
             prompt,
             in_pane: false,
+            rows: ROWS,
             placeholder: SharedString::default(),
             commands: Vec::new(),
             directory,
@@ -496,6 +506,16 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let menu = self.menu(cx);
+        let rows = match (self.in_pane, menu.is_some() || self.past.is_some()) {
+            (false, _) => ROWS,
+            (true, false) => PANE_ROWS,
+            (true, true) => PANE_ROWS_BESIDE_LIST,
+        };
+        if self.rows != rows {
+            self.rows = rows;
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_auto_grow(1, rows, cx));
+        }
         let heading = self.past_heading(menu.is_some()).map(|heading| {
             div()
                 .pb_1()
