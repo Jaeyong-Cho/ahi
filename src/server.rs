@@ -129,6 +129,15 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
 
+    // On macOS the window starts this from a thread that blocks signals, which a process inherits.
+    // Without SIGCHLD neither the Server nor an Agent is told that a child of theirs ended.
+    // SAFETY: the set is initialized before it is read. No other thread has started yet.
+    unsafe {
+        let mut none = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+
     fs::create_dir_all(&directory)?;
     // Held until the process ends. Only its holder touches the socket.
     let lock = File::options()
