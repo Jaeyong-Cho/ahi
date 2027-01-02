@@ -2093,13 +2093,8 @@ impl Server {
             session,
             event: event.clone(),
         });
-        // A window that got the event notifies of it itself.
-        if needs_you && !self.clients.values().any(|client| client.greeted) {
-            // In the language that `config.toml` now says.
-            self.config();
-            if let Some((title, body)) = self.registry.needs_you_notice(session) {
-                notify(&title, &body);
-            }
+        if needs_you {
+            self.notify_unwatched(|registry| registry.needs_you_notice(session));
         }
         // However the turn ended.
         if was_open && !open(&self.registry) {
@@ -2116,6 +2111,9 @@ impl Server {
                 self.hold_queue(session);
             }
             self.follow_turn(session, &event);
+            if matches!(event, Event::TurnEnded | Event::Failed(_)) {
+                self.turn_over(session, matches!(event, Event::Failed(_)));
+            }
         } else if matches!(event, Event::Failed(_)) {
             // An Agent that could not start took none of the prompts that waited for it.
             self.hold_queue(session);
@@ -2127,6 +2125,35 @@ impl Server {
         }
         // After the delivery, as a Session with a letter goes on working.
         self.settle();
+    }
+
+    /// Tells that a turn of `id` completed or failed, unless it is a Child or another turn
+    /// follows by itself.
+    fn turn_over(&self, id: SessionId, failed: bool) {
+        let over = self.registry.session(id).is_some_and(|session| {
+            session.parent.is_none()
+                && !session.conversation.turn_open()
+                && !self.turn_to_come(session)
+        });
+        if over {
+            self.broadcast(|_| Message::TurnOver {
+                session: id,
+                failed,
+            });
+            self.notify_unwatched(|registry| registry.turn_over_notice(id, failed));
+        }
+    }
+
+    /// Notifies of `notice` with no window attached. One that is notifies of it itself.
+    fn notify_unwatched(&self, notice: impl FnOnce(&Registry) -> Option<(String, String)>) {
+        if self.clients.values().any(|client| client.greeted) {
+            return;
+        }
+        // In the language that `config.toml` now says.
+        self.config();
+        if let Some((title, body)) = notice(&self.registry) {
+            notify(&title, &body);
+        }
     }
 
     fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
