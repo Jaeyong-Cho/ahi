@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::Config;
+use crate::config::{Config, no_home};
 use crate::language::{Language, tr};
 use crate::protocol::{Choices, Message, Request};
 use crate::{config, mcp};
@@ -15,16 +15,16 @@ use crate::{config, mcp};
 /// The arguments that follow the name of a command.
 pub type Args = std::vec::IntoIter<OsString>;
 
-struct Command {
+struct Subcommand {
     name: &'static str,
     usage: &'static str,
     /// `None` for one that the user does not type, which no list names.
     about: Option<fn() -> &'static str>,
-    run: fn(&Command, Args) -> ExitCode,
+    run: fn(&Subcommand, Args) -> ExitCode,
 }
 
-const COMMANDS: &[Command] = &[
-    Command {
+const COMMANDS: &[Subcommand] = &[
+    Subcommand {
         name: "ask",
         usage: "ahi-cli ask < question.json",
         about: Some(|| {
@@ -35,7 +35,7 @@ const COMMANDS: &[Command] = &[
         }),
         run: |command, args| print(asked(command, args)),
     },
-    Command {
+    Subcommand {
         name: "start",
         usage: "ahi-cli start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
                 [--model <value>] [--effort <value>] [--role <name>]",
@@ -47,19 +47,19 @@ const COMMANDS: &[Command] = &[
         }),
         run: |command, args| print(started(command, args)),
     },
-    Command {
+    Subcommand {
         name: "send",
         usage: "ahi-cli send <session> <text>",
         about: Some(|| tr("Send text to a Session", "Session에 글을 보냅니다")),
         run: |command, args| print(sent(command, args)),
     },
-    Command {
+    Subcommand {
         name: "wait",
         usage: "ahi-cli wait [<session>...] [--any|--all] [--timeout <seconds>]",
         about: Some(|| tr("Wait for Sessions", "Session을 기다립니다")),
         run: |command, args| print(waited(command, args)),
     },
-    Command {
+    Subcommand {
         name: mcp::COMMAND,
         usage: "ahi-cli mcp",
         about: Some(|| {
@@ -70,13 +70,13 @@ const COMMANDS: &[Command] = &[
         }),
         run: serve_mcp,
     },
-    Command {
+    Subcommand {
         name: "server",
         usage: "ahi-cli server [stop]",
         about: Some(|| tr("Run or stop the Server", "Server를 실행하거나 끝냅니다")),
         run: server,
     },
-    Command {
+    Subcommand {
         name: "connect",
         usage: "ahi-cli connect",
         about: Some(|| {
@@ -88,7 +88,7 @@ const COMMANDS: &[Command] = &[
         run: connect,
     },
     #[cfg(unix)]
-    Command {
+    Subcommand {
         name: "shim",
         usage: "ahi-cli shim <program> [<argument>...]",
         about: None,
@@ -110,7 +110,8 @@ pub fn select_printed_language() {
     config.language.unwrap_or_else(Language::system).select();
 }
 
-/// `ahi-cli` with these arguments: the command that the first names, or else what [`about`] says.
+/// `ahi-cli` with these arguments: the command that the first names, or else what
+/// [`answer_help_or_version`] says.
 pub fn run(args: Vec<OsString>) -> ExitCode {
     select_printed_language();
     let mut args = args.into_iter();
@@ -123,13 +124,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             args.next();
             command.run(args)
         }
-        None => about("ahi-cli", &help(), args.as_slice()),
+        None => answer_help_or_version("ahi-cli", &help(), args.as_slice()),
     }
 }
 
 /// Answers `--help`, `-h` and `--version` of `program`, and refuses any other arguments with
 /// `help`.
-pub fn about(program: &str, help: &str, args: &[OsString]) -> ExitCode {
+pub fn answer_help_or_version(program: &str, help: &str, args: &[OsString]) -> ExitCode {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("--help" | "-h") => println!("{help}"),
         Some("--version") if args.len() == 1 => {
@@ -145,9 +146,10 @@ pub fn about(program: &str, help: &str, args: &[OsString]) -> ExitCode {
 
 fn help() -> String {
     let first = usage("ahi-cli <command> [<argument>...]");
-    let line = |command: &Command| Some(format!("  {:9}{}", command.name, command.about?()));
+    let line = |command: &Subcommand| Some(format!("  {:9}{}", command.name, command.about?()));
     let commands: Vec<String> = COMMANDS.iter().filter_map(line).collect();
     let commands = commands.join("\n");
+    let options = options_help();
     tr(
         format!(
             "{first}
@@ -155,9 +157,7 @@ fn help() -> String {
 Commands, of which `ahi-cli <command> --help` says more:
 {commands}
 
-Options:
-  -h, --help  Print this help
-  --version   Print the version"
+{options}"
         ),
         format!(
             "{first}
@@ -165,10 +165,20 @@ Options:
 명령 (`ahi-cli <command> --help`로 자세히 봅니다):
 {commands}
 
-옵션:
-  -h, --help  이 도움말을 출력합니다
-  --version   버전을 출력합니다"
+{options}"
         ),
+    )
+}
+
+/// The options that [`answer_help_or_version`] takes, as a help text lists them.
+pub fn options_help() -> &'static str {
+    tr(
+        "Options:
+  -h, --help  Print this help
+  --version   Print the version",
+        "옵션:
+  -h, --help  이 도움말을 출력합니다
+  --version   버전을 출력합니다",
     )
 }
 
@@ -176,7 +186,7 @@ pub fn usage(usage: &str) -> String {
     tr(format!("usage: {usage}"), format!("사용법: {usage}"))
 }
 
-impl Command {
+impl Subcommand {
     /// Runs it, or only says how to, when `--help` or `-h` is its first argument.
     fn run(&self, args: Args) -> ExitCode {
         let first = args.as_slice().first();
@@ -208,19 +218,15 @@ fn exit<E: std::fmt::Display>(done: Result<(), E>) -> ExitCode {
 }
 
 /// `ahi-cli mcp`, which an Agent runs.
-fn serve_mcp(command: &Command, args: Args) -> ExitCode {
+fn serve_mcp(command: &Subcommand, args: Args) -> ExitCode {
     if !args.as_slice().is_empty() {
         return command.refuse();
     }
     exit(mcp::serve())
 }
 
-fn no_home() -> &'static str {
-    tr("no home directory", "홈 디렉터리가 없습니다")
-}
-
 /// `ahi-cli server`, which a window starts, and `ahi-cli server stop`.
-fn server(command: &Command, args: Args) -> ExitCode {
+fn server(command: &Subcommand, args: Args) -> ExitCode {
     let stop = match args.as_slice() {
         [] => false,
         [arg] if arg == "stop" => true,
@@ -249,7 +255,7 @@ fn server(command: &Command, args: Args) -> ExitCode {
 }
 
 /// `ahi-cli connect`, which `ssh` runs for a window on another machine.
-fn connect(command: &Command, args: Args) -> ExitCode {
+fn connect(command: &Subcommand, args: Args) -> ExitCode {
     if !args.as_slice().is_empty() {
         return command.refuse();
     }
@@ -304,7 +310,7 @@ fn caller() -> Result<String, String> {
     })
 }
 
-fn started(command: &Command, mut args: Args) -> Result<Message, String> {
+fn started(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     let usage = || usage(command.usage);
     let (mut task, mut agent, mut title, mut directory) = (None, None, None, None);
     let mut choices = Choices::default();
@@ -350,7 +356,7 @@ fn started(command: &Command, mut args: Args) -> Result<Message, String> {
     })
 }
 
-fn sent(command: &Command, args: Args) -> Result<Message, String> {
+fn sent(command: &Subcommand, args: Args) -> Result<Message, String> {
     let usage = || usage(command.usage);
     let args: Result<Vec<String>, _> = args.map(OsString::into_string).collect();
     let [to, text] = <[String; 2]>::try_from(args.map_err(|_| usage())?).map_err(|_| usage())?;
@@ -361,7 +367,7 @@ fn sent(command: &Command, args: Args) -> Result<Message, String> {
     ask_server(Request::Send { from, to, text })
 }
 
-fn waited(command: &Command, mut args: Args) -> Result<Message, String> {
+fn waited(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     let usage = || usage(command.usage);
     // Below the time that an Agent gives a command of its shell.
     let (mut sessions, mut all, mut timeout) = (Vec::new(), false, 180);
@@ -385,7 +391,7 @@ fn waited(command: &Command, mut args: Args) -> Result<Message, String> {
     })
 }
 
-fn asked(command: &Command, mut args: Args) -> Result<Message, String> {
+fn asked(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     let usage = || usage(command.usage);
     if args.next().is_some() {
         return Err(usage());

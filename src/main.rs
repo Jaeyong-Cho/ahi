@@ -87,12 +87,9 @@ fn config_file() -> Option<PathBuf> {
     Some(config::directory()?.join("config.toml"))
 }
 
-fn no_home() -> &'static str {
-    tr("no home directory", "홈 디렉터리가 없습니다")
-}
-
 fn help() -> String {
     let window = cli::usage("ahi-app [--connect <host>]");
+    let options = cli::options_help();
     tr(
         format!(
             "{window}
@@ -100,9 +97,7 @@ fn help() -> String {
 Opens the window, with --connect that of the Server of another machine.
 The commands are those of `ahi-cli`: `ahi-cli --help` lists them.
 
-Options:
-  -h, --help  Print this help
-  --version   Print the version"
+{options}"
         ),
         format!(
             "{window}
@@ -110,9 +105,7 @@ Options:
 창을 엽니다. --connect를 쓰면 다른 Machine의 Server를 보는 창을 엽니다.
 명령은 `ahi-cli`에 있습니다. `ahi-cli --help`로 봅니다.
 
-옵션:
-  -h, --help  이 도움말을 출력합니다
-  --version   버전을 출력합니다"
+{options}"
         ),
     )
 }
@@ -156,7 +149,7 @@ fn window_arguments(args: Vec<OsString>) -> Result<Option<String>, ExitCode> {
         eprintln!("{}", cli::usage("ahi-app --connect <host>"));
         ExitCode::FAILURE
     } else {
-        cli::about("ahi-app", &help(), &args)
+        cli::answer_help_or_version("ahi-app", &help(), &args)
     })
 }
 
