@@ -561,6 +561,8 @@ impl Server {
                     server.send_if_idle(session);
                     unsent
                 });
+                // With no prompt left to send, no event follows to end a wait for the Session.
+                self.settle();
                 if let Some(prompt) = unsent {
                     self.tell(client, Message::Unsent { session, prompt });
                 }
@@ -1595,10 +1597,15 @@ impl Server {
         matches!(self.starting.get(&id), Some(Starting::Reopened(_)))
     }
 
-    /// The Status that `ahi-cli wait` goes by. A Child that is being opened again is working until
-    /// its new turn.
+    /// Whether a new turn of `session` is to start by itself, and none is open: it is being opened
+    /// again, or its Queued Prompts wait for its Agent.
+    fn turn_to_come(&self, session: &Session) -> bool {
+        self.reopening(session.id) || session.queue.waits() && !session.conversation.turn_open()
+    }
+
+    /// The Status that `ahi-cli wait` goes by. A Session with a turn to come is working until it.
     fn awaited_status(&self, session: &Session) -> Status {
-        if self.reopening(session.id) {
+        if self.turn_to_come(session) {
             Status::Working
         } else {
             session.status()
@@ -1609,7 +1616,7 @@ impl Server {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             // What an earlier turn came to is not what is waited for.
-            let earlier = self.reopening(id);
+            let earlier = self.turn_to_come(session);
             let reply = session.conversation.latest_reply().filter(|_| !earlier);
             let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
             let (outcome, error) = match end {
