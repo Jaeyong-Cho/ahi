@@ -7083,3 +7083,112 @@ fn a_letter_is_delivered_once_the_queued_prompts_ahead_of_it_are_deleted() {
         });
     }
 }
+
+/// A restored Child with an image prompt that waits for its Agent, which is as `configure` has
+/// it, to start. Its one earlier turn completed, and its Parent has a turn open, to wait in.
+fn restored_child_with_a_waiting_prompt(
+    configure: impl Fn(&Home),
+) -> (Home, Window, SessionId, String, String) {
+    let scenario = format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["long", [{{"reply": "on it"}}, {{"wait": 60000}}]]}}]"#
+    );
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let [(parent, from), (child, to)] = parent_and_child(&mut window, &home);
+    home.stop();
+    let mut window = home.window();
+    window.prompt(parent, "long");
+    // Only once its Agent has read the scenario, which `configure` writes over.
+    window.until(parent, |s| {
+        matches!(s.conversation.items().last(), Some(Item::Reply { text, .. }) if text == "on it")
+    });
+    configure(&home);
+    window.prompt_with(child, "look", &[png(1)]);
+    window.until(child, |s| queued(s).eq(["look"]));
+    (home, window, child, from, to)
+}
+
+/// `ahi-cli wait` for the Child `to`, left running.
+fn waiting_for(home: &Home, from: &str, to: &str, timeout: &str) -> std::process::Child {
+    let mut command = home.command(&["wait", to, "--timeout", timeout]);
+    command.env("AHI_SESSION", from).stdout(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// What it printed of the Child.
+fn waited_of(waiting: std::process::Child) -> serde_json::Value {
+    let output = waiting.wait_with_output().unwrap();
+    let printed = last_printed(&String::from_utf8(output.stdout).unwrap());
+    let child = &printed["sessions"][0];
+    serde_json::json!([
+        printed["reason"],
+        child["status"],
+        child["outcome"],
+        child["reply"]
+    ])
+}
+
+#[test]
+fn ahi_wait_waits_for_a_queued_prompt_that_waits_for_its_agent() {
+    for letter in [false, true] {
+        let slow =
+            |home: &Home| home.play(r#"[{"load_session": []}, {"slow_start": 2000}, "prompt"]"#);
+        let (home, _window, _, from, to) = restored_child_with_a_waiting_prompt(slow);
+        if letter {
+            assert_eq!(home.send(&from, &to, "letter"), "{\"queued\":true}\n");
+        }
+
+        // Nothing of the earlier turn is told while the new one is to come.
+        let early = waited_of(waiting_for(&home, &from, &to, "0"));
+        let expected = serde_json::json!(["timeout", "working", null, null]);
+        assert_eq!(early, expected, "letter: {letter}");
+
+        let over = waited_of(waiting_for(&home, &from, &to, "20"));
+        assert_eq!(over[0], "done", "letter: {letter}");
+        assert_eq!(over[2], "completed", "letter: {letter}");
+        let reply = over[3].as_str().expect("the reply of the new turn");
+        assert!(
+            reply.ends_with(if letter { "letter</ahi>" } else { "look" }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn ahi_wait_ends_when_the_waiting_prompt_is_held() {
+    let takes_none: fn(&Home) =
+        |home| home.play(r#"[{"load_session": []}, {"slow_start": 2000}, "no_images", "prompt"]"#);
+    let does_not_start: fn(&Home) = |home| {
+        let config =
+            "[[agents]]\nname = \"Fake\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"sleep 2\"]\n";
+        std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    };
+    for configure in [takes_none, does_not_start] {
+        let (home, mut window, child, from, to) = restored_child_with_a_waiting_prompt(configure);
+
+        let over = waited_of(waiting_for(&home, &from, &to, "20"));
+
+        assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
+        window.until(child, |s| s.queue.held);
+    }
+}
+
+#[test]
+fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
+    let slow =
+        |home: &Home| home.play(r#"[{"load_session": []}, {"slow_start": 60000}, "prompt"]"#);
+    let (home, mut window, child, from, to) = restored_child_with_a_waiting_prompt(slow);
+    let waiting = waiting_for(&home, &from, &to, "20");
+    // No one is told that the Server has taken it.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let prompt = window.session(child).queue.prompts[0].id;
+    window.client.send(Request::Unqueue {
+        session: child,
+        prompt,
+        edit: false,
+    });
+
+    let over = waited_of(waiting);
+    assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
+}
