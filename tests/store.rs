@@ -296,6 +296,7 @@ fn a_session_of_before_there_were_children_has_no_parent_and_works_in_its_space(
     let session = &registry.spaces()[0].sessions[0];
     assert_eq!(session.parent, None);
     assert_eq!(session.directory, space.path());
+    assert!(session.queue.prompts.is_empty() && !session.queue.held);
 }
 
 #[test]

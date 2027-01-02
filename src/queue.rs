@@ -38,7 +38,10 @@ impl Queue {
         self.held = !self.prompts.is_empty();
     }
 
-    /// Takes the prompts of the next turn, unless they are held, as its one prompt.
+    /// Takes the prompts of the next turn, unless they are held, as its one prompt: those up to
+    /// the next one that runs one of `commands`, or that one alone, as a Command is read from the
+    /// start of a prompt. With no `commands`, as before a restarted Agent lists them, any `/name`
+    /// counts: a text that goes alone for nothing is harmless.
     pub fn take_turn(&mut self, commands: &[Command]) -> Option<Prompt> {
         if self.held {
             return None;
@@ -58,8 +61,7 @@ impl Queue {
         next.iter().any(|queued| !queued.prompt.images.is_empty())
     }
 
-    /// How many the next turn takes: those up to the next one that runs one of `commands`, or that
-    /// one alone, as a Command is read from the start of a prompt, and no more than one turn can
+    /// How many the next turn takes: as [`Queue::take_turn`] says, and no more than one turn can
     /// have images.
     fn next_turn(&self, commands: &[Command]) -> usize {
         let mut prompts = self.prompts.iter();
@@ -81,6 +83,6 @@ impl Queue {
 fn runs(prompt: &str, commands: &[Command]) -> bool {
     prompt.strip_prefix('/').is_some_and(|rest| {
         let name = rest.split(char::is_whitespace).next().unwrap_or(rest);
-        commands.iter().any(|command| command.name == name)
+        !name.is_empty() && (commands.is_empty() || commands.iter().any(|c| c.name == name))
     })
 }

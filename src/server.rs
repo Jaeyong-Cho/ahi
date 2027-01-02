@@ -235,6 +235,9 @@ async fn serve(
     received: Receiver<Input>,
 ) -> HashMap<ClientId, AttachedClient> {
     let (registry, problems) = Registry::load(Store::new(directory.clone()));
+    // Above those of the restored ones, so that no two share an id.
+    let restored = registry.sessions().flat_map(|s| &s.queue.prompts);
+    let last_queued = restored.map(|prompt| prompt.id).max().unwrap_or(0);
     let mut server = Server {
         directory,
         registry,
@@ -248,7 +251,7 @@ async fn serve(
         held: HashMap::new(),
         asked: 0,
         stopping: HashSet::new(),
-        last_queued: 0,
+        last_queued,
         terminals: HashMap::new(),
         behind: HashSet::new(),
         clients: HashMap::new(),
@@ -571,6 +574,10 @@ impl Server {
                     picture,
                 };
                 self.tell(client, image);
+            }
+            Request::SendQueued { session } => {
+                self.held.remove(&session);
+                self.send_held(client, session);
             }
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
@@ -1751,16 +1758,7 @@ impl Server {
     /// A prompt of the user for `id`: it joins the queue, which a turn starts with at once when
     /// none is open. One that no Agent can take goes back to `client`.
     fn take_prompt(&mut self, client: ClientId, id: SessionId, composed: Composed) {
-        // Its history may be read first, which is a turn of its own.
-        if self
-            .registry
-            .session(id)
-            .is_some_and(|s| !s.conversation.turn_open())
-        {
-            self.resume(client, id);
-        }
-        let session = self.registry.session(id);
-        if session.is_none_or(|s| s.connection.is_none()) {
+        if !self.revive(client, id) {
             let unsent = Message::Unsent {
                 session: id,
                 prompt: composed,
@@ -1789,6 +1787,34 @@ impl Server {
             }
             server.send_if_idle(id);
         });
+    }
+
+    /// Lifts the hold of the queue of `id`, if it has one and an Agent can take it.
+    fn send_held(&mut self, client: ClientId, id: SessionId) {
+        let held = self.registry.session(id).is_some_and(|s| s.queue.held);
+        if !held || !self.revive(client, id) {
+            return;
+        }
+        self.change_queue(id, |server| {
+            if let Some(queue) = server.registry.queue_mut(id) {
+                queue.held = false;
+            }
+            server.send_if_idle(id);
+        });
+    }
+
+    /// Has an Agent for the prompts of `id`, starting it again if need be. Whether there is one.
+    fn revive(&mut self, client: ClientId, id: SessionId) -> bool {
+        // Its history may be read first, which is a turn of its own.
+        if self
+            .registry
+            .session(id)
+            .is_some_and(|s| !s.conversation.turn_open())
+        {
+            self.resume(client, id);
+        }
+        let session = self.registry.session(id);
+        session.is_some_and(|s| s.connection.is_some())
     }
 
     fn store(&self) -> Store {

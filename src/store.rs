@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::conversation::{Item, Status, TurnEnd};
 use crate::prompt::{Image, ImageKind};
+use crate::queue::Queue;
 use crate::registry::SpaceId;
 
 const SPACES: &str = "spaces.json";
@@ -88,6 +89,9 @@ pub struct Record {
     /// Whether its Agent said that it takes images, for while none runs.
     #[serde(default)]
     pub takes_images: Option<bool>,
+    /// The Queued Prompts. Restored, they are held.
+    #[serde(default)]
+    pub queue: Queue,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,

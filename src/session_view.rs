@@ -1524,7 +1524,7 @@ impl Render for SessionView {
         let turn_open = session.conversation.turn_open();
         let on_enter = on_enter(&self.composer.read(cx).value(cx), &session.conversation);
         let takes_images = session.conversation.takes_images;
-        let queue = queue_view::view(&session.queue, cx);
+        let queue = queue_view::view(&session.queue, read_only.is_none(), cx);
         if working {
             self.spin(cx);
         }
@@ -1603,7 +1603,7 @@ impl Render for SessionView {
                     }),
             )
             .map(|this| match read_only {
-                Some(why) => this.child(
+                Some(why) => this.children(queue).child(
                     div()
                         .p_4()
                         .text_color(cx.theme().muted_foreground)

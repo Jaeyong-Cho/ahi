@@ -121,6 +121,10 @@ pub enum Request {
         session: SessionId,
         file: String,
     },
+    /// Sends on the Queued Prompts that are held. Where no Agent can take them, they stay so.
+    SendQueued {
+        session: SessionId,
+    },
     Cancel {
         session: SessionId,
     },
