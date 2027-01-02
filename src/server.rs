@@ -63,7 +63,7 @@ enum Input {
 }
 
 /// What a command asked of a Session whose conversation the user is yet to pick.
-struct Held {
+struct Unpicked {
     model: Option<String>,
     prompt: Option<String>,
 }
@@ -202,9 +202,9 @@ struct Server {
     /// By the Terminal a command was typed in, the client that waits for its Session to close.
     commands: HashMap<TerminalId, ClientId>,
     /// The prompts of commands that wait for the history of their Session to be read.
-    queued: HashMap<SessionId, String>,
+    awaiting_history: HashMap<SessionId, String>,
     /// Until the user picks its conversation, or prompts it as it is.
-    held: HashMap<SessionId, Held>,
+    unpicked: HashMap<SessionId, Unpicked>,
     /// The id of the latest Question.
     asked: u64,
     /// The Sessions whose open turn the user cancelled.
@@ -247,8 +247,8 @@ async fn serve(
         waiters: HashMap::new(),
         askers: HashMap::new(),
         commands: HashMap::new(),
-        queued: HashMap::new(),
-        held: HashMap::new(),
+        awaiting_history: HashMap::new(),
+        unpicked: HashMap::new(),
         asked: 0,
         stopping: HashSet::new(),
         last_queued,
@@ -544,7 +544,7 @@ impl Server {
             }
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, prompt } => {
-                self.held.remove(&session);
+                self.unpicked.remove(&session);
                 self.take_prompt(client, session, prompt);
             }
             Request::Unqueue {
@@ -575,7 +575,7 @@ impl Server {
                 self.tell(client, image);
             }
             Request::SendQueued { session } => {
-                self.held.remove(&session);
+                self.unpicked.remove(&session);
                 self.send_held(client, session);
             }
             Request::Cancel { session } => {
@@ -830,8 +830,8 @@ impl Server {
         open: impl FnOnce(&mut Self, Option<String>) -> SessionId,
     ) {
         let terminal = self.registry.session(current).and_then(|s| s.terminal);
-        let held = self.held.remove(&current);
-        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
+        let unpicked = self.unpicked.remove(&current);
+        let (model, prompt) = unpicked.map_or((None, None), |asked| (asked.model, asked.prompt));
         // Closed first, as the one to open may be below it. Told last, so that no window has
         // nothing selected in between.
         let closed = self.registry.close(current);
@@ -958,8 +958,8 @@ impl Server {
             self.inboxes.remove(&id);
             self.end_waits(id);
             self.end_asks(id);
-            self.queued.remove(&id);
-            self.held.remove(&id);
+            self.awaiting_history.remove(&id);
+            self.unpicked.remove(&id);
             self.stopping.remove(&id);
             self.broadcast(|_| Message::SessionClosed { session: id });
             let terminal = self.registry.session(id).and_then(|s| s.terminal);
@@ -1081,7 +1081,7 @@ impl Server {
         self.opened(client, id);
         if picks {
             let (model, prompt) = (command.model, command.prompt);
-            self.held.insert(id, Held { model, prompt });
+            self.unpicked.insert(id, Unpicked { model, prompt });
         } else {
             self.prompt_for_command(client, id, command.prompt);
         }
@@ -1117,7 +1117,7 @@ impl Server {
         let Some(prompt) = prompt else { return };
         if !self.prompt(client, id, &prompt) {
             // Its history is still being read.
-            self.queued.insert(id, prompt);
+            self.awaiting_history.insert(id, prompt);
         }
     }
 
@@ -1726,7 +1726,7 @@ impl Server {
         let session = self.registry.session(id);
         if session.is_some_and(|s| s.conversation.turn_open()) {
             // Its history is being read, and it is prompted after that.
-            self.queued.insert(id, text);
+            self.awaiting_history.insert(id, text);
         } else if !self.start_turn(id, text.into()) {
             // No Agent is left to take any of them.
             self.inboxes.remove(&id);
@@ -1992,7 +1992,7 @@ impl Server {
     /// Starts what follows the turn of `id` that `ended`: the first of these that there is.
     fn follow_turn(&mut self, id: SessionId, ended: &Event) {
         // The prompt of a command, which waited for the history to be read.
-        if let Some(prompt) = self.queued.remove(&id) {
+        if let Some(prompt) = self.awaiting_history.remove(&id) {
             self.start_turn(id, prompt.into());
         } else if !(matches!(ended, Event::TurnEnded) && self.correct(id))
             && !self.change_queue(id, |server| server.send_queued(id))
