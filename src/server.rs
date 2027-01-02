@@ -189,8 +189,8 @@ struct Server {
     registry: Registry,
     /// What went wrong that belongs to no Session, for every window that attaches.
     problems: Vec<String>,
-    /// By the Session they are for, the oldest first. Only one with a turn open has any, and they
-    /// end with the Server.
+    /// By the Session they are for, the oldest first. Only one with a turn open, or with Queued
+    /// Prompts to go out ahead of them, has any, and they end with the Server.
     inboxes: HashMap<SessionId, VecDeque<Letter>>,
     /// By the Child.
     starting: HashMap<SessionId, Starting>,
@@ -553,7 +553,10 @@ impl Server {
                 edit,
             } => {
                 let removed = self.change_queue(session, |server| {
-                    server.registry.queue_mut(session)?.remove(prompt)
+                    let removed = server.registry.queue_mut(session)?.remove(prompt);
+                    // It may be the one that the others, or a letter, waited behind.
+                    server.send_if_idle(session);
+                    removed
                 });
                 if let Some(QueuedPrompt { prompt, .. }) = removed {
                     if edit {
@@ -1480,7 +1483,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(to)));
         };
         let (id, open) = (receiver.id, receiver.open);
-        let queued = receiver.conversation.turn_open();
+        let queued = receiver.conversation.turn_open() || receiver.queue.waits();
         let letter = Letter { from, text };
         if !open {
             return self.reopen_child(client, id, to, letter);
@@ -1709,6 +1712,10 @@ impl Server {
     /// Starts a turn of `id` with the oldest letter for it, and its Agent again should that have
     /// died. A letter is taken once, so that an Agent that keeps dying ends with them.
     fn deliver(&mut self, id: SessionId) {
+        // The prompts of the user go first.
+        if self.registry.session(id).is_some_and(|s| s.queue.waits()) {
+            return;
+        }
         let Some(letter) = self.inboxes.get_mut(&id).and_then(VecDeque::pop_front) else {
             return;
         };
@@ -1903,10 +1910,11 @@ impl Server {
         }
     }
 
+    /// Goes on with `id`, if it has no turn open: with its queue, else with a letter.
     fn send_if_idle(&mut self, id: SessionId) {
         let session = self.registry.session(id);
-        if session.is_some_and(|s| !s.conversation.turn_open()) {
-            self.send_queued(id);
+        if session.is_some_and(|s| !s.conversation.turn_open()) && !self.send_queued(id) {
+            self.deliver(id);
         }
     }
 
@@ -2102,6 +2110,7 @@ impl Server {
         } else if matches!(event, Event::Failed(_)) {
             // An Agent that could not start took none of the prompts that waited for it.
             self.hold_queue(session);
+            self.change_queue(session, |server| server.send_if_idle(session));
         }
         // Prompts with images waited for the Agent to say whether it takes them.
         if matches!(event, Event::TakesImages(_)) {
