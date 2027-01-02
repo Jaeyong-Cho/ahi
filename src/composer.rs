@@ -15,6 +15,7 @@ use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The most choices listed at once. The rest scroll into view as the selection moves.
@@ -55,6 +56,8 @@ struct Choice {
 
 pub struct Composer {
     prompt: Entity<TextareaState>,
+    /// Set in a Pane, which may be low: less space under the input.
+    pub compact: bool,
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
@@ -90,6 +93,7 @@ impl Composer {
         });
         Self {
             prompt,
+            compact: false,
             placeholder: SharedString::default(),
             commands: Vec::new(),
             directory,
@@ -484,8 +488,14 @@ impl Render for Composer {
         });
         // Captured, so that the list has its keys before the input does.
         v_flex()
-            .p_4()
-            .pt_0()
+            .px_4()
+            .map(|this| {
+                if self.compact {
+                    this.pb_2()
+                } else {
+                    this.pb_4()
+                }
+            })
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.select(-1, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.select(1, cx)))
             .capture_action(cx.listener(Self::enter))
