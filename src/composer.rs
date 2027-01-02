@@ -18,6 +18,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::session_view::one_row;
+
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;
 
@@ -68,6 +70,8 @@ pub struct Composer {
     /// Where the `@` started that `files` was listed for. Each new one lists them again.
     listed_for: Option<usize>,
     selected: usize,
+    /// Of the list, which scrolls where a low Pane has no room for all of it.
+    scroll: ScrollHandle,
     /// Where the token started whose list `Esc` closed.
     dismissed: Option<usize>,
     /// Set while `/resume` picks: the input then filters what it lists.
@@ -100,6 +104,7 @@ impl Composer {
             files: Vec::new(),
             listed_for: None,
             selected: 0,
+            scroll: ScrollHandle::new(),
             dismissed: None,
             past: None,
             _subscription: subscription,
@@ -151,7 +156,7 @@ impl Composer {
     /// Waits for the past conversations to pick from.
     pub fn list_past(&mut self, cx: &mut Context<Self>) {
         self.past = Some(Past::Listing);
-        self.selected = 0;
+        self.mark(0);
         cx.notify();
     }
 
@@ -195,7 +200,7 @@ impl Composer {
     fn changed(&mut self, cx: &mut Context<Self>) {
         let token = self.token(cx);
         let start = token.as_ref().map(|token| token.range.start);
-        self.selected = 0;
+        self.mark(0);
         if self.dismissed != start {
             self.dismissed = None;
         }
@@ -313,10 +318,17 @@ impl Composer {
     fn select(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu(cx) {
             let length = menu.choices.len() as isize;
-            self.selected = (menu.selected as isize + step).rem_euclid(length) as usize;
+            self.mark((menu.selected as isize + step).rem_euclid(length) as usize);
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// Marks the choice at `index`, and scrolls its row into view.
+    fn mark(&mut self, index: usize) {
+        self.selected = index;
+        // The list starts with the first that it shows.
+        self.scroll.scroll_to_item(index.min(LISTED - 1));
     }
 
     /// Picks the selected one of `menu`, or completes with it.
@@ -433,6 +445,10 @@ impl Composer {
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
         let first = menu.selected.saturating_sub(LISTED - 1);
         v_flex()
+            .id("completions")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .mb_2()
             .p_1()
             .rounded(cx.theme().radius)
@@ -465,6 +481,7 @@ impl Composer {
                             .ghost()
                             .small()
                             .w_full()
+                            .flex_shrink_0()
                             .selected(index == menu.selected)
                             .accessibility_label(label)
                             .child(row)
@@ -484,10 +501,13 @@ impl Render for Composer {
                 .pb_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(heading)
+                // A low Pane has no room for a second row.
+                .child(one_row("past-heading", heading, self.in_pane))
         });
         // Captured, so that the list has its keys before the input does.
         v_flex()
+            // Else the input would be pushed out of a low Pane.
+            .min_h_0()
             .px_4()
             .map(|this| {
                 if self.in_pane {
