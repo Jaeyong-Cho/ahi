@@ -23,7 +23,8 @@
   the running program. `ahi-cli start` and the others that an Agent runs in its
   shell ask the Server over its socket; the Agent's `AHI_SESSION` names its Session.
 - `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
-  the Server writes for its shells, and which arguments open a Session.
+  the Server writes for its shells, and which arguments open a Session. On Windows they are
+  `ahi-cli` under those names, and an Agent runs through `ahi-cli job`, which ends what it started.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi-cli mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.

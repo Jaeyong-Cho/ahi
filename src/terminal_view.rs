@@ -599,6 +599,17 @@ fn colors(span: &Span, cx: &App) -> (Hsla, Option<Hsla>) {
     };
     let mut text = themed(span.fg).unwrap_or(cx.theme().foreground);
     let mut behind = themed(span.bg);
+    // The default text may not be readable on a color that the program put behind it, as
+    // PowerShell does behind the names of directories.
+    if span.fg == Color::Default
+        && span.style & style::INVERSE == 0
+        && let Some(behind) = behind
+    {
+        let other = cx.theme().background;
+        if contrast(other, behind) > contrast(text, behind) {
+            text = other;
+        }
+    }
     if span.style & style::INVERSE != 0 {
         let swapped = behind.unwrap_or(cx.theme().background);
         behind = Some(text);
@@ -611,6 +622,20 @@ fn colors(span: &Span, cx: &App) -> (Hsla, Option<Hsla>) {
         text = transparent_black();
     }
     (text, behind)
+}
+
+/// How much two colors differ in lightness, by WCAG.
+fn contrast(one: Hsla, other: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let color = color.to_rgb();
+        let linear = |c: f32| match c {
+            ..=0.04045 => c / 12.92,
+            _ => ((c + 0.055) / 1.055).powf(2.4),
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b) + 0.05
+    };
+    let (one, other) = (luminance(one), luminance(other));
+    one.max(other) / one.min(other)
 }
 
 /// What [`paint`] paints.

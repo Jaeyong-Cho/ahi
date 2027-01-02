@@ -25,21 +25,37 @@ use ahi::machines;
 use ahi::machines::Machine;
 use ahi::picks::Picks;
 use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
-#[cfg(unix)]
-use ahi::protocol::Closing;
-use ahi::protocol::{Choices, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION};
+use ahi::protocol::{
+    Choices, Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION,
+};
 use ahi::question::Answer;
 #[cfg(unix)]
 use ahi::registry::Space;
 use ahi::registry::{Change, Registry, Session, SessionId, SpaceId, Tab, TerminalId};
+use ahi::screen::{Color, Place, Size, Span};
 #[cfg(unix)]
-use ahi::screen::Size;
-#[cfg(unix)]
-use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Span};
+use ahi::screen::{Modes, Mouse, Report, Screen, Shape};
 use ahi::socket::{UnixListener, UnixStream};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::fake;
+
+/// What is typed into the shell of a Terminal: `sh`, or PowerShell on Windows.
+fn in_shell<'a>(sh: &'a str, powershell: &'a str) -> &'a str {
+    if cfg!(windows) { powershell } else { sh }
+}
+
+/// How the shell names the exit status of the program before.
+fn status() -> &'static str {
+    in_shell("$?", "$LASTEXITCODE")
+}
+
+/// `path` with its links followed, and on Windows its short names in full.
+fn real(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    path.canonicalize()
+        .unwrap_or_else(|error| panic!("{path:?}: {error}"))
+}
 
 /// A HOME, or an `APPDATA` on Windows, whose `config.toml` lists the fake Agent, with a notifier
 /// that only writes down what it is asked to show. Dropping it stops its Server.
@@ -50,9 +66,14 @@ impl Home {
         // Short, as macOS limits the path of a socket to 104 bytes.
         #[cfg(unix)]
         let root = tempfile::tempdir_in("/tmp");
-        // With a name beyond ASCII, as that of a user of Windows may be.
+        // With a name beyond ASCII, as that of a user of Windows may be. In full, as the shell
+        // says it: `TEMP` may have a short name in it.
         #[cfg(windows)]
-        let root = tempfile::Builder::new().prefix("ahi-홈-").tempdir();
+        let root = {
+            let temp = real(std::env::temp_dir());
+            let temp = temp.to_str().unwrap().trim_start_matches(r"\\?\");
+            tempfile::Builder::new().prefix("ahi-홈-").tempdir_in(temp)
+        };
         Self::at(root.unwrap(), scenario)
     }
 
@@ -214,7 +235,6 @@ impl Window {
         }
     }
 
-    #[cfg(unix)]
     /// A new Terminal in the Space of the HOME of `home`.
     fn open_terminal(&mut self, home: &Home) -> TerminalId {
         let space = self.space(home.0.path());
@@ -249,17 +269,15 @@ impl Window {
     /// What is typed before the shell has its prompt shows ahead of it, and shifts the output
     /// onto the line of the prompt in a shell that does not edit lines, such as `dash`.
     fn until_prompt(&mut self, terminal: TerminalId) {
-        // `cmd`, the shell of Windows, ends its own with `>`.
+        // PowerShell ends its own with `>`.
         let prompt = if cfg!(windows) { '>' } else { '$' };
         self.until_screen(terminal, |screen| screen.contains(prompt));
     }
 
-    #[cfg(unix)]
     fn type_in(&self, terminal: TerminalId, text: &str) {
         self.type_at(terminal, text, Size::default());
     }
 
-    #[cfg(unix)]
     fn type_at(&self, terminal: TerminalId, text: &str, size: Size) {
         self.client.send(Request::Input {
             terminal,
@@ -272,7 +290,6 @@ impl Window {
         self.registry.terminal(terminal).unwrap().screen.text()
     }
 
-    #[cfg(unix)]
     fn spans(&self, terminal: TerminalId) -> impl Iterator<Item = &Span> {
         let screen = &self.registry.terminal(terminal).unwrap().screen;
         screen.rows.iter().flat_map(|row| &row.0)
@@ -662,6 +679,27 @@ fn stopping_the_server_ends_what_its_agents_started() {
     home.stop();
 
     let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !is_running(&pid)
+    });
+    assert!(gone, "{pid} is still running");
+}
+
+#[test]
+fn closing_a_session_ends_what_its_agent_started() {
+    let home = Home::new(r#"["spawn", {"wait": 60000}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    let Item::Reply { text: pid, .. } = window.items(id)[1].clone() else {
+        panic!("{:?}", window.items(id))
+    };
+    assert!(is_running(&pid));
+
+    window.close(id);
+
+    let gone = (0..500).any(|_| {
         std::thread::sleep(Duration::from_millis(20));
         !is_running(&pid)
     });
@@ -1301,14 +1339,13 @@ fn a_turn_on_a_machine_goes_on_once_the_window_has_left() {
     assert_eq!(back.items(id), [user("hi"), reply("Hello", true)]);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_terminal_on_a_machine_goes_on_once_the_window_has_left() {
     let home = Home::new("[]");
     let connect = || Window::of(client::through(stand_in_for_ssh(&home)).unwrap());
     let mut window = connect();
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "sleep 0.5; echo do''ne\n");
+    window.type_in(terminal, "sleep 1; echo do''ne\r");
 
     window.client.close();
 
@@ -1547,7 +1584,6 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_new_space_ends_the_refusal_of_a_directory_that_is_gone() {
     let home = Home::new("[]");
@@ -1683,19 +1719,16 @@ fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     let mut window = home.window();
     let working = window.open_session(&home);
     window.open_session(&home);
-    // Windows has no Terminal yet.
-    #[cfg(unix)]
     window.open_terminal(&home);
     window.prompt(working, "hi");
     window.until(working, |s| s.conversation.items().len() == 2);
 
     let said = hello(&home);
 
-    let shells = u8::from(cfg!(unix));
     assert_eq!(
         said,
         format!(
-            "{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1,\"sessions\":2,\"shells\":{shells}}}}}\n"
+            "{{\"hello\":{{\"version\":\"{VERSION}\",\"working\":1,\"sessions\":2,\"shells\":1}}}}\n"
         )
     );
 }
@@ -3022,7 +3055,6 @@ fn a_restored_child_stays_open_until_a_new_turn_of_it_ends() {
     window.until_closed(child);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_session_with_no_parent_stays_open_once_its_turn_is_over() {
     let home = home_with_commands("[]");
@@ -4529,16 +4561,26 @@ fn a_child_that_was_reopening_as_the_server_stopped_stays_closed() {
     assert_eq!(home.window().sessions().count(), 1);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
     let home = Home::new("[]");
     let mut window = home.window();
     let id = window.open_terminal(&home);
 
-    window.type_in(id, "printf '\\033[31mred\\033[0m\\n'; pwd -P\r");
+    window.type_in(
+        id,
+        in_shell(
+            "printf '\\033[31mred\\033[0m\\n'; pwd -P\r",
+            "echo \"$([char]27)[31mred$([char]27)[0m\"; (Get-Location).ProviderPath\r",
+        ),
+    );
 
-    let directory = home.0.path().canonicalize().unwrap();
+    // As given on Windows, where the canonical form is not what a shell says.
+    let directory = if cfg!(windows) {
+        home.0.path().to_owned()
+    } else {
+        real(home.0.path())
+    };
     let directory = directory.to_str().unwrap();
     window.until_screen(id, |screen| {
         screen.lines().any(|line| line == "red") && screen.replace('\n', "").contains(directory)
@@ -4547,7 +4589,39 @@ fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
     assert_eq!(red.fg, Color::Indexed(1));
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[test]
+fn korean_text_typed_into_a_terminal_reaches_its_shell_and_shows() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+
+    window.type_in(id, "echo '한글 입력'\r");
+
+    window.until_screen(id, |screen| screen.lines().any(|line| line == "한글 입력"));
+}
+
+#[test]
+fn ctrl_c_stops_the_program_in_front_of_a_terminal() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    window.type_in(id, in_shell("sleep 60\r", "ping -n 60 127.0.0.1\r"));
+    // Until it runs.
+    thread::sleep(Duration::from_secs(1));
+
+    window.type_in(id, "\u{3}");
+    // What is typed before the prompt is back would be dropped along with the program.
+    let stopped = in_shell("^C", "Control-C");
+    window.until_screen(id, |screen| {
+        let after = screen.split_once(stopped).map(|(_, after)| after);
+        after.is_some_and(|after| after.contains(in_shell("$", ">")))
+    });
+    // Quoted, so that only what it prints is the word.
+    window.type_in(id, "echo stop''ped\r");
+
+    window.until_screen(id, |screen| screen.contains("stopped"));
+}
+
 #[test]
 fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
     let home = Home::new("[]");
@@ -4559,7 +4633,13 @@ fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
         rows: 30,
     };
     let narrow = Size { cols: 60, rows: 10 };
-    window.type_at(id, "stty size\r", wide);
+    let size = in_shell(
+        "stty size",
+        "echo \"$([Console]::WindowHeight) $([Console]::WindowWidth)\"",
+    );
+    let asked = format!("{size}\r");
+    let cleared = format!("clear; {size}\r");
+    window.type_at(id, &asked, wide);
     window.until_screen(id, |screen| screen.lines().any(|line| line == "30 100"));
 
     // One that only shows it does not change it.
@@ -4568,10 +4648,10 @@ fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
         size: narrow,
     });
     thread::sleep(Duration::from_millis(200));
-    window.type_at(id, "clear; stty size\r", wide);
+    window.type_at(id, &cleared, wide);
     window.until_screen(id, |screen| screen.starts_with("30 100"));
 
-    second.type_at(id, "clear; stty size\r", narrow);
+    second.type_at(id, &cleared, narrow);
     window.until_screen(id, |screen| screen.starts_with("10 60"));
     // Once the one that typed is gone, the other may resize it.
     second.client.close();
@@ -4579,7 +4659,7 @@ fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
         terminal: id,
         size: wide,
     });
-    window.type_at(id, "clear; stty size\r", wide);
+    window.type_at(id, &cleared, wide);
     window.until_screen(id, |screen| screen.starts_with("30 100"));
     assert_eq!(
         window.registry.terminal(id).unwrap().screen.rows.len(),
@@ -4587,8 +4667,7 @@ fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
     );
 }
 
-#[cfg(unix)]
-/// The number that `echo pid=$$` printed on the screen.
+/// The id of the process of the shell, as it says.
 fn shell_pid(window: &mut Window, id: TerminalId) -> String {
     let printed = |screen: &str| {
         let line = screen
@@ -4597,12 +4676,11 @@ fn shell_pid(window: &mut Window, id: TerminalId) -> String {
             .map(str::to_owned);
         line.filter(|pid| pid.parse::<u32>().is_ok())
     };
-    window.type_in(id, "echo pid=$$\r");
+    window.type_in(id, in_shell("echo pid=$$\r", "echo pid=$PID\r"));
     window.until_screen(id, |screen| printed(screen).is_some());
     printed(&window.screen(id)).unwrap()
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_shell_and_its_screen_go_on_while_the_window_is_closed() {
     let home = Home::new("[]");
@@ -4629,7 +4707,6 @@ fn a_shell_and_its_screen_go_on_while_the_window_is_closed() {
     assert!(!is_running(&pid), "{pid} is running");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_terminal_closes_in_every_window_once_its_shell_is_over() {
     let home = Home::new("[]");
@@ -4649,7 +4726,7 @@ fn a_terminal_closes_in_every_window_once_its_shell_is_over() {
     assert!(home.window().registry.terminal(id).is_none());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // What it types is of `sh`; the Server does the same for any shell.
 #[test]
 fn a_flood_of_output_reaches_a_window_as_few_screens() {
     let home = Home::new("[]");
@@ -4670,7 +4747,7 @@ fn a_flood_of_output_reaches_a_window_as_few_screens() {
     assert_eq!(home.window().screen(id), window.screen(id));
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // What it types is of `sh`; the Server does the same for any shell.
 #[test]
 fn a_window_that_reads_nothing_does_not_multiply_the_screens_of_the_others() {
     let home = Home::new("[]");
@@ -4698,13 +4775,12 @@ fn a_window_that_reads_nothing_does_not_multiply_the_screens_of_the_others() {
     assert!(screens < 120, "{screens} screens in a second");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_window_scrolls_back_and_typing_returns_to_the_bottom() {
     let home = Home::new("[]");
     let mut window = home.window();
     let id = window.open_terminal(&home);
-    window.type_in(id, "seq 1 100\r");
+    window.type_in(id, in_shell("seq 1 100\r", "1..100\r"));
     window.until_screen(id, |screen| screen.lines().any(|line| line == "100"));
 
     window.client.send(Request::Scroll {
@@ -4738,7 +4814,6 @@ fn a_window_scrolls_back_and_typing_returns_to_the_bottom() {
     );
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn the_text_between_two_cells_is_copied_as_it_was_written() {
     let home = Home::new("[]");
@@ -4746,7 +4821,11 @@ fn the_text_between_two_cells_is_copied_as_it_was_written() {
     let id = window.open_terminal(&home);
     // A line that wraps once, then one of wide characters, then both scroll out of sight.
     let long = "x".repeat(100);
-    window.type_in(id, &format!("clear; echo {long}; echo 한글 끝; seq 1 40\r"));
+    let numbers = in_shell("seq 1 40", "1..40");
+    window.type_in(
+        id,
+        &format!("clear; echo {long}; echo '한글 끝'; {numbers}\r"),
+    );
     window.until_screen(id, |screen| screen.lines().any(|line| line == "40"));
     window.client.send(Request::Scroll {
         terminal: id,
@@ -4783,7 +4862,7 @@ fn the_text_between_two_cells_is_copied_as_it_was_written() {
     assert_eq!(copied, format!("{long}\n한글"));
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // What it types is of `sh`; the Server does the same for any shell.
 #[test]
 fn a_place_keeps_its_line_as_the_scrollback_drops_older_ones() {
     let home = Home::new("[]");
@@ -4821,7 +4900,7 @@ fn a_place_keeps_its_line_as_the_scrollback_drops_older_ones() {
     assert_eq!(copy(&mut window), "");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // What it types is of `sh`, and ConPTY keeps some of this to itself.
 #[test]
 fn a_window_learns_what_the_program_asked_of_its_cursor_mouse_and_paste() {
     let home = Home::new("[]");
@@ -5009,7 +5088,6 @@ fn a_closed_session_is_reopened_in_the_place_of_the_current_one() {
     assert_eq!(listed[0].title.as_deref(), Some("stay"));
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_resumed_conversation_takes_the_tab_of_the_current_session() {
     let home = Home::new(SESSIONS);
@@ -5032,7 +5110,6 @@ fn a_resumed_conversation_takes_the_tab_of_the_current_session() {
     assert_eq!(tabs_in_it(&home.window()), tabs);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_session() {
     let home = home_with_commands(COMMANDS);
@@ -5042,7 +5119,7 @@ fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_sessi
     // Added before the shell of another Space moves there, which would be the one to take.
     let space = window.space(&sub);
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "cd sub && claude session\r");
+    window.type_in(terminal, "cd sub; claude session\r");
     let session = window.opened_by_command();
     let acp = answered(&mut window, session, "session");
     window.close(session);
@@ -5179,7 +5256,6 @@ fn a_conversation_that_is_open_is_only_selected() {
     assert_eq!(window.sessions().count(), 2);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_window_closes_a_terminal_and_ends_its_shell() {
     let home = Home::new("[]");
@@ -5204,14 +5280,42 @@ fn a_window_closes_a_terminal_and_ends_its_shell() {
     assert!(!is_running(&pid), "{pid} is running");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(windows)] // Elsewhere it is the shell that ends its jobs, and not all shells do.
+#[test]
+fn closing_a_terminal_ends_what_runs_in_its_shell() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    window.type_in(
+        id,
+        "$p = Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru; echo pid=$($p.Id); \
+         ping -n 60 127.0.0.1\r",
+    );
+    let printed = |screen: &str| {
+        let line = screen.lines().find_map(|line| line.strip_prefix("pid="));
+        line.filter(|pid| pid.parse::<u32>().is_ok())
+            .map(str::to_owned)
+    };
+    window.until_screen(id, |screen| printed(screen).is_some());
+    let pid = printed(&window.screen(id)).unwrap();
+    assert!(is_running(&pid));
+
+    window.client.send(Request::CloseTerminal { terminal: id });
+
+    let gone = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        !is_running(&pid)
+    });
+    assert!(gone, "{pid} is still running");
+}
+
 #[test]
 fn closing_a_space_ends_its_terminals_and_sessions_and_no_others() {
     let home = Home::new("[]");
     let mut window = home.window();
     let terminal = window.open_terminal(&home);
     let session = window.open_session(&home);
-    let elsewhere = tempfile::tempdir_in("/tmp").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
     let space = window.space(elsewhere.path());
     window
         .client
@@ -5327,7 +5431,6 @@ fn tab_names(window: &Window) -> Vec<(SpaceId, Vec<String>)> {
         .collect()
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn two_spaces_of_a_directory_keep_their_tabs_and_order_over_a_restart() {
     let home = Home::new(r#"[{"reply": "yes"}]"#);
@@ -5435,7 +5538,6 @@ fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
     }
 }
 
-#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn conversations_stored_without_space_ids_stay_in_their_space_when_it_moves() {
     let home = Home::new("[]");
@@ -5445,7 +5547,7 @@ fn conversations_stored_without_space_ids_stay_in_their_space_when_it_moves() {
     let space = &window.registry.spaces()[0];
     let (id, build) = (space.id, space.terminals[0].id);
     window.until_prompt(build);
-    window.type_in(build, "mkdir sub && cd sub && echo moved\r");
+    window.type_in(build, "mkdir sub; cd sub; echo moved\r");
     while window.registry.space(id).unwrap().directory.file_name() != sub.file_name() {
         window.next();
     }
@@ -5502,7 +5604,7 @@ fn a_directory_is_added_as_the_oldest_open_space_that_is_in_it() {
     assert!(!spaces.contains(&added), "{added:?}");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // Windows does not go by `SHELL`.
 #[test]
 fn a_new_space_whose_shell_does_not_start_is_not_there_and_the_window_is_told_why() {
     let home = Home::new("[]");
@@ -5538,7 +5640,7 @@ impl Window {
     }
 }
 
-#[cfg(unix)] // Windows tells no directory of a shell yet.
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn a_space_is_named_after_where_its_first_tab_now_is_and_home_is_a_tilde() {
     let home = Home::new("[]");
@@ -5556,7 +5658,7 @@ fn a_space_is_named_after_where_its_first_tab_now_is_and_home_is_a_tilde() {
     window.until_names(&["~"]);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn a_space_keeps_its_name_while_another_tab_moves_and_takes_that_of_the_next_without_its_first() {
     let home = Home::new("[]");
@@ -5585,7 +5687,7 @@ fn a_space_keeps_its_name_while_another_tab_moves_and_takes_that_of_the_next_wit
     window.until_names(&["other"]);
 }
 
-#[cfg(unix)] // Windows tells no directory of a shell yet.
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn a_directory_is_added_as_the_space_that_is_now_there() {
     let home = Home::new("[]");
@@ -5614,7 +5716,6 @@ fn a_directory_added_twice_before_its_first_tab_is_one_space() {
     assert_ne!(window.space(home.0.path()), first);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_renamed_tab_has_its_name_in_every_window() {
     let home = Home::new("[]");
@@ -5656,7 +5757,6 @@ fn a_renamed_tab_has_its_name_in_every_window() {
     }
 }
 
-#[cfg(unix)]
 /// What the Agents of the commands play: each step is for a prompt that names what it replies.
 const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes."}]},
     "status",
@@ -5664,9 +5764,8 @@ const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes
     {"when": ["model", ["model"]]},
     {"when": ["session", ["session"]]}]"#;
 
-#[cfg(unix)]
 /// A HOME with the Agents that `claude` and `codex` open, programs of those names that say how
-/// they were run, and shell files that put those first on `PATH`.
+/// they were run, and on Unix shell files that put those first on `PATH`.
 fn home_with_commands(scenario: &str) -> Home {
     let home = Home::new(scenario);
     let agent = fake(&home.directory(), scenario);
@@ -5682,10 +5781,7 @@ fn home_with_commands(scenario: &str) -> Home {
     let own = home.0.path().join("own");
     std::fs::create_dir(&own).unwrap();
     for name in ["claude", "codex"] {
-        let program = own.join(name);
-        let script = format!("#!/bin/sh\nprintf 'own {name}'; printf ' [%s]' \"$@\"; echo\n");
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_own(&own, name);
     }
     let rc = "PS1='$ '\nexport PATH=\"$HOME/own:$PATH\"\n";
     for file in [".profile", ".bash_profile", ".zshrc"] {
@@ -5694,17 +5790,53 @@ fn home_with_commands(scenario: &str) -> Home {
     home
 }
 
+/// A program of `name` that prints `own <name> [<argument>]...`, and ends with 7 for `--fail`.
 #[cfg(unix)]
-/// The shells of this system that a user's files can be tested for.
+fn write_own(directory: &Path, name: &str) {
+    let program = directory.join(name);
+    let script = format!(
+        "#!/bin/sh\nprintf 'own {name}'; printf ' [%s]' \"$@\"; echo\n[ \"$1\" != --fail ] || exit 7\n"
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// As the one of Unix, a batch file as `npm` installs them. With `--wait` it runs `ping`, which
+/// Ctrl+C stops, and then ends with 5.
+#[cfg(windows)]
+fn write_own(directory: &Path, name: &str) {
+    let script = format!(
+        "@echo off\r\n\
+         if \"%~1\"==\"--wait\" goto wait\r\n\
+         set \"first=%~1\"\r\n\
+         set \"out=own {name}\"\r\n\
+         :next\r\n\
+         if [%1]==[] goto done\r\n\
+         set \"out=%out% [%~1]\"\r\n\
+         shift\r\n\
+         goto next\r\n\
+         :done\r\n\
+         echo %out%\r\n\
+         if \"%first%\"==\"--fail\" exit /b 7\r\n\
+         exit /b 0\r\n\
+         :wait\r\n\
+         echo waiting\r\n\
+         ping -n 60 127.0.0.1 >nul\r\n\
+         exit /b 5\r\n"
+    );
+    std::fs::write(directory.join(format!("{name}.cmd")), script).unwrap();
+}
+
+/// The shells of this system that a user's files can be tested for. Windows has PowerShell alone,
+/// whatever this says.
 fn shells() -> impl Iterator<Item = &'static str> {
-    ["/bin/sh", "/bin/bash", "/bin/zsh"]
-        .into_iter()
-        .filter(|shell| Path::new(shell).exists())
+    let all = ["/bin/sh", "/bin/bash", "/bin/zsh"];
+    let all = all.into_iter().filter(|shell| Path::new(shell).exists());
+    all.chain(cfg!(windows).then_some("powershell"))
 }
 
 impl Home {
-    #[cfg(unix)]
-    /// A window of a Server whose Terminals run `shell`.
+    /// A window of a Server whose Terminals run `shell`, where `SHELL` says which.
     fn window_running(&self, shell: &str) -> Window {
         let mut server = self.command(&["server"]);
         server.env("SHELL", shell).env_remove("ZDOTDIR");
@@ -5713,7 +5845,21 @@ impl Home {
 }
 
 impl Window {
-    #[cfg(unix)]
+    /// A new Terminal with the programs of `own` first on `PATH`, ahead of all but the commands
+    /// of ahi.
+    fn open_terminal_with_own(&mut self, home: &Home) -> TerminalId {
+        let terminal = self.open_terminal(home);
+        // The shell files of the HOME did so on Unix.
+        if cfg!(windows) {
+            let own = home.0.path().join("own");
+            let own = own.to_str().unwrap();
+            let typed = format!("$env:Path = '{own};' + $env:Path; echo ready\r");
+            self.type_in(terminal, &typed);
+            self.until_line(terminal, "ready");
+        }
+        terminal
+    }
+
     /// The Session that a command in a Terminal opens.
     fn opened_by_command(&mut self) -> SessionId {
         loop {
@@ -5735,7 +5881,18 @@ impl Window {
         }
     }
 
-    #[cfg(unix)]
+    /// The major version of the PowerShell of the Terminal, which is 5 without PowerShell 7.
+    fn powershell_version(&mut self, terminal: TerminalId) -> String {
+        let told = |screen: &str| {
+            let mut lines = screen.lines();
+            lines.find_map(|line| line.strip_prefix("major=").map(str::to_owned))
+        };
+        let asked = "echo \"major=$($PSVersionTable.PSVersion.Major)\"\r";
+        self.type_in(terminal, asked);
+        self.until_screen(terminal, |screen| told(screen).is_some());
+        told(&self.screen(terminal)).unwrap()
+    }
+
     /// Waits for a line that is `line`, then clears the screen.
     fn until_line(&mut self, terminal: TerminalId, line: &str) {
         self.until_screen(terminal, |screen| screen.lines().any(|l| l == line));
@@ -5744,7 +5901,6 @@ impl Window {
     }
 }
 
-#[cfg(unix)]
 /// The reply of the only turn of the Session, whose prompt is `prompt`.
 fn answered(window: &mut Window, session: SessionId, prompt: &str) -> String {
     window.until(session, |s| s.conversation.items().len() >= 2 && done(s));
@@ -5753,7 +5909,6 @@ fn answered(window: &mut Window, session: SessionId, prompt: &str) -> String {
     replied(&items[items.len() - 2..]).to_owned()
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_takes_the_tab_of_its_terminal_until_its_session_closes() {
     for shell in shells() {
@@ -5762,16 +5917,13 @@ fn a_command_takes_the_tab_of_its_terminal_until_its_session_closes() {
         let terminal = window.open_terminal(&home);
         window.type_in(
             terminal,
-            "mkdir sub && cd sub && claude cwd; echo back=$?\r",
+            &format!("mkdir sub; cd sub; claude cwd; echo back={}\r", status()),
         );
 
         let session = window.opened_by_command();
 
         let directory = home.0.path().join("sub");
-        assert_eq!(
-            answered(&mut window, session, "cwd"),
-            directory.to_str().unwrap()
-        );
+        assert_eq!(real(answered(&mut window, session, "cwd")), real(directory));
         assert_eq!(window.session(session).agent, "Claude Code");
         assert_eq!(window.registry.spaces().len(), 1);
         assert_eq!(window.tabs(), [Tab::Session(session)], "{shell}");
@@ -5789,7 +5941,6 @@ fn a_command_takes_the_tab_of_its_terminal_until_its_session_closes() {
     }
 }
 
-#[cfg(unix)]
 /// Types `command` in a new Terminal of `window`, and returns the Terminal and the Session that
 /// opens.
 fn typed(window: &mut Window, home: &Home, command: &str) -> (TerminalId, SessionId) {
@@ -5798,7 +5949,6 @@ fn typed(window: &mut Window, home: &Home, command: &str) -> (TerminalId, Sessio
     (terminal, window.opened_by_command())
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
     let home = home_with_commands(COMMANDS);
@@ -5824,7 +5974,6 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
     assert!(!window.session(session).picks);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn the_model_of_a_command_is_that_of_a_conversation_made_outside_that_it_resumes() {
     let home = home_with_commands(COMMANDS);
@@ -5841,7 +5990,6 @@ fn the_model_of_a_command_is_that_of_a_conversation_made_outside_that_it_resumes
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() {
     let home = home_with_commands(COMMANDS);
@@ -5882,7 +6030,6 @@ fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() 
     assert_eq!(window.session(session).agent, "Codex");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     let home = home_with_commands(COMMANDS);
@@ -5899,7 +6046,6 @@ fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn the_model_and_the_prompt_of_a_command_go_to_the_conversation_that_the_user_picks() {
     let home = home_with_commands(COMMANDS);
@@ -5925,21 +6071,24 @@ fn the_model_and_the_prompt_of_a_command_go_to_the_conversation_that_the_user_pi
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_says_why_it_cannot_continue_or_resume() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let terminal = window.open_terminal(&home);
 
-    window.type_in(terminal, "claude -c; echo status=$?\r");
+    let status = status();
+    window.type_in(terminal, &format!("claude -c; echo status={status}\r"));
     window.until_line(terminal, "status=1");
 
     window.type_in(terminal, "claude session\r");
     let session = window.opened_by_command();
     let acp = answered(&mut window, session, "session");
     let other = window.open_terminal(&home);
-    window.type_in(other, &format!("claude --resume {acp}; echo status=$?\r"));
+    window.type_in(
+        other,
+        &format!("claude --resume {acp}; echo status={status}\r"),
+    );
     window.until_screen(other, |screen| screen.contains("status=1"));
     assert_eq!(window.sessions().count(), 1);
 
@@ -5953,20 +6102,19 @@ fn a_command_says_why_it_cannot_continue_or_resume() {
     let last = window.opened_by_command();
     answered(&mut window, last, "session");
     let third = window.open_terminal(&home);
-    window.type_in(third, "claude -c; echo status=$?\r");
+    window.type_in(third, &format!("claude -c; echo status={status}\r"));
     window.until_screen(third, |screen| {
         screen.contains("already open") && screen.contains("status=1")
     });
     assert_eq!(window.sessions().count(), 1);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
     for shell in shells() {
         let home = home_with_commands(COMMANDS);
         let mut window = home.window_running(shell);
-        let terminal = window.open_terminal(&home);
+        let terminal = window.open_terminal_with_own(&home);
 
         for (command, printed) in [
             ("claude mcp list", "own claude [mcp] [list]"),
@@ -5980,44 +6128,135 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
             ("claude one two", "own claude [one] [two]"),
             ("claude -c -r x", "own claude [-c] [-r] [x]"),
             ("claude --model", "own claude [--model]"),
-            ("claude ''", "own claude []"),
             ("codex exec hi", "own codex [exec] [hi]"),
             ("codex resume --all", "own codex [resume] [--all]"),
             ("echo x | claude hi", "own claude [hi]"),
-            ("claude hi | cat", "own claude [hi]"),
+            (
+                in_shell("claude hi | cat", "claude hi | Write-Output"),
+                "own claude [hi]",
+            ),
+            (&format!("claude --fail; echo code={}", status()), "code=7"),
         ] {
             window.type_in(terminal, &format!("{command}\r"));
             window.until_line(terminal, printed);
+        }
+        // Windows PowerShell 5.1 drops an empty argument, so that its `claude ''` is `claude`.
+        if cfg!(windows) && window.powershell_version(terminal) == "5" {
+            window.type_in(terminal, "claude ''\r");
+            let session = window.opened_by_command();
+            window.close(session);
+        } else {
+            window.type_in(terminal, "claude ''\r");
+            window.until_line(terminal, "own claude []");
         }
         assert_eq!(window.sessions().count(), 0, "{shell}");
         home.stop();
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(windows)] // Only a batch file, as npm installs one on Windows, takes no newline.
+#[test]
+fn an_argument_with_a_newline_reaches_the_program_that_npm_installed() {
+    let home = home_with_commands(COMMANDS);
+    // The script that npm puts beside the batch file, which PowerShell runs outside ahi.
+    let script = r"$got = @($args | ForEach-Object { '[' + $_.Replace([string][char]10, '\n') + ']' })
+$piped = if ([Console]::IsInputRedirected) { [Console]::In.ReadToEnd().Trim() }
+Write-Output ('own claude ' + ($got -join ' ') + $piped)
+if ($args[0] -eq '--fail') { exit 7 }
+exit 0
+";
+    std::fs::write(home.0.path().join("own").join("claude.ps1"), script).unwrap();
+    let mut window = home.window();
+    let terminal = window.open_terminal_with_own(&home);
+
+    for (command, printed) in [
+        (
+            "claude --fail \"it's`n한글\"; echo code=$LASTEXITCODE",
+            ["own claude [--fail] [it's\\n한글]", "code=7"],
+        ),
+        (
+            "'piped' | claude -p \"a`nb\"; echo code=$LASTEXITCODE",
+            ["own claude [-p] [a\\nb]piped", "code=0"],
+        ),
+    ] {
+        window.type_in(terminal, &format!("{command}\r"));
+        window.until_screen(terminal, |screen| {
+            printed
+                .iter()
+                .all(|printed| screen.lines().any(|line| line == *printed))
+        });
+        window.type_in(terminal, "clear\r");
+        window.until_screen(terminal, |screen| !screen.contains("own claude"));
+    }
+    assert_eq!(window.sessions().count(), 0);
+}
+
+#[cfg(windows)] // Elsewhere the command becomes the program, with nothing between them.
+#[test]
+fn ctrl_c_reaches_the_program_of_the_user_and_not_the_command_that_runs_it() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window();
+    let terminal = window.open_terminal_with_own(&home);
+    window.type_in(terminal, "claude --wait\r");
+    window.until_screen(terminal, |screen| {
+        screen.lines().any(|line| line == "waiting")
+    });
+    thread::sleep(Duration::from_secs(1));
+
+    window.type_in(terminal, "\u{3}");
+
+    // `cmd`, which reads the batch file, asks whether to leave it.
+    window.until_screen(terminal, |screen| screen.contains("(Y/N)"));
+    window.type_in(terminal, "n\r");
+    window.until_screen(terminal, |screen| {
+        let after = screen.split_once("(Y/N)").map(|(_, after)| after);
+        after.is_some_and(|after| after.contains("PS "))
+    });
+    // Told by the command that waited for the program. On a line of its own, as Ctrl+C ends the
+    // rest of the one that it stops.
+    window.type_in(terminal, "echo code=$LASTEXITCODE\r");
+    window.until_screen(terminal, |screen| {
+        screen.lines().any(|line| line == "code=5")
+    });
+}
+
+#[test]
+fn the_commands_of_an_earlier_ahi_are_replaced_when_the_server_starts() {
+    let home = home_with_commands(COMMANDS);
+    // As an older `ahi-cli` left one.
+    let shim = home.directory().join("shim");
+    std::fs::create_dir(&shim).unwrap();
+    std::fs::write(shim.join(in_shell("claude", "claude.exe")), "of before").unwrap();
+    let mut window = home.window_running("/bin/sh");
+
+    let (_, session) = typed(&mut window, &home, "claude");
+
+    assert_eq!(window.session(session).agent, "Claude Code");
+}
+
 #[test]
 fn an_agent_that_config_toml_does_not_list_leaves_its_command_alone() {
     let home = home_with_commands(COMMANDS);
     // Only the Agent named `Fake`.
     home.play(COMMANDS);
     let mut window = home.window_running("/bin/sh");
-    let terminal = window.open_terminal(&home);
+    let terminal = window.open_terminal_with_own(&home);
 
     window.type_in(terminal, "claude hi\r");
 
     window.until_line(terminal, "own claude [hi]");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_command_that_is_ended_closes_its_session() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "claude &\r");
+    // PowerShell has no job of a program that a terminal is for, so Ctrl+C ends it there.
+    window.type_in(terminal, in_shell("claude &\r", "claude\r"));
     let session = window.opened_by_command();
 
-    window.type_in(terminal, "kill %1\r");
+    window.type_in(terminal, in_shell("kill %1\r", "\u{3}"));
     while window.registry.session(session).is_some() {
         window.next();
     }
@@ -6025,13 +6264,15 @@ fn a_command_that_is_ended_closes_its_session() {
     assert_eq!(window.tabs(), [Tab::Terminal(terminal)]);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_shell_that_ends_takes_the_session_of_its_terminal_with_it() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "echo pid=$$; claude\r");
+    window.type_in(
+        terminal,
+        in_shell("echo pid=$$; claude\r", "echo pid=$PID; claude\r"),
+    );
     let session = window.opened_by_command();
     window.until_screen(terminal, |screen| {
         screen.contains("\npid=") || screen.starts_with("pid=")
@@ -6039,10 +6280,13 @@ fn a_shell_that_ends_takes_the_session_of_its_terminal_with_it() {
     let screen = window.screen(terminal);
     let pid = screen.lines().find_map(|line| line.strip_prefix("pid="));
 
-    Command::new("kill")
-        .args(["-9", pid.unwrap()])
-        .status()
-        .unwrap();
+    let mut kill = Command::new(in_shell("kill", "taskkill"));
+    let force: &[&str] = if cfg!(windows) {
+        &["/F", "/PID"]
+    } else {
+        &["-9"]
+    };
+    kill.args(force).arg(pid.unwrap()).status().unwrap();
 
     while window.registry.terminal(terminal).is_some() || window.registry.session(session).is_some()
     {
@@ -6051,7 +6295,6 @@ fn a_shell_that_ends_takes_the_session_of_its_terminal_with_it() {
     assert_eq!(window.tabs(), []);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn closing_a_space_ends_a_session_of_a_command_and_the_shell_below_it() {
     let home = home_with_commands(COMMANDS);
@@ -6078,7 +6321,6 @@ fn closing_a_space_ends_a_session_of_a_command_and_the_shell_below_it() {
     assert!(!is_running(&pid), "{pid} is running");
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn resume_in_the_session_of_a_command_keeps_the_place_of_its_terminal() {
     let home = home_with_commands(COMMANDS);
@@ -6094,28 +6336,21 @@ fn resume_in_the_session_of_a_command_keeps_the_place_of_its_terminal() {
     window.until_line(terminal, "back");
 }
 
-#[cfg(unix)]
-/// The name and what `pwd -P` prints in each tab of the first Space, which are all Terminals.
-fn named_directories(window: &mut Window) -> Vec<(Option<String>, String)> {
+/// The name and the directory of the shell of each tab of the first Space, which are all Terminals.
+fn named_directories(window: &mut Window) -> Vec<(Option<String>, PathBuf)> {
     let tabs = window.tabs();
     tabs.into_iter()
         .map(|tab| {
             let Tab::Terminal(id) = tab else {
                 panic!("{tab:?} is no Terminal")
             };
-            window.type_in(id, "clear; echo \"at=$(pwd -P)\"\r");
-            let at = |screen: &str| {
-                let line = screen.lines().find_map(|line| line.strip_prefix("at="));
-                line.map(str::to_owned)
-            };
-            window.until_screen(id, |screen| at(screen).is_some());
+            let at = window.pwd(id);
             let name = window.registry.terminal(id).unwrap().name.clone();
-            (name, at(&window.screen(id)).unwrap())
+            (name, at)
         })
         .collect()
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_directories() {
     for killed in [false, true] {
@@ -6127,7 +6362,7 @@ fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_dire
         let mut window = home.window();
         let first = window.open_terminal(&home);
         let second = window.open_terminal(&home);
-        window.type_in(first, "mkdir sub && cd sub && echo moved\r");
+        window.type_in(first, "mkdir sub; cd sub; echo moved\r");
         window.until_line(first, "moved");
         window.client.send(Request::Rename {
             tab: Tab::Terminal(second),
@@ -6147,26 +6382,21 @@ fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_dire
 
         let mut window = home.window();
 
-        let root = home.0.path().canonicalize().unwrap();
-        let root = root.to_str().unwrap();
+        let root = real(home.0.path());
         assert_eq!(
             named_directories(&mut window),
-            [
-                (None, format!("{root}/sub")),
-                (Some("build".to_owned()), root.to_owned()),
-            ],
+            [(None, root.join("sub")), (Some("build".to_owned()), root),],
             "killed: {killed}"
         );
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_that_shell() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let first = window.open_terminal(&home);
-    window.type_in(first, "mkdir sub && cd sub && claude cwd\r");
+    window.type_in(first, "mkdir sub; cd sub; claude cwd\r");
     let session = window.opened_by_command();
     answered(&mut window, session, "cwd");
     window.client.send(Request::Seen { session });
@@ -6190,11 +6420,16 @@ fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_tha
     window.close(session);
 
     assert_eq!(window.tabs(), [Tab::Terminal(terminal), tabs[1]]);
-    window.type_in(terminal, "clear; basename \"$PWD\"\r");
+    window.type_in(
+        terminal,
+        in_shell(
+            "clear; basename \"$PWD\"\r",
+            "clear; Split-Path -Leaf $PWD\r",
+        ),
+    );
     window.until_screen(terminal, |screen| screen.lines().any(|line| line == "sub"));
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn what_was_stored_without_a_layout_still_loads() {
     let home = Home::new(r#"[{"reply": "yes"}]"#);
@@ -6212,7 +6447,6 @@ fn what_was_stored_without_a_layout_still_loads() {
 }
 
 impl Window {
-    #[cfg(unix)]
     /// Asks the Server to close, and returns whether an Agent or a program keeps it from doing so
     /// at once. `None` once it is closed.
     fn ask_close(&mut self, closing: Closing) -> Option<(bool, bool)> {
@@ -6236,7 +6470,6 @@ impl Window {
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
     for shell in shells() {
@@ -6246,17 +6479,29 @@ fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
         shell_pid(&mut window, idle);
         assert_eq!(window.ask_close(Closing::Terminal(idle)), None, "{shell}");
 
-        // In front, behind the prompt and stopped.
-        for typed in [
-            &["sleep 60\r"][..],
-            &["sleep 60 &\r"],
-            &["sleep 60\r", "\u{1a}"],
-        ] {
+        // In front, behind the prompt and stopped, which Windows has not.
+        let programs: &[&[&str]] = if cfg!(windows) {
+            &[
+                &["ping -n 60 127.0.0.1\r"],
+                &["Start-Process ping '-n 60 127.0.0.1' -NoNewWindow\r"],
+            ]
+        } else {
+            &[
+                &["sleep 60\r"],
+                &["sleep 60 &\r"],
+                &["sleep 60\r", "\u{1a}"],
+            ]
+        };
+        for &typed in programs {
             let terminal = window.open_terminal(&home);
             for text in typed {
                 window.type_in(terminal, text);
-                // Until the shell has done it.
-                thread::sleep(Duration::from_millis(500));
+                // Until the shell has done it, which `ping` says.
+                if cfg!(windows) {
+                    window.until_screen(terminal, |screen| screen.contains("TTL="));
+                } else {
+                    thread::sleep(Duration::from_millis(500));
+                }
             }
             let busy = Some((false, true));
             let space = window.space(home.0.path());
@@ -6272,7 +6517,6 @@ fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn closing_asks_first_while_an_agent_of_what_would_close_is_at_work() {
     let home = home_with_commands(
@@ -6350,22 +6594,23 @@ fn problem(window: &mut Window) -> String {
     }
 }
 
-#[cfg(unix)]
 /// Moves the shell of the Terminal to `directory`, which is made.
 fn cd(window: &mut Window, terminal: TerminalId, directory: &Path) {
     let directory = directory.display();
-    let command = format!("mkdir -p {directory} && cd {directory} && echo moved\r");
+    let command = if cfg!(windows) {
+        format!("mkdir -Force '{directory}'; cd '{directory}'; echo moved\r")
+    } else {
+        format!("mkdir -p {directory} && cd {directory} && echo moved\r")
+    };
     window.type_in(terminal, &command);
     window.until_line(terminal, "moved");
 }
 
 impl Window {
-    #[cfg(unix)]
     fn space_of_tab(&self, tab: Tab) -> SpaceId {
         self.registry.space_holding(tab).unwrap().id
     }
 
-    #[cfg(unix)]
     /// A new Terminal in the Space, opened with `from` in front.
     fn terminal_from(&mut self, space: SpaceId, from: Option<Tab>) -> TerminalId {
         self.client.send(Request::OpenTerminal { space, from });
@@ -6382,20 +6627,21 @@ impl Window {
         }
     }
 
-    #[cfg(unix)]
     /// Where the shell of the Terminal is, as it says.
     fn pwd(&mut self, terminal: TerminalId) -> PathBuf {
-        self.type_in(terminal, "clear; echo \"at=$(pwd -P)=\"\r");
+        let asked = in_shell("$(pwd -P)", "$((Get-Location).ProviderPath)");
+        self.type_in(terminal, &format!("clear; echo \"at={asked}=\"\r"));
         let found = |screen: &str| {
-            let line = screen.lines().find(|line| line.starts_with("at=/"))?;
-            Some(PathBuf::from(line.strip_prefix("at=")?.strip_suffix('=')?))
+            let line = screen
+                .lines()
+                .find(|line| line.starts_with("at=") && !line.contains('$'))?;
+            Some(line.strip_prefix("at=")?.strip_suffix('=')?.to_owned())
         };
         self.until_screen(terminal, |screen| found(screen).is_some());
-        found(&self.screen(terminal)).unwrap()
+        real(found(&self.screen(terminal)).unwrap())
     }
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn clear_opens_an_empty_session_with_the_same_settings_in_the_tab_of_the_current_one() {
     let home = home_with_defaults(
@@ -6512,23 +6758,22 @@ fn a_session_stays_open_when_no_new_one_can_be_opened() {
     assert!(window.registry.session(session).is_some());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_cleared_session_of_a_command_returns_to_its_shell() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let terminal = window.open_terminal(&home);
-    window.type_in(
-        terminal,
-        "mkdir sub && cd sub && claude session; echo back\r",
-    );
+    window.type_in(terminal, "mkdir sub; cd sub; claude session; echo back\r");
     let current = window.opened_by_command();
     answered(&mut window, current, "session");
 
     let cleared = clear_in_place(&mut window, current);
 
     assert_eq!(window.tabs(), [Tab::Session(cleared)]);
-    assert_eq!(window.session(cleared).directory, home.0.path().join("sub"));
+    assert_eq!(
+        real(&window.session(cleared).directory),
+        real(home.0.path().join("sub"))
+    );
     assert!(!window.screen(terminal).lines().any(|line| line == "back"));
     window.close(cleared);
     window.until_line(terminal, "back");
@@ -6566,7 +6811,6 @@ fn a_cleared_session_keeps_its_role() {
     );
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_new_tab_opens_where_the_shell_of_the_tab_in_front_is() {
     let home = Home::new("[]");
@@ -6583,7 +6827,6 @@ fn a_new_tab_opens_where_the_shell_of_the_tab_in_front_is() {
 }
 
 impl Window {
-    #[cfg(unix)]
     /// Where the Agent of a new Session of the Space works, opened with `from` in front.
     fn agent_directory_from(&mut self, space: SpaceId, from: Option<Tab>) -> PathBuf {
         self.client.send(Request::OpenSession {
@@ -6600,10 +6843,8 @@ impl Window {
     }
 }
 
-#[cfg(unix)]
 const CWD: &str = r#"[{"when": ["cwd", ["cwd"]]}]"#;
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_new_agent_works_where_the_tab_in_front_is_a_shell_or_a_session() {
     let home = Home::new(CWD);
@@ -6612,20 +6853,19 @@ fn a_new_agent_works_where_the_tab_in_front_is_a_shell_or_a_session() {
     let sub = home.0.path().join("sub");
     cd(&mut window, front, &sub);
     let space = window.space_of_tab(Tab::Terminal(front));
-    let sub = sub.canonicalize().unwrap();
+    let sub = real(sub);
 
     // From the shell, then from the Session that this opens.
     assert_eq!(
-        window.agent_directory_from(space, Some(Tab::Terminal(front))),
+        real(window.agent_directory_from(space, Some(Tab::Terminal(front)))),
         sub
     );
     let session = Tab::Session(window.registry.latest().unwrap());
-    assert_eq!(window.agent_directory_from(space, Some(session)), sub);
+    assert_eq!(real(window.agent_directory_from(space, Some(session))), sub);
     let new = window.terminal_from(space, Some(session));
     assert_eq!(window.pwd(new), sub);
 }
 
-#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn each_window_and_each_space_follows_the_tab_that_it_names() {
     let home = Home::new("[]");
@@ -6652,7 +6892,6 @@ fn each_window_and_each_space_follows_the_tab_that_it_names() {
     assert_eq!(window.pwd(there), two.canonicalize().unwrap());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_window_that_has_seen_no_tab_of_a_space_follows_the_one_that_choosing_it_shows() {
     let home = Home::new("[]");
@@ -6669,7 +6908,6 @@ fn a_window_that_has_seen_no_tab_of_a_space_follows_the_one_that_choosing_it_sho
     assert_eq!(window.pwd(new), two.canonicalize().unwrap());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_new_tab_opens_at_home_once_the_directory_of_the_tab_in_front_is_gone() {
     let home = Home::new(CWD);
@@ -6684,14 +6922,16 @@ fn a_new_tab_opens_at_home_once_the_directory_of_the_tab_in_front_is_gone() {
     let directory = window.agent_directory_from(space, from);
     let new = window.terminal_from(space, from);
 
-    assert_eq!(
-        directory.canonicalize().unwrap(),
-        home.0.path().canonicalize().unwrap()
-    );
-    assert_eq!(window.pwd(new), home.0.path().canonicalize().unwrap());
+    // That of the user, which Windows does not take from the test.
+    let at_home = match std::env::var_os("USERPROFILE") {
+        Some(profile) if cfg!(windows) => real(profile),
+        _ => real(home.0.path()),
+    };
+    assert_eq!(real(directory), at_home);
+    assert_eq!(window.pwd(new), at_home);
 }
 
-#[cfg(unix)] // Windows tells no directory of a shell yet.
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn a_restored_shell_whose_directory_is_gone_starts_at_home() {
     let home = Home::new("[]");
@@ -6712,7 +6952,6 @@ fn a_restored_shell_whose_directory_is_gone_starts_at_home() {
     assert_eq!(window.pwd(restored), home.0.path().canonicalize().unwrap());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
 #[test]
 fn a_new_tab_ignores_a_session_that_was_closed_after_it_was_in_front() {
     let home = Home::new(CWD);
@@ -6731,7 +6970,7 @@ fn a_new_tab_ignores_a_session_that_was_closed_after_it_was_in_front() {
     assert_eq!(window.pwd(new), two.canonicalize().unwrap());
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // PowerShell has no subshell.
 #[test]
 fn a_new_tab_from_a_covered_terminal_opens_where_its_session_works() {
     let home = home_with_commands(COMMANDS);
@@ -6749,7 +6988,7 @@ fn a_new_tab_from_a_covered_terminal_opens_where_its_session_works() {
     assert_eq!(window.pwd(new), sub);
 }
 
-#[cfg(unix)] // Windows has no Terminal yet.
+#[cfg(unix)] // PowerShell tells its directory at each prompt alone.
 #[test]
 fn a_new_tab_follows_a_shell_that_moved_without_printing() {
     let home = Home::new("[]");
