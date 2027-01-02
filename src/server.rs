@@ -1666,6 +1666,10 @@ impl Server {
         if !asking.conversation.turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
+        // Checked here too: `ahi-cli` may be of an earlier ahi than this Server.
+        if let Err(why) = question.drawable() {
+            return self.tell(client, Message::Refused(why));
+        }
         let session = asking.id;
         self.asked += 1;
         let id = self.asked;

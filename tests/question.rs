@@ -93,10 +93,7 @@ fn a_question_with_a_mockup_that_cannot_be_read_says_where_in_each() {
     let body = "```mockup\n{\"type\": \"text\",}\n```\n\n```mockup\n[]\n```";
     let written = json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]});
 
-    // Read from text, as `ahi-cli ask` does, so that serde_json could add a position of its own.
-    let why = serde_json::from_str::<Question>(&written.to_string())
-        .unwrap_err()
-        .to_string();
+    let why = parse(written).unwrap().drawable().unwrap_err();
 
     let (first, second) = why.split_once('\n').unwrap();
     assert!(first.starts_with("Mockup 1: "), "{why}");
@@ -110,9 +107,9 @@ fn a_question_with_a_mockup_that_cannot_be_read_says_where_in_each() {
 fn a_question_with_a_diagram_or_layers_that_cannot_be_drawn_is_refused() {
     let body = "```mermaid\nclassDiagram\n  class A\n```\n\n```layers\n{\"layers\": []}\n```";
 
-    let why = parse(json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]}))
-        .unwrap_err()
-        .to_string();
+    let written = json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]});
+
+    let why = parse(written).unwrap().drawable().unwrap_err();
 
     let (first, second) = why.split_once('\n').unwrap();
     assert!(first.starts_with("Diagram 1: "), "{why}");
@@ -126,5 +123,5 @@ fn a_question_with_a_mockup_that_can_be_read_is_accepted() {
     let question =
         parse(json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]}));
 
-    assert_eq!(question.unwrap().body, body);
+    assert_eq!(question.unwrap().drawable(), Ok(()));
 }

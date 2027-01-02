@@ -11,6 +11,7 @@ use crate::block::layers;
 use crate::config::{Config, no_home};
 use crate::language::{Language, tr};
 use crate::protocol::{Choices, Message, Request};
+use crate::question::Question;
 use crate::{config, mcp};
 
 /// The arguments that follow the name of a command.
@@ -425,8 +426,10 @@ fn asked(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     std::io::stdin()
         .read_to_string(&mut written)
         .map_err(|error| error.to_string())?;
-    let question =
-        serde_json::from_str(&written).map_err(|error| format!("{error}\n{}", usage()))?;
+    let usage = |why: String| format!("{why}\n{}", usage());
+    let question: Question =
+        serde_json::from_str(&written).map_err(|error| usage(error.to_string()))?;
+    question.drawable().map_err(usage)?;
     ask_server(Request::Ask { from, question })
 }
 

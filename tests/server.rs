@@ -3166,6 +3166,14 @@ fn ahi_ask_refuses_a_question_that_cannot_be_answered() {
     let broken =
         r#"{"body": "```mockup\n{\n```", "questions": [{"prompt": "Which?", "kind": "text"}]}"#;
     assert!(refused(home.asking(&key, broken)).contains("Mockup 1: "));
+    // The Server looks too, for an `ahi-cli` that does not.
+    window.client.send(Request::Ask {
+        from: key.clone(),
+        question: serde_json::from_str(broken).unwrap(),
+    });
+    assert_eq!(window.next(), Change::Nothing);
+    let why = window.registry.refused().unwrap_or_default();
+    assert!(why.starts_with("Mockup 1: "), "{why}");
 
     // What comes after them is the next that the window is told of.
     window.client.send(Request::Cancel { session });
