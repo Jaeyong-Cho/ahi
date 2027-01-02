@@ -2,7 +2,10 @@
 
 use std::fs;
 
-use ahi::config::{Agent, AgentIcon, Config, Hint, save_language, save_machines_open};
+use ahi::config::{
+    Agent, AgentIcon, Config, Hint, save_language, save_machines_open, save_thoughts,
+};
+use ahi::conversation::ThoughtLevel;
 use ahi::language::Language;
 
 #[test]
@@ -89,6 +92,42 @@ fn a_bad_machines_open_is_a_problem_and_closes_them() {
         panic!("{:?}", config.problems);
     };
     assert!(problem.contains("machines_open"), "{problem}");
+}
+
+#[test]
+fn a_thought_is_one_line_until_another_level_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    assert_eq!(Config::load(&file).thoughts, ThoughtLevel::Line);
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).thoughts, ThoughtLevel::Line);
+
+    for (level, written) in [
+        (ThoughtLevel::Hidden, "hidden"),
+        (ThoughtLevel::Full, "full"),
+        (ThoughtLevel::Line, "line"),
+    ] {
+        save_thoughts(&file, level).unwrap();
+
+        assert_eq!(Config::load(&file).thoughts, level);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("# mine\nlanguage = \"ko\"\nthoughts = \"{written}\"\n")
+        );
+    }
+}
+
+#[test]
+fn a_bad_level_of_thoughts_is_a_problem_and_shows_one_line() {
+    for value in ["\"all\"", "\"Full\"", "true"] {
+        let config = load(&format!("thoughts = {value}\n"));
+
+        assert_eq!(config.thoughts, ThoughtLevel::Line, "{value}");
+        let [problem] = &config.problems[..] else {
+            panic!("{value}: {:?}", config.problems);
+        };
+        assert!(problem.contains("thoughts"), "{problem}");
+    }
 }
 
 fn load(text: &str) -> Config {

@@ -2,12 +2,15 @@
 //! connection. Independent of GPUI.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use markdown::ParseOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::block::unreadable_mockups;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
+use crate::language::tr;
 use crate::question::{Answer, Question};
 
 /// How every prompt starts that ahi itself writes to have a Mockup corrected. By it a replayed
@@ -25,6 +28,11 @@ pub enum Item {
     Correction(String),
     /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
     Reply {
+        text: String,
+        ended: bool,
+    },
+    /// What the Agent showed of its reasoning, as Markdown. It grows until `ended`.
+    Thought {
         text: String,
         ended: bool,
     },
@@ -226,6 +234,9 @@ pub struct Conversation {
     working: bool,
     /// Whether what is open is the reading of its history, which is no turn.
     loading: bool,
+    /// When the open turn started, by the clock of this process.
+    #[serde(default, with = "time_since")]
+    turn_started: Option<Instant>,
     /// How the latest turn ended. `None` while one is open, and before the first.
     pub turn_end: Option<TurnEnd>,
     /// Whether the user has yet to see how its latest turn went.
@@ -233,6 +244,10 @@ pub struct Conversation {
     /// Whether the Agent has work that goes on with no turn open, and the Reply that follows it.
     #[serde(default)]
     background: bool,
+    /// How many times the items were cleared for a history to be read: an index from before the
+    /// last time names another item, or none.
+    #[serde(default)]
+    loads: u32,
 }
 
 impl Conversation {
@@ -251,10 +266,11 @@ impl Conversation {
         self.ended(TurnEnd::Cancelled);
         self.loading = false;
         self.working = false;
+        self.turn_started = None;
         self.background = false;
         self.applying = 0;
         for item in &mut self.items {
-            if let Item::Reply { ended, .. } = item {
+            if let Item::Reply { ended, .. } | Item::Thought { ended, .. } = item {
                 *ended = true;
             }
         }
@@ -267,20 +283,38 @@ impl Conversation {
         &self.items
     }
 
+    /// Changes when items that had an index are gone.
+    pub fn loads(&self) -> u32 {
+        self.loads
+    }
+
     /// Whether nothing has been said in it: none of it is there, or on its way.
     pub fn is_new(&self) -> bool {
         self.items.is_empty() && !self.working
     }
 
-    /// The last Reply of the latest turn, as far as it is written.
-    pub fn latest_reply(&self) -> Option<&str> {
+    /// The last Reply of the latest turn, as far as it is written. One that only Thoughts cut is
+    /// whole, its parts a blank line apart.
+    pub fn latest_reply(&self) -> Option<String> {
         let newest_first = self.items.iter().rev();
-        newest_first
+        let mut parts = Vec::new();
+        let mut cut = true;
+        for item in newest_first
             .take_while(|item| !matches!(item, Item::User(_)))
-            .find_map(|item| match item {
-                Item::Reply { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
+            .skip_while(|item| !matches!(item, Item::Reply { .. }))
+        {
+            match item {
+                Item::Reply { text, .. } if cut => {
+                    parts.push(text.as_str());
+                    cut = false;
+                }
+                Item::Thought { .. } => cut = true,
+                // Another Reply right before is one of its own, as one after background work is.
+                _ => break,
+            }
+        }
+        parts.reverse();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// The prompt that has the Agent correct the Mockups of its Replies to the latest prompt of
@@ -341,6 +375,11 @@ impl Conversation {
     /// Whether a prompt of its own has a turn open, which background work has not.
     pub fn turn_open(&self) -> bool {
         self.status().at_work()
+    }
+
+    /// How long the open turn has been going, if there is one.
+    pub fn turn_elapsed(&self) -> Option<Duration> {
+        self.turn_started.map(|started| started.elapsed())
     }
 
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
@@ -405,18 +444,19 @@ impl Conversation {
                 self.background = there;
                 // No end of a turn ends the Reply that followed the work.
                 if !there && !self.working {
-                    self.end_reply();
+                    self.end_writing();
                 }
             }
             // All of it is about to be replayed, whatever an earlier try left.
             Event::Loading => {
                 self.items.clear();
+                self.loads += 1;
                 self.working = true;
+                self.turn_started = None;
                 self.loading = true;
             }
             Event::Recalled(text) if text.starts_with(CORRECTION) => {
-                self.end_reply();
-                self.items.push(Item::Correction(text));
+                self.push(Item::Correction(text));
             }
             Event::Recalled(text) => match self.items.last_mut() {
                 // The blocks of one message.
@@ -424,10 +464,7 @@ impl Conversation {
                     sent.push('\n');
                     sent.push_str(&text);
                 }
-                _ => {
-                    self.end_reply();
-                    self.items.push(Item::User(text));
-                }
+                _ => self.push(Item::User(text)),
             },
             // What waits for the Agent that read it still does.
             Event::Loaded => {
@@ -439,17 +476,23 @@ impl Conversation {
             Event::Corrected(text) => self.start_turn(Item::Correction(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),
-                _ => self.items.push(Item::Reply {
+                _ => self.push(Item::Reply {
+                    text: chunk,
+                    ended: false,
+                }),
+            },
+            Event::ThoughtChunk(chunk) => match self.items.last_mut() {
+                Some(Item::Thought { text, ended: false }) => text.push_str(&chunk),
+                // Nothing but space is no Thought.
+                _ if chunk.trim().is_empty() => {}
+                _ => self.push(Item::Thought {
                     text: chunk,
                     ended: false,
                 }),
             },
             Event::ToolCalled(call) => match self.tool_call(&call.id) {
                 Some(known) => *known = call,
-                None => {
-                    self.end_reply();
-                    self.items.push(Item::ToolCall(call));
-                }
+                None => self.push(Item::ToolCall(call)),
             },
             Event::ToolCallUpdated(update) => {
                 if let Some(call) = self.tool_call(&update.id) {
@@ -480,8 +523,7 @@ impl Conversation {
                         asked.content.unwrap_or_default(),
                     ),
                 };
-                self.end_reply();
-                self.items.push(Item::Permission(Permission {
+                self.push(Item::Permission(Permission {
                     id: request.id,
                     title,
                     content,
@@ -501,8 +543,7 @@ impl Conversation {
                 }
             }
             Event::QuestionAsked { id, question } => {
-                self.end_reply();
-                self.items.push(Item::Question {
+                self.push(Item::Question {
                     id,
                     question,
                     outcome: None,
@@ -547,13 +588,13 @@ impl Conversation {
                     .iter()
                     .rfind(|item| !matches!(item, Item::Guidance(_)));
                 if last != Some(&error) {
-                    self.items.push(error);
+                    self.push(error);
                 }
             }
             Event::Needs(guidance) => {
                 let guidance = Item::Guidance(guidance);
                 if self.items.last() != Some(&guidance) {
-                    self.items.push(guidance);
+                    self.push(guidance);
                 }
             }
         }
@@ -561,9 +602,10 @@ impl Conversation {
 
     fn start_turn(&mut self, prompt: Item) {
         self.working = true;
+        self.turn_started = Some(Instant::now());
         self.unseen = true;
         self.turn_end = None;
-        self.items.push(prompt);
+        self.push(prompt);
     }
 
     /// Keeps how the open turn, if there is one, ends.
@@ -576,7 +618,8 @@ impl Conversation {
     /// Nothing waits for the user once the turn is over.
     fn end_turn(&mut self) {
         self.working = false;
-        self.end_reply();
+        self.turn_started = None;
+        self.end_writing();
         self.cancel_asks();
     }
 
@@ -605,8 +648,15 @@ impl Conversation {
         }
     }
 
-    fn end_reply(&mut self) {
-        if let Some(Item::Reply { ended, .. }) = self.items.last_mut() {
+    fn push(&mut self, item: Item) {
+        self.end_writing();
+        self.items.push(item);
+    }
+
+    /// Ends the Reply or the Thought that is still being written, which is the last item.
+    fn end_writing(&mut self) {
+        if let Some(Item::Reply { ended, .. } | Item::Thought { ended, .. }) = self.items.last_mut()
+        {
             *ended = true;
         }
     }
@@ -616,5 +666,81 @@ impl Conversation {
             Item::ToolCall(call) if call.id == id => Some(call),
             _ => None,
         })
+    }
+}
+
+/// How much of the Thoughts the user sees, in every Session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThoughtLevel {
+    Hidden,
+    /// One line, which a click opens.
+    #[default]
+    Line,
+    /// All of it, which a click folds.
+    Full,
+}
+
+impl ThoughtLevel {
+    /// As `config.toml` writes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Line => "line",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// What the one line of a Thought says: its first line with text, or while it is written its last
+/// one, without the marks of Markdown. "Thought" when no line has more than marks.
+pub fn thought_line(text: &str, ended: bool) -> String {
+    // A line at a time, so that a fence or a list that is not over cannot hide it.
+    let plain = |line: &str| {
+        let tree = markdown::to_mdast(line, &ParseOptions::gfm()).ok()?;
+        Some(tree.to_string().trim().to_owned()).filter(|plain| !plain.is_empty())
+    };
+    let mut lines = text.lines();
+    let line = if ended {
+        lines.find_map(plain)
+    } else {
+        lines.rev().find_map(plain)
+    };
+    line.unwrap_or_else(|| tr("Thought", "추론").into())
+}
+
+/// The time a turn has taken, in whole seconds: `5s`, `1m 05s`, `1h 02m`.
+pub fn elapsed_text(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        tr(
+            format!("{hours}h {minutes:02}m"),
+            format!("{hours}시간 {minutes}분"),
+        )
+    } else if minutes > 0 {
+        tr(
+            format!("{minutes}m {seconds:02}s"),
+            format!("{minutes}분 {seconds}초"),
+        )
+    } else {
+        tr(format!("{seconds}s"), format!("{seconds}초"))
+    }
+}
+
+/// An [`Instant`] as the milliseconds since it, so that each process reads it by its own clock: the
+/// clocks of the Server and of a window on another Machine need not agree.
+mod time_since {
+    use std::time::{Duration, Instant};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(at: &Option<Instant>, to: S) -> Result<S::Ok, S::Error> {
+        at.map(|at| at.elapsed().as_millis() as u64).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Instant>, D::Error> {
+        let since = Option::<u64>::deserialize(from)?;
+        Ok(since.and_then(|since| Instant::now().checked_sub(Duration::from_millis(since))))
     }
 }

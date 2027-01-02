@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use toml_edit::{DocumentMut, Item};
 
+use crate::conversation::ThoughtLevel;
 use crate::language::{Language, tr};
 use crate::machines::Machine;
 
@@ -129,6 +130,7 @@ impl Agent {
 pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
     pub language: Option<Language>,
+    pub thoughts: ThoughtLevel,
     /// The `name` of the machine that the window was last attached to. `None` is this computer.
     pub machine: Option<String>,
     /// Whether the window lists the machines under their heading.
@@ -153,6 +155,7 @@ impl Config {
     pub fn load(file: &Path) -> Config {
         let mut config = Config {
             language: None,
+            thoughts: ThoughtLevel::default(),
             machine: None,
             machines_open: false,
             machines: Vec::new(),
@@ -176,6 +179,12 @@ impl Config {
             match Language::deserialize(language) {
                 Ok(language) => config.language = Some(language),
                 Err(error) => config.problems.push(format!("language: {error}")),
+            }
+        }
+        if let Some(level) = values.get("thoughts") {
+            match ThoughtLevel::deserialize(level) {
+                Ok(level) => config.thoughts = level,
+                Err(error) => config.problems.push(format!("thoughts: {error}")),
             }
         }
         if let Some(machine) = values.get("machine").and_then(Value::as_array) {
@@ -235,6 +244,10 @@ impl Config {
 
 pub fn save_language(file: &Path, language: Language) -> io::Result<()> {
     save(file, "language", Some(language.code().into()))
+}
+
+pub fn save_thoughts(file: &Path, level: ThoughtLevel) -> io::Result<()> {
+    save(file, "thoughts", Some(level.code().into()))
 }
 
 /// Keeps the name of the machine that the window is attached to, `None` for this computer.

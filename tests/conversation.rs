@@ -9,7 +9,7 @@ use ahi::config::{Agent, Config, Hint};
 use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
 use ahi::conversation::{
     ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
-    ToolContent, ToolKind, ToolStatus, TurnEnd,
+    ToolContent, ToolKind, ToolStatus, TurnEnd, thought_line,
 };
 use ahi::guidance::{Guidance, Need};
 use common::fake;
@@ -93,6 +93,20 @@ fn reply(text: &str, ended: bool) -> Item {
 }
 
 #[test]
+fn the_line_of_a_thought_is_its_first_line_and_of_a_running_one_its_last() {
+    let text = "\n\n**Reading** the `config`\n\nThen the [store](store.rs).\n\n```\n";
+
+    assert_eq!(thought_line(text, true), "Reading the config");
+    assert_eq!(thought_line(text, false), "Then the store.");
+    assert_eq!(thought_line("## Plan", true), "Plan");
+    assert_eq!(thought_line("- first\n- second", false), "second");
+    for marks in ["```\n", "---", "> \n\n```"] {
+        assert_eq!(thought_line(marks, true), "Thought", "{marks:?}");
+        assert_eq!(thought_line(marks, false), "Thought", "{marks:?}");
+    }
+}
+
+#[test]
 fn a_conversation_whose_history_is_loading_is_not_new() {
     let mut conversation = Conversation::default();
     assert!(conversation.is_new());
@@ -119,6 +133,78 @@ fn the_reply_streams_and_the_turn_ends() {
     assert_eq!(
         session.conversation.items(),
         [user("hi"), reply("Hello", true)]
+    );
+}
+
+fn thought(text: &str, ended: bool) -> Item {
+    Item::Thought {
+        text: text.into(),
+        ended,
+    }
+}
+
+#[test]
+fn thought_chunks_make_one_thought_until_something_else_comes() {
+    let mut session = Session::start(
+        r#"[{"thought": "\n\n"}, {"thought": "Look"}, {"thought": "ing"}, {"thought": "\n\n"},
+            {"reply": "a"}, {"thought": "b"}, {"tool": {"toolCallId": "1", "title": "t"}},
+            {"thought": "c"}, {"wait": 200}, {"thought": "d"}]"#,
+    );
+
+    session.prompt("hi");
+
+    session.until(|c| c.items().last() == Some(&thought("c", false)));
+    session.until(|c| c.status() == Status::Done);
+    let items = session.conversation.items();
+    assert_eq!(
+        items[..4],
+        [
+            user("hi"),
+            thought("Looking\n\n", true),
+            reply("a", true),
+            thought("b", true),
+        ]
+    );
+    assert!(matches!(items[4], Item::ToolCall(_)));
+    assert_eq!(items[5..], [thought("cd", true)]);
+}
+
+#[test]
+fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.apply(Event::ReplyChunk("yes".into()));
+    conversation.apply(Event::ThoughtChunk("```mockup\nnot json\n```".into()));
+
+    assert_eq!(conversation.latest_reply().as_deref(), Some("yes"));
+    assert_eq!(conversation.correction_due(), None);
+
+    conversation.close();
+
+    assert_eq!(
+        conversation.items()[2],
+        thought("```mockup\nnot json\n```", true)
+    );
+}
+
+#[test]
+fn a_reply_that_only_thoughts_cut_is_one() {
+    let mut conversation = Conversation::default();
+    for event in [
+        Event::Prompted("hi".into()),
+        Event::ReplyChunk("before".into()),
+        Event::ToolCalled(call("1", "t", ToolKind::Read, ToolStatus::Completed)),
+        Event::ReplyChunk("first".into()),
+        Event::ThoughtChunk("hm".into()),
+        Event::ReplyChunk("second".into()),
+        Event::ThoughtChunk("done".into()),
+    ] {
+        conversation.apply(event);
+    }
+
+    assert_eq!(
+        conversation.latest_reply().as_deref(),
+        Some("first\n\nsecond")
     );
 }
 
@@ -881,7 +967,11 @@ fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
 
 /// What the Agent of this name replies to `step` about its session, new or resumed.
 fn given(named: &str, step: &str, resumed: bool) -> serde_json::Value {
-    let dir = tempfile::tempdir().unwrap();
+    given_in(tempfile::tempdir().unwrap(), named, step, resumed)
+}
+
+/// As [`given`], in this directory.
+fn given_in(dir: tempfile::TempDir, named: &str, step: &str, resumed: bool) -> serde_json::Value {
     let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "{step}"]"#);
     let agent = fake(dir.path(), &scenario);
     let mut session = if resumed {
@@ -919,7 +1009,8 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 
 #[test]
 fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
-    // Without a Unix socket it cannot, so it keeps them.
+    // Without a Unix socket it cannot, so it keeps them, and is only asked for summaries.
+    let summaries = serde_json::json!({"thinking-display": "summarized"});
     let meta = if cfg!(unix) {
         let messages = [
             "background_tasks_changed",
@@ -929,19 +1020,54 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
+            "extraArgs": summaries,
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
         }, "emitRawSDKMessages": messages}})
     } else {
-        serde_json::Value::Null
+        serde_json::json!({"claudeCode": {"options": {"extraArgs": summaries}}})
     };
     for resumed in [false, true] {
         let received = given("@agentclientprotocol/claude-agent-acp", "meta", resumed);
 
         assert_eq!(received, meta, "resumed: {resumed}");
     }
+}
+
+#[test]
+fn claude_code_shows_its_thinking_as_the_user_has_said() {
+    let asked = |file: &str, settings: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".claude").join(file), settings).unwrap();
+        let named = "@agentclientprotocol/claude-agent-acp";
+        let meta = given_in(dir, named, "meta", false);
+        meta["claudeCode"]["options"]["extraArgs"].clone()
+    };
+    let summaries = serde_json::json!({"thinking-display": "summarized"});
+
+    for file in ["settings.json", "settings.local.json"] {
+        for set in ["true", "false"] {
+            let settings = format!(r#"{{"showThinkingSummaries": {set}}}"#);
+            assert_eq!(
+                asked(file, &settings),
+                serde_json::Value::Null,
+                "{file} {set}"
+            );
+        }
+    }
+    let variable = r#"{"env": {"CLAUDE_CODE_THINKING_DISPLAY": "omitted"}}"#;
+    for file in ["settings.json", "settings.local.json"] {
+        assert_eq!(asked(file, variable), serde_json::Value::Null, "{file} env");
+    }
+    assert_eq!(
+        asked("settings.json", r#"{"env": {"OTHER": "1"}}"#),
+        summaries
+    );
+    assert_eq!(asked("settings.json", r#"{"model": "opus"}"#), summaries);
+    assert_eq!(asked("settings.json", "no JSON"), summaries);
 }
 
 #[test]
@@ -1124,4 +1250,47 @@ fn only_a_turn_ends_as_completed_failed_or_cancelled() {
     assert_eq!(conversation.turn_end, None);
     conversation.close();
     assert_eq!(conversation.turn_end, Some(TurnEnd::Cancelled));
+}
+
+#[test]
+fn only_an_open_turn_has_a_time() {
+    for end in [
+        Event::TurnEnded,
+        Event::TurnCancelled,
+        Event::Failed("gone".into()),
+    ] {
+        let mut conversation = Conversation::default();
+        assert_eq!(conversation.turn_elapsed(), None);
+
+        conversation.apply(Event::Prompted("hi".into()));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(conversation.turn_elapsed() >= Some(Duration::from_millis(20)));
+
+        conversation.apply(end);
+        assert_eq!(conversation.turn_elapsed(), None);
+    }
+}
+
+#[test]
+fn a_closed_turn_and_a_loading_history_have_no_time() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.close();
+    assert_eq!(conversation.turn_elapsed(), None);
+
+    conversation.apply(Event::Loading);
+    assert_eq!(conversation.turn_elapsed(), None);
+}
+
+#[test]
+fn a_copy_of_a_conversation_goes_on_from_the_time_of_its_turn() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    std::thread::sleep(Duration::from_millis(50));
+
+    let sent = serde_json::to_string(&conversation).unwrap();
+    let copy: Conversation = serde_json::from_str(&sent).unwrap();
+
+    assert!(copy.turn_elapsed() >= Some(Duration::from_millis(50)));
+    assert!(copy.turn_elapsed() < Some(Duration::from_secs(20)));
 }

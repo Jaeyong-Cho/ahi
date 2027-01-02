@@ -2,6 +2,7 @@
 //! what it says into [`Event`]s. Independent of GPUI.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -59,27 +60,81 @@ const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 /// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi-cli start`, which
 /// the user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also
 /// asks for the [`SdkMessage`]s that tell of work in the background. Not where it cannot run that
-/// command, and so has no Child Session.
-fn claude_code_meta(name: Option<&str>) -> Option<Meta> {
-    (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
-        let options = serde_json::json!({
-            "disallowedTools": ["Agent", "Workflow"],
-            "settings": {"autoMode": {"allow": ["$defaults",
-                "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
-                 this Session in ahi, which shows them every Child Session, to read and type into."
-            ]}},
-        });
+/// command, and so has no Child Session. Asks for summaries of its thinking everywhere, unless the
+/// user has said how that is shown.
+fn claude_code_meta(name: Option<&str>, directory: &Path) -> Option<Meta> {
+    if name != Some(CLAUDE_CODE) {
+        return None;
+    }
+    let mut claude_code = serde_json::Value::Null;
+    if cfg!(unix) {
         let messages = [
             "background_tasks_changed",
             "task_notification",
             "session_state_changed",
         ]
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
-        Meta::from_iter([(
-            "claudeCode".into(),
-            serde_json::json!({ "options": options, "emitRawSDKMessages": messages }),
-        )])
-    })
+        claude_code = serde_json::json!({
+            "options": {
+                "disallowedTools": ["Agent", "Workflow"],
+                "settings": {"autoMode": {"allow": ["$defaults",
+                    "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user \
+                     runs this Session in ahi, which shows them every Child Session, to read and \
+                     type into."
+                ]}},
+            },
+            "emitRawSDKMessages": messages,
+        });
+    }
+    if asks_for_summaries(
+        std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").as_deref(),
+        &claude_settings(directory),
+    ) {
+        claude_code["options"]["extraArgs"] = serde_json::json!({"thinking-display": "summarized"});
+    }
+    (!claude_code.is_null()).then(|| Meta::from_iter([("claudeCode".into(), claude_code)]))
+}
+
+/// The flag wins over what the user can say: the variable `CLAUDE_CODE_THINKING_DISPLAY`, of which
+/// `display` is the value, and in one of the `settings` files `showThinkingSummaries` or that
+/// variable in `env`. Thinking that the user turned off stays off with it.
+fn asks_for_summaries(display: Option<&OsStr>, settings: &[PathBuf]) -> bool {
+    let says = |file: &PathBuf| {
+        std::fs::read(file)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+            .is_some_and(|settings| {
+                settings.get("showThinkingSummaries").is_some()
+                    || settings["env"]
+                        .get("CLAUDE_CODE_THINKING_DISPLAY")
+                        .is_some()
+            })
+    };
+    display.is_none() && !settings.iter().any(says)
+}
+
+/// The settings files that Claude Code reads for a session in `directory`, as far as they are
+/// files of this computer.
+fn claude_settings(directory: &Path) -> Vec<PathBuf> {
+    let of_user = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join(".claude")));
+    let managed = if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    };
+    of_user
+        .map(|of_user| of_user.join("settings.json"))
+        .into_iter()
+        .chain([
+            directory.join(".claude/settings.json"),
+            directory.join(".claude/settings.local.json"),
+            Path::new(managed).join("managed-settings.json"),
+        ])
+        .collect()
 }
 
 /// A message of Claude's SDK, which `claude-agent-acp` passes on for a client that asks.
@@ -215,6 +270,7 @@ pub enum Event {
     /// A prompt that has the Agent correct a Mockup is on its way. From the Server.
     Corrected(String),
     ReplyChunk(String),
+    ThoughtChunk(String),
     ToolCalled(ToolCall),
     ToolCallUpdated(ToolCallUpdate),
     /// The commands the Agent has now, in place of any it had.
@@ -1238,6 +1294,10 @@ async fn run(
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
                             _ => None,
                         },
+                        SessionUpdate::AgentThoughtChunk(chunk) => match chunk.content {
+                            ContentBlock::Text(text) => Some(Event::ThoughtChunk(text.text)),
+                            _ => None,
+                        },
                         SessionUpdate::AvailableCommandsUpdate(update) => {
                             let mut commands: Vec<Command> = update
                                 .available_commands
@@ -1341,7 +1401,7 @@ async fn run(
             let system_prompt = (session_capabilities.system_prompt.is_some()
                 && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let meta = claude_code_meta(name);
+            let meta = claude_code_meta(name, &directory);
             background.lock().codex = name == Some(CODEX);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
             let (session, wanted, choices, role) = match startup {

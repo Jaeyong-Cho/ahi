@@ -4172,7 +4172,7 @@ fn a_reopened_child_has_a_tab_of_its_own_and_keeps_it() {
         s.conversation.items().len() == before + 2 && done(s)
     });
     let conversation = window.session(child).conversation.latest_reply();
-    let acp = conversation.unwrap().to_owned();
+    let acp = conversation.unwrap();
     window.client.send(Request::Close { session: child });
     while window.registry.session(child).is_some() {
         window.next();
@@ -4204,14 +4204,24 @@ fn a_conversation_made_outside_is_opened_with_its_history() {
     let mut window = home.window();
     let current = window.open_session(&home);
     home.play(
-        r#"[{"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}, {"said": "Thanks"}]},
+        r#"[{"load_session": [{"said": "Fix it"}, {"thought": "Where?"}, {"reply": "Fixed."},
+            {"said": "Thanks"}]},
             {"when": ["session", ["session"]]}]"#,
     );
 
     let resumed = resume_in_place(&mut window, current, "outside-1");
     window.until(resumed, |s| s.conversation.status() == Status::Idle);
 
-    let history = [user("Fix it"), reply("Fixed.", true), user("Thanks")];
+    let thought = Item::Thought {
+        text: "Where?".into(),
+        ended: true,
+    };
+    let history = [
+        user("Fix it"),
+        thought,
+        reply("Fixed.", true),
+        user("Thanks"),
+    ];
     assert_eq!(window.items(resumed), history);
     assert!(window.registry.session(current).is_none());
     assert_eq!(replied(&turn(&mut window, resumed, "session")), "outside-1");
@@ -4219,8 +4229,8 @@ fn a_conversation_made_outside_is_opened_with_its_history() {
     home.stop();
     let window = home.window();
     let resumed = window.registry.latest().unwrap();
-    assert_eq!(window.items(resumed).len(), 5);
-    assert_eq!(window.items(resumed)[..3], history);
+    assert_eq!(window.items(resumed).len(), 6);
+    assert_eq!(window.items(resumed)[..4], history);
 }
 
 #[test]
@@ -5986,4 +5996,20 @@ fn a_correction_in_a_replayed_history_is_not_what_the_user_said() {
         reply("Fixed.", true),
     ];
     assert_eq!(window.items(resumed), history);
+}
+
+#[test]
+fn a_window_that_connects_during_a_turn_goes_on_from_its_time() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 20000}]"#);
+    let mut first = home.window();
+    let id = first.open_session(&home);
+    first.prompt(id, "hi");
+    first.until(id, |s| s.conversation.items().len() == 2);
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let late = home.window();
+
+    let elapsed = late.session(id).conversation.turn_elapsed();
+    assert!(elapsed >= Some(Duration::from_millis(1100)), "{elapsed:?}");
+    assert!(elapsed < Some(Duration::from_secs(20)), "{elapsed:?}");
 }

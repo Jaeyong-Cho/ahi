@@ -1565,7 +1565,6 @@ impl Server {
             // What an earlier turn came to is not what is waited for.
             let earlier = self.reopening(id);
             let reply = session.conversation.latest_reply().filter(|_| !earlier);
-            let reply = reply.map(str::to_owned);
             let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
             let (outcome, error) = match end {
                 Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
