@@ -1,5 +1,5 @@
 //! The Queued Prompts of a Session, listed above the composer's box, each with a button to edit it
-//! and one to delete it.
+//! and one to delete it. Held ones are headed by their count and a button that sends them on.
 
 use ahi::language::tr;
 use ahi::protocol::Request;
@@ -58,21 +58,59 @@ pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement
                 false,
             ))
     });
+    let count = queue.prompts.len();
+    let heading = queue.held.then(|| {
+        let text = tr(
+            format!(
+                "{count} queued prompt{} held",
+                if count == 1 { "" } else { "s" }
+            ),
+            format!("보류된 프롬프트 {count}개"),
+        );
+        let label = tr("Send queued", "이어서 보내기");
+        h_flex()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(cx.theme().foreground)
+                    .child(text),
+            )
+            .child(
+                Button::new("send-queued")
+                    .primary()
+                    .xsmall()
+                    .label(label)
+                    .accessibility_label(label)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.send_request(|session| Request::SendQueued { session });
+                        // The button took the focus.
+                        this.focus(window, cx);
+                    })),
+            )
+    });
     (!queue.prompts.is_empty()).then(|| {
         v_flex()
-            .id("queue")
             .mx_4()
             .mb_2()
             .px_2()
             .py_1()
             .gap_1()
-            .max_h(px(160.))
-            .overflow_y_scroll()
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .children(rows)
+            .children(heading)
+            // The heading stays while the list scrolls.
+            .child(
+                v_flex()
+                    .id("queue")
+                    .gap_1()
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
     })
 }
