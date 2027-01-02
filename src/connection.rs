@@ -1046,7 +1046,7 @@ pub struct Listed {
 /// that cannot list its sessions, or cannot load them again.
 pub fn list(agent: &Agent, directory: &Path) -> Receiver<Result<Vec<Listed>, String>> {
     let (answer, answered) = channel::bounded(1);
-    let mut process = AcpAgentConfig::new(&agent.command).args(agent.args.clone());
+    let mut process = process_of(agent);
     if let Some(path) = path_with_cli() {
         process = process.env("PATH", path);
     }
@@ -1095,6 +1095,18 @@ pub fn list(agent: &Agent, directory: &Path) -> Receiver<Result<Vec<Listed>, Str
     answered
 }
 
+/// The process to start for `agent`. On Windows it is an `ahi-cli` that runs the Agent in a job of
+/// its own: killing it, which is how an Agent ends there, ends all that the Agent started.
+fn process_of(agent: &Agent) -> AcpAgentConfig {
+    // Not beside a test of a Connection alone, which has no `ahi-cli`.
+    #[cfg(windows)]
+    if let Some(cli) = cli::program().ok().filter(|cli| cli.is_file()) {
+        let job = [cli::JOB.to_owned(), agent.command.clone()];
+        return AcpAgentConfig::new(cli).args(job.into_iter().chain(agent.args.clone()));
+    }
+    AcpAgentConfig::new(&agent.command).args(agent.args.clone())
+}
+
 fn spawn(
     agent: &Agent,
     directory: &Path,
@@ -1106,10 +1118,8 @@ fn spawn(
     let (cancels, cancelled) = channel::unbounded();
     let stale_cancels = cancelled.clone();
     let (stop, stopped) = channel::bounded::<()>(1);
-    let mut process = AcpAgentConfig::new(&agent.command)
-        .args(agent.args.clone())
-        // So that what the Agent runs in its shell knows its Session.
-        .env(mcp::SESSION, id);
+    // So that what the Agent runs in its shell knows its Session.
+    let mut process = process_of(agent).env(mcp::SESSION, id);
     if let Some(path) = path_with_cli() {
         process = process.env("PATH", path);
     }

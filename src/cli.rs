@@ -14,6 +14,10 @@ use crate::protocol::{Choices, Message, Request};
 use crate::question::Question;
 use crate::{config, mcp};
 
+/// The command that runs an Agent in a job of its own.
+#[cfg(windows)]
+pub(crate) const JOB: &str = "job";
+
 /// The arguments that follow the name of a command.
 pub type Args = std::vec::IntoIter<OsString>;
 
@@ -106,6 +110,13 @@ const COMMANDS: &[Subcommand] = &[
         usage: "ahi-cli shim <program> [<argument>...]",
         about: None,
         run: |_, args| crate::shim::run(args),
+    },
+    #[cfg(windows)]
+    Subcommand {
+        name: JOB,
+        usage: "ahi-cli job <program> [<argument>...]",
+        about: None,
+        run: |_, args| crate::server::run_in_job(args),
     },
 ];
 

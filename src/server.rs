@@ -166,6 +166,24 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     fs::remove_file(socket)
 }
 
+/// `ahi-cli job <program> [<argument>...]`, which an Agent runs as: the program and all that it
+/// starts are in a job of their own, within that of the Server, which ends with this process.
+#[cfg(windows)]
+pub(crate) fn run_in_job(mut args: crate::cli::Args) -> std::process::ExitCode {
+    let Some(program) = args.next() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let status =
+        end_what_it_starts_with_it().and_then(|()| Command::new(&program).args(args).status());
+    match status {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("{}: {error}", program.display());
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// Puts this process in a job that ends all that is in it once this process is over: what an Agent
 /// starts would stay, as Windows ends no process group. A Server that one of them starts may leave.
 #[cfg(windows)]

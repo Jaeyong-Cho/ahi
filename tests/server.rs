@@ -655,6 +655,27 @@ fn stopping_the_server_ends_what_its_agents_started() {
     assert!(gone, "{pid} is still running");
 }
 
+#[test]
+fn closing_a_session_ends_what_its_agent_started() {
+    let home = Home::new(r#"["spawn", {"wait": 60000}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    let Item::Reply { text: pid, .. } = window.items(id)[1].clone() else {
+        panic!("{:?}", window.items(id))
+    };
+    assert!(is_running(&pid));
+
+    window.close(id);
+
+    let gone = (0..500).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !is_running(&pid)
+    });
+    assert!(gone, "{pid} is still running");
+}
+
 /// As a window that started it and is gone, and as whoever reads what a command prints: the Server
 /// is to hold neither.
 #[test]
