@@ -81,9 +81,23 @@ a shorter one. After `done` or `timeout`, wait again for those still working. `o
 the turn completed, failed (with `error`) or was cancelled. Without ids, a closed child is told once.
 ";
 
+/// As [`COMMANDS`], for the other shell that an Agent has on Windows. Windows PowerShell pipes
+/// text as ASCII unless it is told otherwise.
+const POWERSHELL: &str = if cfg!(windows) {
+    "
+PowerShell has no heredoc. There, give `ahi-cli ask` its JSON like this:
+$OutputEncoding = [Text.UTF8Encoding]::new()
+@'
+<JSON>
+'@ | ahi-cli ask
+"
+} else {
+    ""
+};
+
 /// How the user's reply is drawn and what ahi lets an Agent run, as the server says it.
 pub fn instructions() -> String {
-    format!("{BLOCKS}{COMMANDS}")
+    format!("{BLOCKS}{COMMANDS}{POWERSHELL}")
 }
 
 struct Server;
