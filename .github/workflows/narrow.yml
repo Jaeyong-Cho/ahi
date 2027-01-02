@@ -25,6 +25,7 @@ jobs:
           $text = -join [char[]](0xD55C, 0xAE00)
           "7 default $($OutputEncoding.WebName), console input $([Console]::InputEncoding.WebName)"
           $text | python -c "import sys; print(sys.stdin.buffer.read().hex())"
+      - run: cargo build --release --locked --example fake_agent
       - run: cargo test --release --locked --no-fail-fast --test server --test mcp -- --nocapture closing_asks outlives_the_server killed_server korean_reaches byte_order the_instructions
       - if: always()
         run: cargo test --release --locked --test server -- --ignored --nocapture an_agent_installed
