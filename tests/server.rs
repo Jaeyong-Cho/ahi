@@ -5789,11 +5789,18 @@ fn a_new_tab_follows_a_shell_that_moved_without_printing() {
 /// A Reply whose only Mockup is not JSON, as a step of a scenario.
 const BROKEN: &str = r#"{"reply": "```mockup\n{\n```\n"}"#;
 
-/// What the Agent is asked when the Mockups of `errors` cannot be read.
+/// A Reply whose only diagram is of a kind that ahi does not draw, as a step of a scenario.
+const UNDRAWN: &str = r#"{"reply": "```mermaid\nclassDiagram\n  class A\n```\n"}"#;
+
+/// The error of the diagram of [`UNDRAWN`].
+const NO_CLASS: &str = "Diagram 1: Unsupported diagram type: classDiagram; only flowcharts, \
+                        sequence diagrams, state diagrams, ER diagrams, pie charts and XY charts are drawn";
+
+/// What the Agent is asked when the Blocks of `errors` cannot be drawn.
 fn correction(errors: &[&str]) -> String {
     format!(
-        "[ahi mockup correction]\nahi could not read a Mockup that you wrote. Write each one \
-         below again, corrected, in a `mockup` block.\n\n- {}",
+        "[ahi block correction]\nahi could not draw a Block that you wrote. Write each one below \
+         again, corrected, in a block of its own kind.\n\n- {}",
         errors.join("\n- ")
     )
 }
@@ -5850,12 +5857,12 @@ fn two_windows_see_one_correction_and_a_session_at_work_until_it_is_made() {
 }
 
 #[test]
-fn one_correction_lists_every_mockup_of_the_turn_that_cannot_be_read() {
+fn one_correction_lists_every_block_of_the_turn_that_cannot_be_drawn() {
     let home = Home::new(
         r#"[{"when": ["go", [
-            {"reply": "```mockup\n{}\n```\n\n```mockup\n[]\n```\n"},
+            {"reply": "```mockup\n{}\n```\n\n```mermaid\nflowchart TD\n  A-->B\n```\n\n```mockup\n[]\n```\n"},
             {"tool": {"toolCallId": "1", "title": "ls", "status": "completed"}},
-            {"reply": "```mockup\n{\n```\n"}
+            {"reply": "```mermaid\nclassDiagram\n  class A\n```\n\n```layers\n{\"layers\": []}\n```\n"}
         ]]}]"#,
     );
     let mut window = home.window();
@@ -5866,18 +5873,20 @@ fn one_correction_lists_every_mockup_of_the_turn_that_cannot_be_read() {
 
     let errors = [
         "Mockup 2: The top level is not an object (line 1 column 1)",
-        "Mockup 3: EOF while parsing an object at line 1 column 1",
+        "Diagram 2: Unsupported diagram type: classDiagram; only flowcharts, sequence diagrams, \
+         state diagrams, ER diagrams, pie charts and XY charts are drawn",
+        "Layers 1: `layers` is empty",
     ];
     assert_eq!(window.items(id)[4], Item::Correction(correction(&errors)));
 }
 
 #[test]
-fn a_mockup_that_still_cannot_be_read_is_not_sent_back_again() {
-    let home = Home::new(&format!("[{BROKEN}]"));
+fn a_diagram_that_still_cannot_be_drawn_is_not_sent_back_again() {
+    let home = Home::new(&format!("[{UNDRAWN}]"));
     let mut window = home.window();
     let id = window.open_session(&home);
-    let broken = reply("```mockup\n{\n```\n", true);
-    let sent = Item::Correction(correction(&[UNCLOSED]));
+    let undrawn = reply("```mermaid\nclassDiagram\n  class A\n```\n", true);
+    let sent = Item::Correction(correction(&[NO_CLASS]));
 
     window.prompt(id, "go");
     window.until(id, |s| s.conversation.items().len() == 4 && done(s));
@@ -5887,13 +5896,13 @@ fn a_mockup_that_still_cannot_be_read_is_not_sent_back_again() {
 
     let expected = [
         user("go"),
-        broken.clone(),
+        undrawn.clone(),
         sent.clone(),
-        broken.clone(),
+        undrawn.clone(),
         user("more"),
-        broken.clone(),
+        undrawn.clone(),
         sent,
-        broken,
+        undrawn,
     ];
     assert_eq!(window.items(id), expected);
 }
@@ -5901,7 +5910,7 @@ fn a_mockup_that_still_cannot_be_read_is_not_sent_back_again() {
 #[test]
 fn a_cancelled_turn_gets_no_correction() {
     let home = Home::new(&format!(
-        r#"[{{"when": ["go", [{BROKEN}, {{"wait": 60000}}]]}}]"#
+        r#"[{{"when": ["go", [{UNDRAWN}, {{"wait": 60000}}]]}}]"#
     ));
     let mut window = home.window();
     let id = window.open_session(&home);
@@ -5922,7 +5931,7 @@ fn a_cancelled_turn_gets_no_correction() {
 #[test]
 fn a_letter_that_waits_takes_the_place_of_the_correction() {
     let home = Home::new(&format!(
-        r#"[{START}, {{"when": ["break", [{BROKEN}, {{"wait": 1000}}]]}}]"#
+        r#"[{START}, {{"when": ["break", [{UNDRAWN}, {{"wait": 1000}}]]}}]"#
     ));
     let mut window = home.window();
     let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);

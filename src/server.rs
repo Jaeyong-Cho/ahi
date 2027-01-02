@@ -1736,7 +1736,7 @@ impl Server {
         true
     }
 
-    /// Has the Agent of `id`, whose turn just ended, correct the Mockups that cannot be read, once
+    /// Has the Agent of `id`, whose turn just ended, correct the Blocks that cannot be drawn, once
     /// for each prompt of the user.
     fn correct(&mut self, id: SessionId) {
         let Some(session) = self.registry.session(id) else {

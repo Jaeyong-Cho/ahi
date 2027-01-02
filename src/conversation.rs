@@ -7,15 +7,17 @@ use std::time::{Duration, Instant};
 use markdown::ParseOptions;
 use serde::{Deserialize, Serialize};
 
-use crate::block::unreadable_mockups;
+use crate::block::unreadable_blocks;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 use crate::language::tr;
 use crate::question::{Answer, Question};
 
-/// How every prompt starts that ahi itself writes to have a Mockup corrected. By it a replayed
+/// How every prompt starts that ahi itself writes to have a Block corrected. By it a replayed
 /// history tells that one from what the user sent.
-const CORRECTION: &str = "[ahi mockup correction]";
+const CORRECTION: &str = "[ahi block correction]";
+/// As an earlier ahi wrote it, which a replayed history may hold.
+const MOCKUP_CORRECTION: &str = "[ahi mockup correction]";
 
 /// As stored, one on a line of a transcript: a kind that a version does not know is left out of
 /// what it reads.
@@ -24,7 +26,7 @@ const CORRECTION: &str = "[ahi mockup correction]";
 pub enum Item {
     /// What the user sent.
     User(String),
-    /// What ahi sent to have the Agent correct a Mockup that cannot be read.
+    /// What ahi sent to have the Agent correct a Block that cannot be drawn.
     Correction(String),
     /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
     Reply {
@@ -317,8 +319,8 @@ impl Conversation {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
-    /// The prompt that has the Agent correct the Mockups of its Replies to the latest prompt of
-    /// the user that cannot be read. `None` when all can be, or once it was asked to.
+    /// The prompt that has the Agent correct the Blocks of its Replies to the latest prompt of
+    /// the user that cannot be drawn. `None` when all can be, or once it was asked to.
     pub fn correction_due(&self) -> Option<String> {
         let mut turns = self.items.rsplit(|item| matches!(item, Item::User(_)));
         let since_user = turns.next()?;
@@ -328,14 +330,14 @@ impl Conversation {
         {
             return None;
         }
-        let errors = unreadable_mockups(since_user.iter().filter_map(|item| match item {
+        let errors = unreadable_blocks(since_user.iter().filter_map(|item| match item {
             Item::Reply { text, .. } => Some(text.as_str()),
             _ => None,
         }));
         (!errors.is_empty()).then(|| {
             format!(
-                "{CORRECTION}\nahi could not read a Mockup that you wrote. Write each one below \
-                 again, corrected, in a `mockup` block.\n\n- {}",
+                "{CORRECTION}\nahi could not draw a Block that you wrote. Write each one below \
+                 again, corrected, in a block of its own kind.\n\n- {}",
                 errors.join("\n- ")
             )
         })
@@ -455,7 +457,11 @@ impl Conversation {
                 self.turn_started = None;
                 self.loading = true;
             }
-            Event::Recalled(text) if text.starts_with(CORRECTION) => {
+            Event::Recalled(text)
+                if [CORRECTION, MOCKUP_CORRECTION]
+                    .iter()
+                    .any(|marker| text.starts_with(marker)) =>
+            {
                 self.push(Item::Correction(text));
             }
             Event::Recalled(text) => match self.items.last_mut() {

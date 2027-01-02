@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ahi::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
 use ahi::block::layers::{self, Item as Chip, Layer, Layers};
 use ahi::block::mockup::{self, Button, Item, Mockup, Node as Part, Tab, Tone};
-use ahi::block::{Block, blocks, unreadable_mockups};
+use ahi::block::{Block, blocks, unreadable_blocks};
 
 /// Every character is a fixed share of the size wide, Hangul twice that of the rest.
 fn measure() -> Measure {
@@ -1107,17 +1107,21 @@ fn json_that_cannot_be_read_says_where() {
 }
 
 #[test]
-fn the_mockups_that_cannot_be_read_are_listed_in_order() {
-    let markdown = "```mockup\n{}\n```\n\n```mockup\n[]\n```\n\n```json\n{\n```\n\n\
-                    - one\n\n  ```mockup\n  {\"type\": }\n  ```\n\n```mockup\n{\"type\": \"row\"";
-    let found = unreadable_mockups([markdown]);
-    assert_eq!(found.len(), 3, "{found:?}");
-    assert!(found[0].starts_with("Mockup 2: "), "{found:?}");
-    assert!(found[1].starts_with("Mockup 3: "), "{found:?}");
-    assert!(found[1].contains("line 1 column 10"), "{found:?}");
+fn the_blocks_that_cannot_be_drawn_are_listed_in_order_by_kind() {
+    let markdown = "```mermaid\nflowchart TD\nA-->B\n```\n\n```mockup\n[]\n```\n\n\
+                    ```layers\n{\"layers\": []}\n```\n\n```json\n{\n```\n\n\
+                    - one\n\n  ```mermaid\n  classDiagram\n  class A\n  ```\n\n\
+                    ```mockup\n{}\n```\n\n```mockup\n{\"type\": \"row\"";
+    let found = unreadable_blocks([markdown]);
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert!(found[0].starts_with("Mockup 1: "), "{found:?}");
+    assert_eq!(found[1], "Layers 1: `layers` is empty");
+    assert!(found[2].starts_with("Diagram 2: "), "{found:?}");
+    // A kind that ahi does not draw: the Agent can choose another.
+    assert!(found[2].contains("flowcharts"), "{found:?}");
     // The Agent never closed this one.
-    assert!(found[2].starts_with("Mockup 4: "), "{found:?}");
-    assert!(unreadable_mockups(["```mockup\n{}"]).is_empty());
+    assert!(found[3].starts_with("Mockup 3: "), "{found:?}");
+    assert!(unreadable_blocks(["```mockup\n{}"]).is_empty());
 }
 
 #[test]
