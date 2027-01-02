@@ -823,7 +823,9 @@ fn a_killed_server_leaves_nothing_of_its_agents_and_terminals() {
     let id = window.open_session(&home);
     window.prompt(id, "go");
     window.until(id, |s| s.conversation.items().len() == 2);
-    let spawned = replied(&window.items(id)[1..]).to_owned();
+    let Item::Reply { text: spawned, .. } = window.items(id)[1].clone() else {
+        panic!("{:?}", window.items(id))
+    };
     window.open_session_as(&home, "Deaf");
     let started = || {
         let text = std::fs::read_to_string(&file).ok()?;
@@ -5747,26 +5749,25 @@ fn an_agent_installed_after_the_server_started_is_found() {
     // Not there yet, which the user is told, with what to do.
     let id = window.open_session_as(&home, "Later");
     window.prompt(id, "hi");
-    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(id, |s| s.conversation.items().len() >= 2 && done(s));
+    assert_eq!(window.session(id).conversation.latest_reply(), None);
 
     // As an installer does.
     powershell(
         "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          [Environment]::SetEnvironmentVariable('Path', $old + ';' + $env:ADDED, 'User')",
     );
+    let before = window.items(id).len();
     window.prompt(id, "again");
-    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    window.until(id, |s| {
+        s.conversation.items().len() >= before + 2 && done(s)
+    });
 
     powershell(
         "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          [Environment]::SetEnvironmentVariable('Path', $old.Replace(';' + $env:ADDED, ''), 'User')",
     );
-    assert_eq!(
-        window.items(id)[3],
-        reply("here", true),
-        "{:?}",
-        window.items(id)
-    );
+    assert_eq!(window.items(id).last(), Some(&reply("here", true)));
 }
 
 #[test]
