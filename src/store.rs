@@ -74,7 +74,7 @@ pub struct Record {
     /// How the last turn ended.
     #[serde(default)]
     pub turn_end: Option<TurnEnd>,
-    /// Whether no `ahi wait` of its Parent has told of that.
+    /// Whether no `ahi-cli wait` of its Parent has told of that.
     #[serde(default)]
     pub untold: bool,
     /// Whether the user ever prompted it, which keeps a Child open.

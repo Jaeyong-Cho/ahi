@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::time::Duration;
 
 use ahi::config::{Agent, Config, Hint};
@@ -358,7 +357,12 @@ fn the_session_gets_the_mcp_server_of_ahi() {
     };
     let servers: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(servers[0]["name"], "ahi");
-    assert!(Path::new(servers[0]["command"].as_str().unwrap()).is_absolute());
+    // `ahi-cli` beside the program that runs the Server, which need not be `ahi-cli` itself: on
+    // Windows it is the window. Here it is this test.
+    let cli = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("ahi-cli{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(servers[0]["command"], cli.to_str().unwrap());
     assert_eq!(servers[0]["args"], serde_json::json!(["mcp"]));
     assert_eq!(
         servers[0]["env"],
@@ -926,7 +930,7 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
             "settings": {"autoMode": {"allow": ["$defaults",
-                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
         }, "emitRawSDKMessages": messages}})

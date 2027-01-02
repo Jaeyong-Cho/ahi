@@ -20,6 +20,11 @@ pub fn directory() -> Option<PathBuf> {
     }
 }
 
+/// What to say when [`directory`] finds none.
+pub fn no_home() -> &'static str {
+    tr("no home directory", "홈 디렉터리가 없습니다")
+}
+
 /// An Agent the user can start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {

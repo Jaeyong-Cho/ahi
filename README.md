@@ -10,14 +10,14 @@ record.
 ## Terminals
 
 On macOS and Linux, Add Space opens a new Space with your shell in your home directory, without
-asking for a folder: `cd` to where you work. Running `ahi` in a directory opens the Space of
+asking for a folder: `cd` to where you work. Running `ahi-app` in a directory opens the Space of
 that directory. The `+` of a Space opens another terminal. The terminals and conversations of a
 Space are tabs. A new tab, also one of an Agent from the `+` menu, starts where the tab that you last
 had in front in that Space now is. A shell goes on while the window is closed, until it exits, which
 closes its tab, or the Server stops. Windows has no terminals yet.
 
 A Space is named after the directory that its first tab is in, and `~` at home: `cd` there and the
-name follows. Running `ahi` in a directory goes to the oldest open Space that is now in it, and adds
+name follows. Running `ahi-app` in a directory goes to the oldest open Space that is now in it, and adds
 one when there is none.
 
 When the Server starts again, the tabs are as you left them, also after it was killed: in their
@@ -97,17 +97,17 @@ args = ["--experimental-acp"]
 icon = "bot"
 ```
 
-ahi gives each conversation an MCP server of its own, `ahi mcp`, whose instructions have the Agent
+ahi gives each conversation an MCP server of its own, `ahi-cli mcp`, whose instructions have the Agent
 explain with diagrams, charts and tables. It adds nothing to the files of your project.
 
 An Agent that ahi runs can also use these commands in its shell. They are not available on Windows,
-so an Agent there cannot ask you Questions with `ahi ask`.
+so an Agent there cannot ask you Questions with `ahi-cli ask`.
 
-- `ahi ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
-- `ahi start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role
+- `ahi-cli ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
+- `ahi-cli start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role
   that it chooses.
-- `ahi send`: says something to another Session.
-- `ahi wait`: waits for the Sessions it started, and says whether each one's turn failed or was
+- `ahi-cli send`: says something to another Session.
+- `ahi-cli wait`: waits for the Sessions it started, and says whether each one's turn failed or was
   cancelled.
 
 A Session that an Agent started closes by itself once its turn is over, also when it failed or was
@@ -115,7 +115,7 @@ cancelled, and `/resume` opens its conversation again. It stays open while a mes
 while its Claude Code or Codex has work in the background such as a shell, while a Session that it
 started is open, or while a window shows it. Once none of these holds, it closes. One that you sent a
 prompt to stays open until you close it; answering its question or permission request does not
-count. `ahi send` opens a closed one again.
+count. `ahi-cli send` opens a closed one again.
 
 When an Agent does not start or wants you to sign in, ahi says what to do. An entry can say it in the
 Agent's own words, in Markdown, with `setup` and `login`, each one text or `{ en = "…", ko = "…" }`:
@@ -149,13 +149,13 @@ the next time it starts.
 [[machine]]
 host = "user@build"       # an alias of `~/.ssh/config`, or user@address
 name = "build server"     # `host` if left out
-ahi = "~/bin/ahi"         # where `ahi` is there, if it is not found by itself
+ahi = "~/bin/ahi-cli"     # where `ahi-cli` is there, if it is not found by itself
 ```
 
 Sign in with a key, as the window asks for no password. ahi must be installed there: it is looked
 for on the `PATH` of a command that `ssh` runs, in `~/.local/bin` and in `/Applications`. The Agents
 are those of the `config.toml` on that computer, and Add Space opens a Space in the home directory
-there. Leaving a machine, or closing the window, leaves its Agents running. `ahi --connect <host>`
+there. Leaving a machine, or closing the window, leaves its Agents running. `ahi-app --connect <host>`
 starts attached to a host that the list may not have.
 
 ## Install
@@ -167,6 +167,15 @@ On macOS and Linux, this installs into `/Applications` on a Mac and into `~/.loc
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.sh | bash
 ```
+
+It installs two programs: `ahi-app`, which shows the window, and `ahi-cli`, which is everything else.
+
+- On a Mac both are in `/Applications/ahi.app/Contents/MacOS`, and the script links
+  `~/.local/bin/ahi-cli` to the one there. The dmg alone makes no link.
+- On Linux both are in `~/.local/bin`, and the application menu starts `ahi-app`. The script removes
+  the `ahi` of 0.5.0 and older there.
+
+To type `ahi-cli` in a terminal, have `~/.local/bin` on your `PATH`.
 
 On Windows, run this in PowerShell. It installs for your user, without administrator rights:
 
@@ -184,8 +193,13 @@ registered developer, so a downloaded one is warned about:
 ## Update
 
 When there is a newer release, an update button appears at the top right. It installs the release,
-and then restarts the app into it. Beside the button that restarts, it says how many conversations
-and shells that ends. Their tabs come back, as after any restart of the Server.
+both programs together, and then restarts the app into it. Beside the button that restarts, it says
+how many conversations and shells that ends. Their tabs come back, as after any restart of the
+Server. To update without the button, run the install command again.
+
+From 0.5.0 or older, the command `ahi` is now `ahi-cli`: change the permission rules and aliases that
+name `ahi`, and the `ahi` path of a `[[machine]]`, and update the other machines too. On Linux and
+Windows the button's restart looks for `ahi`, which is gone, so open the app yourself that one time.
 
 ## Language
 
@@ -207,11 +221,12 @@ Line Tools on macOS, the Visual Studio C++ build tools on Windows. On Ubuntu, in
 sudo apt install build-essential libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
 ```
 
-Then build and start the app:
+Then build the two programs, `ahi-app`, which shows the window, and `ahi-cli`, which is everything
+else and which the app looks for beside itself, and start the app:
 
 ```sh
 cargo build --release --locked
-target/release/ahi
+target/release/ahi-app
 ```
 
 `cargo test --release --locked` runs the tests.
