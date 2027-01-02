@@ -189,11 +189,11 @@ fn sandboxed(error: io::Error) -> io::Error {
     io::Error::other(tr(
         format!(
             "The sandbox of this Agent blocks the Server of ahi: {error}. Do not try again. Tell \
-             the user to let the sandbox use the network, or to turn it off."
+             the user to let this Agent's sandbox use the network, or to turn that sandbox off."
         ),
         format!(
             "이 Agent의 sandbox가 ahi Server를 차단합니다: {error}. 다시 시도하지 말고, \
-             사용자에게 sandbox의 네트워크를 허용하거나 sandbox를 끄도록 알리세요."
+             사용자에게 이 Agent의 sandbox에서 네트워크를 허용하거나 그 sandbox를 끄도록 알리세요."
         ),
     ))
 }
