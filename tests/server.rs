@@ -7,6 +7,7 @@ mod common;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
@@ -345,6 +346,34 @@ fn is_running(pid: &str) -> bool {
         .unwrap();
     let state = String::from_utf8_lossy(&output.stdout);
     !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+#[test]
+fn the_commands_of_an_agent_end_though_the_server_was_started_with_signals_blocked() {
+    const RUNS: usize = 20;
+    let home = Home::new(&format!(
+        "[{}]",
+        [r#"{"ahi": ["--version"]}"#; RUNS].join(", ")
+    ));
+    let mut server = home.command(&["server"]);
+    // As the thread of the window that starts it on macOS, whose mask it inherits.
+    // SAFETY: only calls what may be called between fork and exec.
+    unsafe {
+        server.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut window = Window::of(client::connect(&home.directory(), &mut server).unwrap());
+    let id = window.open_session(&home);
+
+    window.prompt(id, "go");
+
+    window.until(id, done);
+    let version = format!("ahi-cli {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(window.reply_of(id), version.repeat(RUNS));
 }
 
 #[test]
