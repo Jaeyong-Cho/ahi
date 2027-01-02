@@ -535,9 +535,21 @@ impl Composer {
         .detach();
     }
 
+    /// Whether `/resume` lists, when nothing is attached, as the input only filters the list.
+    /// Tells the user so.
+    fn refused_while_listing(&self, cx: &mut Context<Self>) -> bool {
+        let listing = self.past.is_some();
+        if listing {
+            cx.emit(ComposerEvent::Refused(tr(
+                "Nothing can be attached while /resume lists. Esc closes the list.",
+                "/resume 목록이 열려 있는 동안에는 첨부할 수 없습니다. Esc로 닫습니다.",
+            )));
+        }
+        listing
+    }
+
     fn attach_image(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
-        // While `/resume` lists, attaching does nothing.
-        if self.past.is_some() {
+        if self.refused_while_listing(cx) {
             return;
         }
         let kind = match self.takes_images {
@@ -573,8 +585,7 @@ impl Composer {
     /// Writes the `@` paths of `files` at the cursor. The Agent of a Session on another machine
     /// could not read them.
     fn mention(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        // The input filters what `/resume` lists.
-        if files.is_empty() || self.past.is_some() {
+        if files.is_empty() || self.refused_while_listing(cx) {
             return;
         }
         if self.directory.is_none() {
@@ -597,7 +608,7 @@ impl Composer {
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The button took the focus.
         self.focus(window, cx);
-        if self.past.is_some() {
+        if self.refused_while_listing(cx) {
             return;
         }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
