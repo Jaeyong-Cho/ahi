@@ -6668,3 +6668,23 @@ fn the_images_of_a_replayed_history_are_kept_and_shown() {
     assert_eq!((prompt.text.as_str(), prompt.images.len()), ("Fix it", 1));
     assert_eq!(window.fetch(resumed, &prompt.images[0].file), Some(png(7)));
 }
+
+#[test]
+fn a_restored_session_takes_a_prompt_with_images_once_its_agent_runs_again() {
+    let home = Home::new(r#"[{"load_session": []}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+
+    window.prompt_with(id, "look", &[png(1)]);
+
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(
+        blocks(&window.items(id)[3]),
+        serde_json::json!([text_block("look"), image_block(&png(1))])
+    );
+}
