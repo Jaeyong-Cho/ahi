@@ -5982,3 +5982,19 @@ fn a_correction_in_a_replayed_history_is_not_what_the_user_said() {
     ];
     assert_eq!(window.items(resumed), history);
 }
+
+#[test]
+fn a_window_that_connects_during_a_turn_goes_on_from_its_time() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 20000}]"#);
+    let mut first = home.window();
+    let id = first.open_session(&home);
+    first.prompt(id, "hi");
+    first.until(id, |s| s.conversation.items().len() == 2);
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let late = home.window();
+
+    let elapsed = late.session(id).conversation.turn_elapsed();
+    assert!(elapsed >= Some(Duration::from_millis(1100)), "{elapsed:?}");
+    assert!(elapsed < Some(Duration::from_secs(20)), "{elapsed:?}");
+}
