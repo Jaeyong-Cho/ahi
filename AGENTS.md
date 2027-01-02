@@ -27,6 +27,8 @@
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi-cli mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.
+- `src/kiro.rs` is what is Kiro's alone: the custom agent that it runs in place of that MCP server,
+  whose system prompt has the same instructions (ADR 0011).
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
   stored as soon as it derives serde.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and
