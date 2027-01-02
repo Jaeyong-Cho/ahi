@@ -16,7 +16,7 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
-use ahi::panes::Panes;
+use ahi::panes::{FIRST_SHARE, Panes};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use ahi::shortcuts::CKeyDown;
@@ -76,6 +76,8 @@ pub struct SpacesView {
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
     /// `None` while there is nothing to show.
     panes: Option<Panes>,
+    /// The share of the width that the Panes take, in every tab.
+    share: f32,
     /// The Session that the Server was last told this window shows.
     told_shown: Option<SessionId>,
     /// The tab of each Space that this window last had in front.
@@ -163,6 +165,7 @@ impl SpacesView {
             c_down: CKeyDown::default(),
             terminals: HashMap::new(),
             panes: None,
+            share: FIRST_SHARE,
             told_shown: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),

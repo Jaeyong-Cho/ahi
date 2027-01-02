@@ -303,6 +303,10 @@ impl SessionView {
                 composer.compact = in_pane;
                 cx.notify();
             });
+            // A Pane has no button that it belongs to.
+            if matches!(self.panel, Some(Panel::Thoughts)) {
+                self.panel = None;
+            }
             cx.notify();
         }
     }
@@ -1087,11 +1091,10 @@ fn status_line(
                         row.flex_wrap().child(model)
                     }
                 })
-                .child(thoughts(
-                    matches!(panel, Some(Panel::Thoughts)),
-                    in_pane,
-                    cx,
-                ))
+                // The Thought Level is one for all Sessions, which the left shows.
+                .when(!in_pane, |row| {
+                    row.child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
+                })
                 .child(usage(
                     c,
                     matches!(panel, Some(Panel::Usage)),
@@ -1133,7 +1136,7 @@ fn status_line(
 }
 
 /// The level of the Thoughts in the status line, and the popover above it that chooses it.
-fn thoughts(open: bool, short: bool, cx: &Context<SessionView>) -> Popover {
+fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
     use ThoughtLevel::*;
 
     let name = |level| match level {
@@ -1156,14 +1159,10 @@ fn thoughts(open: bool, short: bool, cx: &Context<SessionView>) -> Popover {
                 this.close_panel(window, cx);
             }
         }))
-        .trigger(Button::new("thoughts").ghost().xsmall().label(if short {
-            format!("{current} ▾")
-        } else {
-            tr(
-                format!("Thoughts: {current} ▾"),
-                format!("추론: {current} ▾"),
-            )
-        }))
+        .trigger(Button::new("thoughts").ghost().xsmall().label(tr(
+            format!("Thoughts: {current} ▾"),
+            format!("추론: {current} ▾"),
+        )))
         .content(move |_, _, _| {
             v_flex()
                 .gap_1()

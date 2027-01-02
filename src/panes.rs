@@ -2,6 +2,15 @@
 
 use crate::registry::{Registry, SessionId, Tab};
 
+/// The share of the width that the Panes take, until the border beside them is dragged.
+pub const FIRST_SHARE: f32 = 1. / 3.;
+
+/// The share of the Panes with the border `from_right` of the right edge of a column `width` wide.
+/// Neither side gets under a quarter: a fifth of the smallest window cut off the status line.
+pub fn share_at(from_right: f32, width: f32) -> f32 {
+    (from_right / width).clamp(0.25, 0.75)
+}
+
 /// A Terminal or a Session on the left, and a Pane for each open Child of that Session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Panes {
