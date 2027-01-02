@@ -149,6 +149,11 @@ fn kiro_meta() -> Meta {
     Meta::from_iter([("kiro".into(), mode)])
 }
 
+/// What is Kiro's alone in a `_meta`.
+fn of_kiro_in(meta: Option<&Meta>) -> Option<&serde_json::Value> {
+    meta?.get("kiro")
+}
+
 /// The id of the setting of Kiro that says which custom agent runs.
 const MODE: &str = "mode";
 
@@ -164,9 +169,8 @@ fn kiro_refusal(file: &Path, directory: &Path, options: &[SessionConfigOption]) 
     };
     let agent = offered.iter().find(|v| &*v.value.0 == kiro::AGENT);
     let offer = agent.map(|agent| {
-        let meta = agent.meta.as_ref();
-        let origin =
-            meta.and_then(|meta| meta.get("kiro")?["resource"]["source"]["origin"].as_str());
+        let origin = of_kiro_in(agent.meta.as_ref())
+            .and_then(|kiro| kiro["resource"]["source"]["origin"].as_str());
         kiro::Offer {
             origin: origin.unwrap_or_default(),
             description: agent.description.as_deref().unwrap_or_default(),
@@ -177,9 +181,8 @@ fn kiro_refusal(file: &Path, directory: &Path, options: &[SessionConfigOption]) 
 
 /// Whether `command` runs the agent of ahi, which the session runs already.
 fn runs_agent_of_ahi(command: &AvailableCommand) -> bool {
-    let kind = command.meta.as_ref();
-    command.name == kiro::AGENT
-        && kind.and_then(|meta| meta.get("kiro")?["type"].as_str()) == Some("custom-agent")
+    let kind = of_kiro_in(command.meta.as_ref()).and_then(|kiro| kiro["type"].as_str());
+    command.name == kiro::AGENT && kind == Some("custom-agent")
 }
 
 /// A message of Claude's SDK, which `claude-agent-acp` passes on for a client that asks.
@@ -592,7 +595,7 @@ impl Offered {
     }
 
     /// Waits for a model setting, which Kiro may tell of only after it has the session.
-    async fn models(&self) {
+    async fn wait_for_models(&self) {
         let told = async {
             while !self.get().iter().any(|setting| setting.model) {
                 smol::Timer::after(Duration::from_millis(50)).await;
@@ -1366,7 +1369,7 @@ async fn run(
                         SessionUpdate::SessionInfoUpdate(update)
                             if of_kiro.load(Ordering::Relaxed) =>
                         {
-                            let told = update.meta.as_ref().and_then(|meta| meta.get("kiro"));
+                            let told = of_kiro_in(update.meta.as_ref());
                             told.and_then(kiro::told).map(|told| {
                                 match told {
                                     kiro::Told::Context(percent) => context = Some(percent),
@@ -1482,11 +1485,7 @@ async fn run(
                 )
                 .block_task()
                 .await?;
-            let kiro_here = initialized
-                .agent_capabilities
-                .meta
-                .as_ref()
-                .is_some_and(|meta| meta.contains_key("kiro"));
+            let kiro_here = of_kiro_in(initialized.agent_capabilities.meta.as_ref()).is_some();
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
             let _ = events.try_send(Event::TakesImages(takes_images));
             let loads = initialized.agent_capabilities.load_session;
@@ -1584,7 +1583,7 @@ async fn run(
             }));
             let picks = choices.model.is_some() || choices.effort.is_some();
             if kiro_here && (picks || !wanted.is_empty()) {
-                offered.models().await;
+                offered.wait_for_models().await;
             }
             if choices != Choices::default() {
                 let (failures, checked) =

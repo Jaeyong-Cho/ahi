@@ -73,7 +73,7 @@ struct Credit {
 }
 
 impl Credit {
-    fn read(&self) -> String {
+    fn shown(&self) -> String {
         let unit = if self.usage == 1.0 {
             &self.unit
         } else {
@@ -93,8 +93,8 @@ pub fn told(kiro: &Value) -> Option<Told> {
     match Info::deserialize(kiro).ok()? {
         Info::ContextUsage { percent } => Some(Told::Context(percent)),
         Info::SessionUsage { credits } => {
-            let read: Vec<String> = credits.iter().map(Credit::read).collect();
-            (!read.is_empty()).then(|| Told::Cost(read.join(", ")))
+            let shown: Vec<String> = credits.iter().map(Credit::shown).collect();
+            (!shown.is_empty()).then(|| Told::Cost(shown.join(", ")))
         }
     }
 }
@@ -251,12 +251,12 @@ pub fn refusal(
             let own = own.display();
             Some(tr(
                 format!(
-                    "This workspace has an agent of its own named `{AGENT}`, which takes the \
+                    "This directory has an agent of its own named `{AGENT}`, which takes the \
                      place of that of ahi. In {own}, change its `name:` line, or move the file out \
                      of `agents`, then send your message again."
                 ),
                 format!(
-                    "이 작업 폴더에 `{AGENT}`라는 agent가 있어 ahi의 agent를 대신합니다. \
+                    "이 디렉터리에 `{AGENT}`라는 agent가 있어 ahi의 agent를 대신합니다. \
                      {own}에서 그 파일의 `name:` 줄을 바꾸거나 파일을 `agents` 밖으로 옮긴 뒤 \
                      메시지를 다시 보내세요."
                 ),

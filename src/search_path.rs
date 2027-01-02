@@ -49,7 +49,7 @@ fn runs(file: &Path) -> bool {
 /// # Safety
 ///
 /// No other thread may have started.
-pub unsafe fn add_installed() {
+pub unsafe fn add_install_dirs() {
     if cfg!(windows) {
         return;
     }
