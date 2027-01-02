@@ -20,12 +20,23 @@ use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::image_view;
+use crate::session_view::one_row;
 
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;
+
+/// The fewest rows of the input, and the most it grows to before it scrolls.
+const LEFT_ROWS: (usize, usize) = (2, 12);
+/// In a Pane, which is low: as many as fit one of three in the smallest window that the screen
+/// checks use, and one while a list needs the room.
+const PANE_ROWS: (usize, usize) = (1, 3);
+const PANE_ROWS_BESIDE_LIST: (usize, usize) = (1, 1);
+/// The side of a small image in a Pane.
+const PANE_IMAGE: Pixels = px(40.);
 
 pub enum ComposerEvent {
     /// `Enter`, or the send or queue button, on this text. It stays until [`Composer::clear`].
@@ -125,6 +136,11 @@ struct Choice {
 
 pub struct Composer {
     prompt: Entity<TextareaState>,
+    /// Set in a Pane, which is narrow and may be low: the box is tighter there, its input grows
+    /// less and its attached images are smaller.
+    pub in_pane: bool,
+    /// The rows of the input, as they were last given.
+    rows: (usize, usize),
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
@@ -135,6 +151,10 @@ pub struct Composer {
     /// Where the `@` started that `files` was listed for. Each new one lists them again.
     listed_for: Option<usize>,
     selected: usize,
+    /// Of the list, which scrolls where a low Pane has no room for all of it.
+    scroll: ScrollHandle,
+    /// Set from a turn of the wheel over the list until the mark moves.
+    wheeled: bool,
     /// Where the token started whose list `Esc` closed.
     dismissed: Option<usize>,
     /// Set while `/resume` picks: the input then filters what it lists.
@@ -159,7 +179,7 @@ impl Composer {
     pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 12)
+                .auto_grow(LEFT_ROWS.0, LEFT_ROWS.1)
                 .submit_on_enter(true)
         });
         let subscription = cx.subscribe(&prompt, |this, prompt, event, cx| match event {
@@ -171,12 +191,16 @@ impl Composer {
         });
         Self {
             prompt,
+            in_pane: false,
+            rows: LEFT_ROWS,
             placeholder: SharedString::default(),
             commands: Vec::new(),
             directory,
             files: Vec::new(),
             listed_for: None,
             selected: 0,
+            scroll: ScrollHandle::new(),
+            wheeled: false,
             dismissed: None,
             past: None,
             turn_open: false,
@@ -268,7 +292,7 @@ impl Composer {
     /// Waits for the past conversations to pick from.
     pub fn list_past(&mut self, cx: &mut Context<Self>) {
         self.past = Some(Past::Listing);
-        self.selected = 0;
+        self.mark(0);
         cx.notify();
     }
 
@@ -321,7 +345,7 @@ impl Composer {
     fn changed(&mut self, cx: &mut Context<Self>) {
         let token = self.token(cx);
         let start = token.as_ref().map(|token| token.range.start);
-        self.selected = 0;
+        self.mark(0);
         if self.dismissed != start {
             self.dismissed = None;
         }
@@ -344,6 +368,12 @@ impl Composer {
         }
         self.listed_for = file_start;
         cx.notify();
+    }
+
+    /// Whether a list is open above the input, or `/resume` waits for one. A low Pane then has
+    /// room for nothing else above the box, and for no attached images in it.
+    pub fn is_listing(&self, cx: &App) -> bool {
+        self.past.is_some() || self.menu(cx).is_some()
     }
 
     fn menu(&self, cx: &App) -> Option<Menu> {
@@ -439,10 +469,18 @@ impl Composer {
     fn select(&mut self, step: isize, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu(cx) {
             let length = menu.choices.len() as isize;
-            self.selected = (menu.selected as isize + step).rem_euclid(length) as usize;
+            self.mark((menu.selected as isize + step).rem_euclid(length) as usize);
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// Marks the choice at `index`, and scrolls its row into view.
+    fn mark(&mut self, index: usize) {
+        self.selected = index;
+        self.wheeled = false;
+        // The list starts with the first that it shows.
+        self.scroll.scroll_to_item(index.min(LISTED - 1));
     }
 
     /// Picks the selected one of `menu`, or completes with it.
@@ -626,10 +664,10 @@ impl Composer {
         .detach();
     }
 
-    /// Attaches the files released on the composer. `on_drop` would not after a key: it asks for
-    /// hover, which gpui denies while the last input was the keyboard, and a file drag leaves it so.
-    fn drop_target(cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
+    /// Attaches the files released on it: the composer, or all of the Pane that holds it, which
+    /// the release then gives the focus. `on_drop` would not after a key: it asks for hover, which
+    /// gpui denies while the last input was the keyboard, and a file drag leaves it so.
+    pub fn drop_target(this: Entity<Self>) -> impl IntoElement {
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
@@ -648,6 +686,9 @@ impl Composer {
                         if let Some(files) = this.dragged.take()
                             && hitbox.is_hovered_at(event.position, window)
                         {
+                            if this.in_pane {
+                                this.focus(window, cx);
+                            }
                             this.attach(files.paths(), window, cx);
                         }
                     });
@@ -748,6 +789,7 @@ impl Composer {
 
     /// The small ones of the attached images, each with a button that removes it.
     fn attached(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let in_pane = self.in_pane;
         let images = self.images.iter().enumerate().map(|(at, (_, image))| {
             let number = at + 1;
             let remove = Button::new(("remove-image", at))
@@ -766,16 +808,41 @@ impl Composer {
                 }));
             div()
                 .relative()
-                .child(image_view::small(Some(image.clone()), cx))
+                .child(
+                    image_view::small(Some(image.clone()), cx)
+                        .when(in_pane, |small| small.size(PANE_IMAGE)),
+                )
                 .child(div().absolute().top_0().right_0().child(remove))
         });
-        h_flex().flex_wrap().gap_2().p_1().children(images)
+        h_flex()
+            .id("attached")
+            .flex_wrap()
+            .map(|row| {
+                if in_pane {
+                    // It gives way to the input and the send button.
+                    row.gap_1().min_h_0().max_h(PANE_IMAGE).overflow_y_scroll()
+                } else {
+                    row.gap_2().p_1()
+                }
+            })
+            .children(images)
     }
 
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
         let first = menu.selected.saturating_sub(LISTED - 1);
         v_flex()
-            .mb_2()
+            .id("completions")
+            .map(|list| {
+                if self.in_pane {
+                    // The marked row, however low the Pane.
+                    list.min_h(px(34.)).mb_1()
+                } else {
+                    list.min_h_0().mb_2()
+                }
+            })
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(|this, _, _, _| this.wheeled = true))
             .p_1()
             .rounded(cx.theme().radius)
             .border_1()
@@ -807,6 +874,7 @@ impl Composer {
                             .ghost()
                             .small()
                             .w_full()
+                            .flex_shrink_0()
                             .selected(index == menu.selected)
                             .accessibility_label(label)
                             .child(row)
@@ -829,7 +897,13 @@ impl Render for Composer {
             .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx)));
         let row = h_flex()
             .items_end()
-            .gap_2()
+            .map(|row| {
+                if self.in_pane {
+                    row.gap_1()
+                } else {
+                    row.gap_2()
+                }
+            })
             .child(attach)
             .child(
                 div()
@@ -840,9 +914,19 @@ impl Render for Composer {
                     .children(self.controls.take()),
             )
             .child(self.button(cx));
+        let menu = self.menu(cx);
+        let listing = self.past.is_some() || menu.is_some();
+        let images = self.has_images() && !(self.in_pane && listing);
         let boxed = v_flex()
             .p_1()
-            .gap_1()
+            // A low Pane gives the conversation what is between the input and the row.
+            .map(|boxed| {
+                if self.in_pane {
+                    boxed.gap_0()
+                } else {
+                    boxed.gap_1()
+                }
+            })
             .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(if focused {
@@ -850,46 +934,73 @@ impl Render for Composer {
             } else {
                 cx.theme().input
             })
-            .children(self.has_images().then(|| self.attached(cx)))
-            .child(Textarea::new(&self.prompt).appearance(false).on_paste({
-                let this = cx.entity();
-                // Copied files or a copied image. The input pastes text itself.
-                move |clipboard, window, cx| {
-                    let entries = clipboard.entries();
-                    let files = entries.iter().find_map(|entry| match entry {
-                        ClipboardEntry::ExternalPaths(files) => Some(files),
-                        _ => None,
-                    });
-                    if let Some(files) = files {
-                        this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
-                        return true;
+            // In a Pane only the attached images give way.
+            .when(self.in_pane && images, |boxed| boxed.min_h_0())
+            .children(images.then(|| self.attached(cx)))
+            .child(div().flex_shrink_0().child(
+                Textarea::new(&self.prompt).appearance(false).on_paste({
+                    let this = cx.entity();
+                    // Copied files or a copied image. The input pastes text itself.
+                    move |clipboard, window, cx| {
+                        let entries = clipboard.entries();
+                        let files = entries.iter().find_map(|entry| match entry {
+                            ClipboardEntry::ExternalPaths(files) => Some(files),
+                            _ => None,
+                        });
+                        if let Some(files) = files {
+                            this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
+                            return true;
+                        }
+                        let image = entries.iter().find_map(|entry| match entry {
+                            ClipboardEntry::Image(image) => Some(image.clone()),
+                            _ => None,
+                        });
+                        let Some(image) = image else {
+                            return false;
+                        };
+                        this.update(cx, |this, cx| this.paste_image(image, window, cx));
+                        !entries
+                            .iter()
+                            .any(|entry| matches!(entry, ClipboardEntry::String(_)))
                     }
-                    let image = entries.iter().find_map(|entry| match entry {
-                        ClipboardEntry::Image(image) => Some(image.clone()),
-                        _ => None,
-                    });
-                    let Some(image) = image else {
-                        return false;
-                    };
-                    this.update(cx, |this, cx| this.paste_image(image, window, cx));
-                    !entries
-                        .iter()
-                        .any(|entry| matches!(entry, ClipboardEntry::String(_)))
-                }
-            }))
-            .child(row);
-        let menu = self.menu(cx);
+                }),
+            ))
+            .child(row.flex_shrink_0());
+        let rows = match (self.in_pane, listing) {
+            (false, _) => LEFT_ROWS,
+            (true, false) => PANE_ROWS,
+            (true, true) => PANE_ROWS_BESIDE_LIST,
+        };
+        if self.rows != rows {
+            self.rows = rows;
+            self.prompt
+                .update(cx, |prompt, cx| prompt.set_auto_grow(rows.0, rows.1, cx));
+        }
+        // The list of a Pane also shrinks without the mark moving, as a note comes up below.
+        if self.in_pane
+            && !self.wheeled
+            && let Some(menu) = &menu
+        {
+            self.scroll.scroll_to_item(menu.selected.min(LISTED - 1));
+        }
         let heading = self.past_heading(menu.is_some()).map(|heading| {
             div()
+                .flex_shrink_0()
                 .pb_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(heading)
+                // A low Pane has no room for a second row.
+                .child(one_row("past-heading", heading, self.in_pane))
         });
         // Captured, so that the list has its keys before the input does.
         v_flex()
-            .px_4()
-            .pb_2()
+            .map(|this| {
+                if self.in_pane {
+                    this.min_h_0().px_2().pb_1()
+                } else {
+                    this.px_4().pb_2()
+                }
+            })
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.select(-1, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.select(1, cx)))
             .capture_action(cx.listener(Self::enter))
@@ -908,7 +1019,7 @@ impl Render for Composer {
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
             .child(boxed)
-            // Last, so that nothing of the composer is in front of it.
-            .child(Self::drop_target(cx))
+            // Last, so that nothing of the composer is in front of it. A Pane has its own.
+            .children((!self.in_pane).then(|| Self::drop_target(cx.entity())))
     }
 }

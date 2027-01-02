@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use ahi::keys::Key;
+use ahi::panes::Toward;
 use ahi::shortcuts::{
     CKeyDown, Command, CtrlCContext, Interrupt, InterruptAction, ListPress, Prefix, Press,
     list_press,
@@ -38,14 +39,14 @@ fn control(name: &str) -> Key<'_> {
 }
 
 fn direct(mac: bool, key: Key) -> Press {
-    Prefix::default().press(&key, mac)
+    Prefix::default().press(&key, mac, false)
 }
 
 /// What `key` does once `Ctrl+A` was pressed.
 fn prefixed(key: Key) -> Press {
     let mut prefix = Prefix::default();
-    assert_eq!(prefix.press(&control("a"), true), Press::Arm);
-    prefix.press(&key, true)
+    assert_eq!(prefix.press(&control("a"), true, false), Press::Arm);
+    prefix.press(&key, true, false)
 }
 
 #[test]
@@ -140,9 +141,9 @@ fn the_prefix_takes_the_keys_of_tmux() {
 #[test]
 fn the_prefix_is_over_after_one_key() {
     let mut prefix = Prefix::default();
-    prefix.press(&control("a"), true);
-    assert_eq!(prefix.press(&key("z"), true), Press::Disarm);
-    assert_eq!(prefix.press(&key("c"), true), Press::Pass);
+    prefix.press(&control("a"), true, false);
+    assert_eq!(prefix.press(&key("z"), true, false), Press::Disarm);
+    assert_eq!(prefix.press(&key("c"), true, false), Press::Pass);
     assert!(!prefix.armed());
 }
 
@@ -154,10 +155,10 @@ fn the_prefix_twice_goes_through() {
 #[test]
 fn a_modifier_alone_leaves_the_prefix_waiting() {
     let mut prefix = Prefix::default();
-    prefix.press(&control("a"), true);
-    assert_eq!(prefix.press(&key("shift"), true), Press::Wait);
+    prefix.press(&control("a"), true, false);
+    assert_eq!(prefix.press(&key("shift"), true, false), Press::Wait);
     assert_eq!(
-        prefix.press(&key("&"), true),
+        prefix.press(&key("&"), true, false),
         Press::Run(Command::CloseSpace)
     );
 }
@@ -289,4 +290,46 @@ fn clearing_the_prompt_takes_back_the_first_closing_press() {
     interrupt.press(idle(), now);
     interrupt.press(typing, now);
     assert_eq!(interrupt.press(idle(), now), InterruptAction::Hint);
+}
+
+#[test]
+fn control_h_j_k_l_move_the_focus_only_while_panes_are_on_screen() {
+    for mac in [true, false] {
+        for (name, toward) in [
+            ("h", Toward::Left),
+            ("j", Toward::Down),
+            ("k", Toward::Up),
+            ("l", Toward::Right),
+        ] {
+            let with_panes = Prefix::default().press(&control(name), mac, true);
+            assert_eq!(with_panes, Press::Run(Command::FocusPane(toward)), "{name}");
+            assert_eq!(direct(mac, control(name)), Press::Pass, "{name}");
+        }
+    }
+}
+
+#[test]
+fn only_control_alone_moves_the_focus() {
+    let shift = Key {
+        shift: true,
+        ..control("h")
+    };
+    let alt = Key {
+        alt: true,
+        ..control("h")
+    };
+    let platform = Key {
+        platform: true,
+        ..control("h")
+    };
+    for held in [key("h"), shift, alt, platform] {
+        assert_eq!(Prefix::default().press(&held, true, true), Press::Pass);
+    }
+}
+
+#[test]
+fn control_h_after_the_prefix_moves_no_focus() {
+    let mut prefix = Prefix::default();
+    assert_eq!(prefix.press(&control("a"), true, true), Press::Arm);
+    assert_eq!(prefix.press(&control("h"), true, true), Press::Disarm);
 }

@@ -32,6 +32,7 @@ use gpui_kit::component::{
     popover::Popover,
     progress::Progress,
     text::{MarkdownExtensions, TextView, TextViewStyle},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -96,6 +97,8 @@ pub struct SessionView {
     picker_focus: FocusHandle,
     /// Set from the close of a panel until the prompt takes the focus back.
     refocus: bool,
+    /// Whether the focus of the window is on it.
+    focused: bool,
     /// A `/model` or `/effort` that waits for the Agent to tell its settings, or to go through an
     /// apply. The composer keeps it meanwhile, and editing it there calls it off.
     waiting: Option<SharedString>,
@@ -108,6 +111,8 @@ pub struct SessionView {
     interrupt: Interrupt,
     /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
     closing_hint: Option<Task<()>>,
+    /// Set while it is in a Pane, which is narrow and may be low.
+    in_pane: bool,
     /// Holds the keys of a read-only Session, which has no prompt to hold them.
     read_only_focus: FocusHandle,
     composer: Entity<Composer>,
@@ -194,12 +199,14 @@ impl SessionView {
             panel: None,
             picker_focus: cx.focus_handle(),
             refocus: false,
+            focused: false,
             waiting: None,
             notice: None,
             spun: 0,
             spinning: None,
             interrupt: Interrupt::new(c_down),
             closing_hint: None,
+            in_pane: false,
             read_only_focus: cx.focus_handle(),
             composer,
             scroll: ScrollHandle::new(),
@@ -303,13 +310,41 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Another Session is shown in its place.
+    /// Draws it for a Pane, or for the whole of the left.
+    pub fn set_in_pane(&mut self, in_pane: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.in_pane, in_pane) != in_pane {
+            self.composer.update(cx, |composer, cx| {
+                composer.in_pane = in_pane;
+                cx.notify();
+            });
+            // A Pane has no button that it belongs to.
+            if matches!(self.panel, Some(Panel::Thoughts)) {
+                self.panel = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the focus of the window is on it. Where that leaves, its panel and what a next
+    /// key would do go too.
+    pub fn set_focused(&mut self, focused: bool) {
+        if std::mem::replace(&mut self.focused, focused) && !focused {
+            self.panel = None;
+            self.refocus = false;
+            self.interrupt.disarm();
+            self.closing_hint = None;
+        }
+    }
+
+    /// It is not on screen, so that nothing is to be sent for it later.
     pub fn hide(&mut self) {
-        self.panel = None;
-        self.refocus = false;
+        self.set_focused(false);
         self.waiting = None;
-        self.interrupt.disarm();
-        self.closing_hint = None;
+    }
+
+    /// Takes the files released anywhere on the Pane that holds it.
+    pub fn drop_target(&self) -> impl IntoElement + use<> {
+        Composer::drop_target(self.composer.clone())
     }
 
     /// Puts the cursor in the prompt input.
@@ -397,17 +432,22 @@ impl SessionView {
 
     /// Sends the command that waits, once it no longer has to.
     fn send_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ready = self.registry.read(cx).session(self.id).is_some_and(|s| {
+        let command = self.registry.read(cx).session(self.id).and_then(|s| {
             let c = &s.conversation;
-            self.waiting.as_ref().is_some_and(|text| {
-                model_command::interpret(text, c.offered_settings(), c.applying())
-                    != ModelCommand::Wait
-            })
+            let text = self.waiting.as_ref()?;
+            Some(model_command::interpret(
+                text,
+                c.offered_settings(),
+                c.applying(),
+            ))
         });
-        if !ready {
+        let Some(command) = command.filter(|command| *command != ModelCommand::Wait) else {
             return;
-        }
+        };
+        // The picker would take the focus. The input keeps the command instead.
+        let opens = matches!(command, ModelCommand::Open { .. });
         if let Some(text) = self.waiting.take()
+            && (self.focused || !opens)
             && self.composer.read(cx).value(cx) == text
         {
             self.send(&text, window, cx);
@@ -1025,6 +1065,7 @@ impl SessionView {
                 let entity = view.clone();
                 PermissionView {
                     permission: permission.clone(),
+                    in_pane: self.in_pane,
                     focus: keyed.then(|| self.permission_focus.clone()),
                     on_choose: Rc::new(move |choice, _, cx| view.read(cx).answer(request, choice)),
                     seen: Box::new(move |_, cx| {
@@ -1099,6 +1140,9 @@ fn controls(
     c: &ahi::conversation::Conversation,
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
+    // The model settings, cut off where the Pane is too narrow, and the Context Usage. The Thought
+    // Level is one for all Sessions, which the left shows.
+    in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Div {
     let models = c
@@ -1142,7 +1186,16 @@ fn controls(
             Button::new("model")
                 .ghost()
                 .xsmall()
-                .label(models)
+                .map(|button| {
+                    if in_pane {
+                        button
+                            .min_w_0()
+                            .px_0p5()
+                            .child(div().truncate().child(models))
+                    } else {
+                        button.label(models)
+                    }
+                })
                 .accessibility_label(tr("Model settings", "모델 설정")),
         )
         .content(move |_, window, cx| {
@@ -1158,11 +1211,23 @@ fn controls(
                 }
             })
         });
-    h_flex()
-        .flex_wrap()
-        .gap_1()
-        .child(model)
-        .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
+    h_flex().gap_1().map(|row| {
+        if in_pane {
+            let usage = usage(c, matches!(panel, Some(Panel::Usage)), false, true, cx);
+            row.justify_between()
+                .whitespace_nowrap()
+                .child(div().min_w_0().overflow_hidden().child(model))
+                .child(div().flex_none().child(usage))
+        } else {
+            // A popover is as wide as its label unless what holds it may be narrower: only so
+            // is a label that the row has no room for cut.
+            row.flex_wrap().child(div().min_w_0().child(model)).child(
+                div()
+                    .min_w_0()
+                    .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx)),
+            )
+        }
+    })
 }
 
 /// What stands below the composer's box: the usage, and what to tell about the settings.
@@ -1179,12 +1244,15 @@ fn status_line(
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(h_flex().child(usage(c, matches!(panel, Some(Panel::Usage)), bars, cx)));
+        .child(h_flex().child(usage(
+            c,
+            matches!(panel, Some(Panel::Usage)),
+            bars,
+            false,
+            cx,
+        )));
     if c.applying() && c.turn_open() {
-        line = line.child(tr(
-            "Model settings apply from the next prompt.",
-            "모델 설정은 다음 프롬프트부터 적용됩니다.",
-        ));
+        line = line.child(applies_next());
     }
     if let Some(error) = &c.setting_error {
         line = line.child(error.clone());
@@ -1196,20 +1264,92 @@ fn status_line(
         line = line.child(notice.to_owned());
     }
     if !c.default_failures.is_empty() {
-        line = line
-            .child(tr(
-                "Some Agent Model Defaults or Session settings could not be applied.",
-                "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
-            ))
-            .child(
-                v_flex()
-                    .id("agent-default-failures")
-                    .max_h(px(72.))
-                    .overflow_y_scroll()
-                    .children(c.default_failures.iter().cloned()),
-            );
+        line = line.child(defaults_failed()).child(
+            v_flex()
+                .id("agent-default-failures")
+                .max_h(px(72.))
+                .overflow_y_scroll()
+                .children(c.default_failures.iter().cloned()),
+        );
     }
     line
+}
+
+/// The one row below the box of a Pane, which has no room for two: an error ahead of a note, with
+/// all that there is to tell in its tooltip.
+fn pane_line(
+    c: &ahi::conversation::Conversation,
+    notice: Option<&str>,
+    closing_hint: Option<&str>,
+    cx: &Context<SessionView>,
+) -> Div {
+    let mut errors: Vec<String> = c.setting_error.iter().cloned().collect();
+    if !c.default_failures.is_empty() {
+        let failures = c.default_failures.join("\n");
+        errors.push(format!("{}\n{failures}", defaults_failed()));
+    }
+    let mut notes: Vec<String> = closing_hint.map(str::to_owned).into_iter().collect();
+    // A failed save is among the setting errors already.
+    if let Some(notice) = notice
+        && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
+    {
+        notes.push(notice.to_owned());
+    }
+    if c.applying() && c.turn_open() {
+        notes.push(applies_next().to_owned());
+    }
+    // Where it is cut off, its colour still says that something failed.
+    let color = if errors.is_empty() {
+        cx.theme().muted_foreground
+    } else {
+        cx.theme().danger
+    };
+    let all = [errors, notes].concat();
+    div()
+        .px_2()
+        .text_xs()
+        .text_color(color)
+        .children(all.first().map(|first| {
+            let row = first.replace('\n', " ");
+            cut_off("pane-line", row, all.join("\n"))
+        }))
+}
+
+fn applies_next() -> &'static str {
+    tr(
+        "Model settings apply from the next prompt.",
+        "모델 설정은 다음 프롬프트부터 적용됩니다.",
+    )
+}
+
+fn defaults_failed() -> &'static str {
+    tr(
+        "Some Agent Model Defaults or Session settings could not be applied.",
+        "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
+    )
+}
+
+/// A text beside the prompt. In a Pane it is one row, cut off where that is too narrow, with all of
+/// it in its tooltip.
+pub fn one_row(id: &'static str, text: String, in_pane: bool) -> AnyElement {
+    if !in_pane {
+        return text.into_any_element();
+    }
+    cut_off(id, text.replace('\n', " "), text)
+}
+
+/// `row`, cut off where the Pane is too narrow for it, with `all` in its tooltip.
+fn cut_off(id: &'static str, row: String, all: String) -> AnyElement {
+    div()
+        .id(id)
+        .truncate()
+        .tooltip(move |window, cx| {
+            let all = all.clone();
+            // Else a long one would be wider than the window.
+            Tooltip::new(all).max_w(px(400.)).build(window, cx)
+        })
+        .child(row)
+        .into_any_element()
 }
 
 /// The level of the Thoughts in the composer's box, and the popover above it that chooses it.
@@ -1279,26 +1419,40 @@ fn usage(
     c: &ahi::conversation::Conversation,
     open: bool,
     bars: bool,
+    // Only the percentage of the Context Usage, as there is no room for its name or for the Session
+    // and Account Usage: the left shows its own.
+    in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Popover {
     let context = c
         .context
         .map(|(used, size)| 100.0 * used as f64 / size as f64);
     let total = count(c.tokens.as_ref().map(|t| t.total));
+    // What the Pane's number is of.
+    let named = in_pane.then(|| {
+        let percent = context.map_or("—".into(), |percent| format!("{percent:.0}%"));
+        tr(format!("Context {percent}"), format!("컨텍스트 {percent}"))
+    });
+    let number = level("context-bar", context, bars, cx);
     let mut summary = h_flex()
         .flex_wrap()
         .gap_x_3()
-        .child(
+        .child(if in_pane {
+            number
+        } else {
             h_flex()
                 .gap_1()
                 .child(tr("Context", "컨텍스트"))
-                .child(level("context-bar", context, bars, cx)),
-        )
-        .child(tr(
-            format!("Session {total} tokens"),
-            format!("세션 {total} 토큰"),
-        ));
-    for (index, meter) in c.quota.iter().enumerate() {
+                .child(number)
+        })
+        .when(!in_pane, |summary| {
+            summary.child(tr(
+                format!("Session {total} tokens"),
+                format!("세션 {total} 토큰"),
+            ))
+        });
+    let meters = if in_pane { &[][..] } else { &c.quota };
+    for (index, meter) in meters.iter().enumerate() {
         summary = summary.child(h_flex().gap_1().child(meter.name.clone()).child(level(
             ("quota-bar", index),
             meter.percent,
@@ -1306,7 +1460,7 @@ fn usage(
             cx,
         )));
     }
-    if c.quota.is_empty() {
+    if c.quota.is_empty() && !in_pane {
         summary = summary.child(tr("Account —", "계정 —"));
     }
     let tokens = c.tokens.clone();
@@ -1331,7 +1485,13 @@ fn usage(
                 .xsmall()
                 .h_auto()
                 .min_h_5()
-                .accessibility_label(tr("Usage", "사용량"))
+                .map(|button| match named {
+                    Some(named) => button
+                        .px_0p5()
+                        .accessibility_label(named.clone())
+                        .tooltip(named),
+                    None => button.accessibility_label(tr("Usage", "사용량")),
+                })
                 .child(summary),
         )
         .content(move |_, _, cx| {
@@ -1473,10 +1633,9 @@ impl Render for SessionView {
             self.anchor = self.anchor.or_else(|| self.top_item());
         }
         let pending = session.conversation.pending_permission().map(|p| p.id);
+        let new_card = std::mem::replace(&mut self.keyed, pending) != pending;
         // The next card takes the keys over.
-        if std::mem::replace(&mut self.keyed, pending) != pending
-            && self.permission_focus.is_focused(window)
-        {
+        if new_card && self.permission_focus.is_focused(window) {
             self.reveal = Some(Reveal::Permission);
         }
         // A new Question is read from its top, unless the user is reading something else.
@@ -1484,20 +1643,27 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
+        // So is a request in a Pane, which may be too low to show its command from the end.
+        if new_card && pending.is_some() && self.in_pane {
+            self.pinned = self.following;
+        }
         self.rows = tool_group::rows(session.conversation.items(), working, level);
-        let pinned_row = waiting
-            .first()
-            .filter(|_| self.pinned)
-            .and_then(|(index, ..)| tool_group::row_of(&self.rows, *index));
+        let waiting_card = || {
+            let mut items = session.conversation.items().iter();
+            items.position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
+        };
+        let pinned_row = self
+            .pinned
+            .then(|| {
+                let asked = waiting.first().map(|(index, ..)| *index);
+                asked.or_else(|| self.in_pane.then(waiting_card).flatten())
+            })
+            .flatten()
+            .and_then(|index| tool_group::row_of(&self.rows, index));
         // The row of the card, and whether it is a form.
         let reveal = self.reveal.take().and_then(|reveal| match reveal {
             Reveal::Form(index) => Some((index, true)),
-            Reveal::Permission => session
-                .conversation
-                .items()
-                .iter()
-                .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
-                .map(|index| (index, false)),
+            Reveal::Permission => waiting_card().map(|index| (index, false)),
         });
         let reveal = reveal
             .and_then(|(index, form)| tool_group::row_of(&self.rows, index).map(|row| (row, form)));
@@ -1527,25 +1693,37 @@ impl Render for SessionView {
                 Row::Group(range) => self.tool_group(range.clone(), items, cx),
             })
             .collect();
-        let bars = window.viewport_size().width >= BARS_FROM;
-        let line = status_line(
-            &session.conversation,
-            self.notice.as_ref().map(|(notice, _)| notice.as_str()),
-            self.panel.as_ref(),
-            bars,
-            cx,
-        );
+        let bars = !self.in_pane && window.viewport_size().width >= BARS_FROM;
+        let notice = self.notice.as_ref().map(|(notice, _)| notice.as_str());
+        let closing_hint = self.closing_hint.is_some().then(|| {
+            tr(
+                "Press Ctrl+C again to close this Session",
+                "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
+            )
+        });
+        let line = if self.in_pane {
+            pane_line(&session.conversation, notice, closing_hint, cx)
+        } else {
+            let panel = self.panel.as_ref();
+            status_line(&session.conversation, notice, panel, bars, cx)
+        };
+        // A Pane with a box has it in its one row.
+        let closing_hint = closing_hint.filter(|_| !self.in_pane || read_only.is_some());
         let controls = controls(
             &session.conversation,
             self.panel.as_ref(),
             &self.picker_focus,
+            self.in_pane,
             cx,
         )
         .into_any_element();
         let turn_open = session.conversation.turn_open();
         let on_enter = on_enter(&self.composer.read(cx).value(cx), &session.conversation);
         let takes_images = session.conversation.takes_images;
-        let queue = queue_view::view(&session.queue, read_only.is_none(), cx);
+        let listing = self.in_pane && self.composer.read(cx).is_listing(cx);
+        let queue = (!listing)
+            .then(|| queue_view::view(&session.queue, read_only.is_none(), self.in_pane, cx))
+            .flatten();
         if working {
             self.spin(cx);
         }
@@ -1616,7 +1794,17 @@ impl Render for SessionView {
                         this.pinned = false;
                         this.anchor = None;
                     }))
-                    .p_4()
+                    .px_4()
+                    // A low Pane has little room for it.
+                    .map(|this| {
+                        if listing {
+                            this.py_0()
+                        } else if self.in_pane {
+                            this.py_2()
+                        } else {
+                            this.py_4()
+                        }
+                    })
                     .gap_4()
                     .children(rows)
                     .when(working, |this| {
@@ -1626,26 +1814,34 @@ impl Render for SessionView {
             .map(|this| match read_only {
                 Some(why) => this.children(queue).child(
                     div()
-                        .p_4()
+                        .map(|this| {
+                            if self.in_pane {
+                                this.px_2().py_1().text_xs()
+                            } else {
+                                this.p_4()
+                            }
+                        })
                         .text_color(cx.theme().muted_foreground)
-                        .child(why),
+                        .child(one_row("read-only", why.into(), self.in_pane)),
                 ),
                 None => this
                     .children(queue)
                     .child(self.composer.clone())
                     .child(line),
             })
-            .when(self.closing_hint.is_some(), |this| {
+            .when_some(closing_hint, |this, text| {
                 this.child(
                     div()
-                        .px_4()
-                        .pb_2()
+                        .map(|this| {
+                            if self.in_pane {
+                                this.px_2()
+                            } else {
+                                this.px_4().pb_2()
+                            }
+                        })
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr(
-                            "Press Ctrl+C again to close this Session",
-                            "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
-                        )),
+                        .child(one_row("closing-hint", text.into(), self.in_pane)),
                 )
             })
     }

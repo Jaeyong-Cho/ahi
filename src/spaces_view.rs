@@ -1,7 +1,8 @@
 //! The sidebar of Spaces and Sessions, and the tabs of one Space over the
-//! Terminal or the Session that is selected.
+//! Terminal or the Session that is selected, with the Panes of its Children.
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
+mod panes;
 mod shortcuts;
 
 use std::cell::RefCell;
@@ -15,6 +16,7 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
+use ahi::panes::{FIRST_SHARE, Panes};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use ahi::shortcuts::CKeyDown;
@@ -33,9 +35,9 @@ use gpui_kit::*;
 use smol::channel::{self, Receiver, Sender};
 
 use crate::agent_icon::agent_icon;
-use crate::session_view::SessionView;
 use crate::terminal_view::TerminalView;
 use crate::update_button::{UpdateButton, restart, warning};
+use panes::Shown;
 use shortcuts::Shortcuts;
 
 /// Whether the Server has Terminals: its shells need to outlive the window, which it does not yet
@@ -68,12 +70,15 @@ pub struct SpacesView {
     mismatch: Option<Mismatch>,
     /// Until the Server has answered, or has not.
     connecting: bool,
-    views: HashMap<SessionId, Entity<SessionView>>,
+    views: HashMap<SessionId, Shown>,
     /// `c` is down since a `Ctrl+C` in a Session view, on Linux.
     c_down: CKeyDown,
     terminals: HashMap<TerminalId, Entity<TerminalView>>,
-    selected: Option<Tab>,
-    /// The Session that the Server was last told this window shows.
+    /// `None` while there is nothing to show.
+    panes: Option<Panes>,
+    /// The share of the width that the Panes take, in every tab.
+    share: f32,
+    /// The Session that the Server was last told has the focus of this window.
     told_shown: Option<SessionId>,
     /// The tab of each Space that this window last had in front.
     front: HashMap<SpaceId, Tab>,
@@ -141,7 +146,7 @@ impl SpacesView {
         });
         let spaces_view = cx.weak_entity();
         let update = cx.new(|cx| UpdateButton::new(spaces_view, window, cx));
-        // Every change of what is selected notifies.
+        // Every change of what has the focus notifies.
         cx.observe_self(|this, _| this.tell_shown()).detach();
         let mut this = Self {
             machine,
@@ -159,7 +164,8 @@ impl SpacesView {
             views: HashMap::new(),
             c_down: CKeyDown::default(),
             terminals: HashMap::new(),
-            selected: None,
+            panes: None,
+            share: FIRST_SHARE,
             told_shown: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),
@@ -216,7 +222,7 @@ impl SpacesView {
         self.connecting = true;
         self.views.clear();
         self.terminals.clear();
-        self.selected = None;
+        self.panes = None;
         self.front.clear();
         self.collapsed.clear();
         self.collapsed_spaces.clear();
@@ -348,26 +354,26 @@ impl SpacesView {
             .into_any_element()
     }
 
-    /// Tells the Server that the user has the selected Session in front of them, once its turn is
-    /// over.
+    /// Tells the Server that the user has every Session on screen in front of them, once its turn
+    /// is over.
     fn see(&self, window: &Window, cx: &App) {
+        if !window.is_window_active() {
+            return;
+        }
         let registry = self.registry.read(cx);
-        let Some(Tab::Session(id)) = self.selected else {
-            return;
-        };
-        let Some(session) = registry.session(id) else {
-            return;
-        };
-        if session.status() == Status::Done && window.is_window_active() {
-            self.send(Request::Seen {
-                session: session.id,
-            });
+        for id in self.visible(cx) {
+            if registry
+                .session(id)
+                .is_some_and(|session| session.status() == Status::Done)
+            {
+                self.send(Request::Seen { session: id });
+            }
         }
     }
 
-    /// Tells the Server which Session this window shows, when that is another than it last told.
+    /// Tells the Server which Session has the focus, when that is another than it last told.
     fn tell_shown(&mut self) {
-        let shown = match self.selected {
+        let shown = match self.focused() {
             Some(Tab::Session(id)) => Some(id),
             _ => None,
         };
@@ -458,13 +464,15 @@ impl SpacesView {
 
     /// Does what a change that the Server told of asks of the window.
     fn follow(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        // Ahead of all that reads what is on screen, which may have closed or opened.
+        let left_there = self.settle(window, cx);
         match change {
             Change::SpaceAdded { space, yours: true } => self.show_space(space, window, cx),
             Change::SessionOpened { session, yours } => {
                 // A command in the Terminal in front of the user opens one in its place.
                 let opened = self.registry.read(cx).session(session);
                 let terminal = opened.and_then(|s| s.terminal).map(Tab::Terminal);
-                if yours || terminal.is_some_and(|tab| self.selected == Some(tab)) {
+                if yours || terminal.is_some_and(|tab| self.focused() == Some(tab)) {
                     self.select(Tab::Session(session), window, cx);
                 }
             }
@@ -486,8 +494,8 @@ impl SpacesView {
                 if there.is_none_or(|space| space.tabs().is_empty()) {
                     self.collapsed_spaces.remove(&space);
                 }
-                if self.selected == Some(tab) {
-                    self.selected = None;
+                if !left_there {
+                    self.panes = None;
                     let beside = self.registry.read(cx).space(space);
                     let beside = beside.and_then(|s| s.tab_beside(place));
                     if let Some(next) = beside.or_else(|| self.any_tab(cx)) {
@@ -510,7 +518,7 @@ impl SpacesView {
                 conversations,
                 problem,
             } => {
-                if let Some(view) = self.views.get(&session) {
+                if let Some(Shown { view, .. }) = self.views.get(&session) {
                     view.update(cx, |view, cx| view.listed(conversations, problem, cx));
                 }
             }
@@ -519,13 +527,13 @@ impl SpacesView {
                 file,
                 picture,
             } => {
-                if let Some(view) = self.views.get(&session) {
+                if let Some(Shown { view, .. }) = self.views.get(&session) {
                     view.update(cx, |view, cx| view.image_came(file, picture, cx));
                 }
             }
             Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
             Change::Unsent { session, prompt } => {
-                if let Some(view) = self.views.get(&session) {
+                if let Some(Shown { view, .. }) = self.views.get(&session) {
                     view.update(cx, |view, cx| view.take_back(prompt, window, cx));
                 }
             }
@@ -591,51 +599,11 @@ impl SpacesView {
         });
     }
 
-    fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let old = self.selected.replace(tab).filter(|old| *old != tab);
-        if let Some(space) = self.registry.read(cx).space_holding(tab) {
-            self.front.insert(space.id, tab);
-        }
-        if let Some(Tab::Session(old)) = old
-            && let Some(view) = self.views.get(&old)
-        {
-            view.update(cx, |view, _| view.hide());
-        }
-        let id = match tab {
-            Tab::Session(id) => id,
-            Tab::Terminal(id) => {
-                let view = self.terminals.entry(id).or_insert_with(|| {
-                    let (registry, requests) = (self.registry.clone(), self.requests.clone());
-                    cx.new(|cx| TerminalView::new(registry, id, requests, cx))
-                });
-                view.update(cx, |view, cx| view.focus(window, cx));
-                cx.notify();
-                return;
-            }
-        };
-        // Else it could be under a collapsed Parent, with no row to show it.
-        for ancestor in self.registry.read(cx).ancestors(id) {
-            self.collapsed.remove(&ancestor);
-        }
-        let view = self.views.entry(id).or_insert_with(|| {
-            let (registry, requests) = (self.registry.clone(), self.requests.clone());
-            let session = registry.read(cx).session(id);
-            let directory = session
-                .filter(|_| self.machine.is_none())
-                .map(|session| session.directory.clone());
-            let c_down = self.c_down.clone();
-            cx.new(|cx| SessionView::new(registry, id, requests, directory, c_down, window, cx))
-        });
-        view.update(cx, |view, cx| view.focus(window, cx));
-        self.see(window, cx);
-        cx.notify();
-    }
-
     /// The tab that stands for what is selected. A Child has none of its own: that of its oldest
     /// Parent stands for it.
     fn current_tab(&self, cx: &App) -> Option<Tab> {
         let registry = self.registry.read(cx);
-        Some(match self.selected? {
+        Some(match self.focused()? {
             Tab::Session(id) => Tab::Session(registry.ancestors(id).last().unwrap_or(id)),
             terminal => terminal,
         })
@@ -662,7 +630,7 @@ impl SpacesView {
 
     /// The tabs of the Space of what is selected.
     fn tab_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let space = self.registry.read(cx).space_holding(self.selected?)?;
+        let space = self.registry.read(cx).space_holding(self.focused()?)?;
         let current = self.current_tab(cx)?;
         let tabs = self.labelled_tabs(space, cx);
         let selected = tabs.iter().position(|(_, tab)| *tab == current);
@@ -871,7 +839,7 @@ impl SpacesView {
             None => name.clone(),
         };
         // It stands for what is selected in it, unless a row of that Session shows it.
-        let selected = self.selected.is_some_and(|tab| {
+        let selected = self.focused().is_some_and(|tab| {
             let has_row = matches!(tab, Tab::Session(session) if self.has_row(id, session, cx));
             space.holds(tab) && !has_row
         });
@@ -1069,7 +1037,7 @@ impl SpacesView {
             .ghost()
             .small()
             .w_full()
-            .selected(self.selected == Some(Tab::Session(id)))
+            .selected(self.focused() == Some(Tab::Session(id)))
             .accessibility_label(format!("{title}, {agent}, {word}, {space}"))
             .child(
                 h_flex()
@@ -1256,15 +1224,9 @@ fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
 }
 
 impl Render for SpacesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.selected.map(|tab| match tab {
-            Tab::Session(id) => self.views[&id].clone().into_any_element(),
-            Tab::Terminal(id) => div()
-                .flex_1()
-                .min_h_0()
-                .child(self.terminals[&id].clone())
-                .into_any_element(),
-        });
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_focus(window, cx);
+        let view = self.panes.map(|panes| self.main_view(panes, cx));
         let startable = TERMINALS || !self.agents.is_empty();
         let hint = !self.connecting && startable;
         let empty: SharedString = match (self.connecting, startable) {

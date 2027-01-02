@@ -1,5 +1,5 @@
-//! What the chords and the `Ctrl+A` prefix of `ahi::shortcuts` do to the window, and the list or
-//! the input that some of them put over it.
+//! What the keys of `ahi::shortcuts` do to the window, and the list or the input that some of them
+//! put over it.
 
 use ahi::keys::Key;
 use ahi::language::tr;
@@ -90,7 +90,12 @@ impl SpacesView {
             platform: stroke.modifiers.platform,
             ..Key::default()
         };
-        match self.shortcuts.prefix.press(&key, cfg!(target_os = "macos")) {
+        let registry = self.registry.read(cx);
+        let panes = self
+            .panes
+            .is_some_and(|panes| !panes.children(registry).is_empty());
+        let mac = cfg!(target_os = "macos");
+        match self.shortcuts.prefix.press(&key, mac, panes) {
             Press::Pass => return,
             Press::Arm => {
                 self.shortcuts.back = window.focused(cx);
@@ -139,7 +144,7 @@ impl SpacesView {
                 }
                 self.open_session(space, FIRST_AGENT);
             }
-            Command::CloseTab => match self.selected {
+            Command::CloseTab => match self.focused() {
                 // A tab ends with its shell, also where a Session takes the place of that.
                 Some(Tab::Session(id)) => {
                     let session = self.registry.read(cx).session(id);
@@ -176,7 +181,7 @@ impl SpacesView {
                 });
                 let listed: Vec<(SharedString, Tab, &Space)> = listed.collect();
                 let selected = self
-                    .selected
+                    .focused()
                     .and_then(|tab| listed.iter().position(|(_, _, space)| space.holds(tab)));
                 let rows = listed.into_iter().map(|(name, tab, _)| (name, tab));
                 let rows = rows.collect();
@@ -184,19 +189,26 @@ impl SpacesView {
             }
             Command::RenameTab => self.rename(window, cx),
             Command::CloseWindow => window.remove_window(),
+            Command::FocusPane(toward) => {
+                let registry = self.registry.read(cx);
+                let tab = self.panes.and_then(|panes| panes.toward(toward, registry));
+                if let Some(tab) = tab {
+                    self.select(tab, window, cx);
+                }
+            }
         }
     }
 
     /// The Space of what is selected.
     fn current_space(&self, cx: &App) -> Option<SpaceId> {
-        let space = self.registry.read(cx).space_holding(self.selected?)?;
+        let space = self.registry.read(cx).space_holding(self.focused()?)?;
         Some(space.id)
     }
 
     /// The tabs of the Space of what is selected, by their labels.
     fn current_tabs(&self, cx: &App) -> Vec<(SharedString, Tab)> {
         let registry = self.registry.read(cx);
-        let space = self.selected.and_then(|tab| registry.space_holding(tab));
+        let space = self.focused().and_then(|tab| registry.space_holding(tab));
         space.map_or_else(Vec::new, |space| self.labelled_tabs(space, cx))
     }
 

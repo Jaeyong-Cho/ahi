@@ -12,6 +12,7 @@ pub mod language;
 pub mod machines;
 pub mod mcp;
 pub mod model_command;
+pub mod panes;
 pub mod picks;
 pub mod prompt;
 pub mod protocol;

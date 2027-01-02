@@ -83,7 +83,7 @@ struct AttachedClient {
     /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
     /// them. A client that only commands the Server says none, and is no window.
     greeted: bool,
-    /// The Session that it has in front of the user.
+    /// The Session that has its focus.
     shows: Option<SessionId>,
 }
 
