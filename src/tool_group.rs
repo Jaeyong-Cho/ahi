@@ -13,8 +13,19 @@ pub enum Row {
     Group(Range<usize>),
 }
 
+/// The text of the Thought that the working row shows in place of a row of its own: the one still
+/// being written, at [`ThoughtLevel::Line`]. `working` says whether that row is drawn.
+pub fn working_thought(items: &[Item], working: bool, level: ThoughtLevel) -> Option<&str> {
+    match items.last() {
+        Some(Item::Thought { text, ended: false }) if working && level == ThoughtLevel::Line => {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
 /// The rows of the items, as `level` has the Thoughts. `working` says whether the working row is
-/// drawn after them, which at [`ThoughtLevel::Line`] is where a Thought that is still written shows.
+/// drawn after them, which may show the last one instead (see [`working_thought`]).
 ///
 /// A Tool Group is from one Tool Call to a later one with only Tool Calls and Thoughts that have
 /// no row of their own between them: the ended ones at [`ThoughtLevel::Line`], and all of them,
@@ -22,10 +33,8 @@ pub enum Row {
 pub fn rows(items: &[Item], working: bool, level: ThoughtLevel) -> Vec<Row> {
     use ThoughtLevel::*;
 
-    let items = match items {
-        [before @ .., Item::Thought { ended: false, .. }] if working && level == Line => before,
-        _ => items,
-    };
+    let shown = usize::from(working_thought(items, working, level).is_some());
+    let items = &items[..items.len() - shown];
     let hidden = |item: &Item| level == Hidden && matches!(item, Item::Thought { .. });
     let mut rows = Vec::new();
     let mut start = 0;
@@ -118,6 +127,14 @@ pub fn row_of(rows: &[Row], index: usize) -> Option<usize> {
     rows.iter().position(|row| match row {
         Row::Item(item) => *item == index,
         Row::Group(items) => items.contains(&index),
+    })
+}
+
+/// The row that shows the item at `index`, or else the first one that shows a later item.
+pub fn row_from(rows: &[Row], index: usize) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        Row::Item(item) => *item >= index,
+        Row::Group(items) => items.end > index,
     })
 }
 

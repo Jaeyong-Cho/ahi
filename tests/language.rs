@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ahi::conversation::elapsed_text;
+use ahi::conversation::{elapsed_text, thought_line};
 use ahi::language::{Language, tr};
 
 #[test]
@@ -14,6 +14,12 @@ fn switching_changes_the_texts() {
     assert_eq!(text(), "문서");
     Language::current().other().select();
     assert_eq!(text(), "Documents");
+
+    // A Thought with nothing but marks still has a line.
+    assert_eq!(thought_line("---", true), "Thought");
+    Language::Korean.select();
+    assert_eq!(thought_line("---", true), "추론");
+    Language::English.select();
 
     for (seconds, english, korean) in [
         (0, "0s", "0초"),

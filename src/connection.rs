@@ -60,45 +60,55 @@ const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 /// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi-cli start`, which
 /// the user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also
 /// asks for the [`SdkMessage`]s that tell of work in the background. Not where it cannot run that
-/// command, and so has no Child Session. Asks for summaries of its thinking too, unless the user
-/// has said how that is shown.
+/// command, and so has no Child Session. Asks for summaries of its thinking everywhere, unless the
+/// user has said how that is shown.
 fn claude_code_meta(name: Option<&str>, directory: &Path) -> Option<Meta> {
-    (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
-        let mut options = serde_json::json!({
-            "disallowedTools": ["Agent", "Workflow"],
-            "settings": {"autoMode": {"allow": ["$defaults",
-                "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
-                 this Session in ahi, which shows them every Child Session, to read and type into."
-            ]}},
-        });
-        if asks_for_summaries(
-            std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").as_deref(),
-            &claude_settings(directory),
-        ) {
-            options["extraArgs"] = serde_json::json!({"thinking-display": "summarized"});
-        }
+    if name != Some(CLAUDE_CODE) {
+        return None;
+    }
+    let mut claude_code = serde_json::Value::Null;
+    if cfg!(unix) {
         let messages = [
             "background_tasks_changed",
             "task_notification",
             "session_state_changed",
         ]
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
-        Meta::from_iter([(
-            "claudeCode".into(),
-            serde_json::json!({ "options": options, "emitRawSDKMessages": messages }),
-        )])
-    })
+        claude_code = serde_json::json!({
+            "options": {
+                "disallowedTools": ["Agent", "Workflow"],
+                "settings": {"autoMode": {"allow": ["$defaults",
+                    "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user \
+                     runs this Session in ahi, which shows them every Child Session, to read and \
+                     type into."
+                ]}},
+            },
+            "emitRawSDKMessages": messages,
+        });
+    }
+    if asks_for_summaries(
+        std::env::var_os("CLAUDE_CODE_THINKING_DISPLAY").as_deref(),
+        &claude_settings(directory),
+    ) {
+        claude_code["options"]["extraArgs"] = serde_json::json!({"thinking-display": "summarized"});
+    }
+    (!claude_code.is_null()).then(|| Meta::from_iter([("claudeCode".into(), claude_code)]))
 }
 
-/// The flag wins over both what the user can say: the variable `CLAUDE_CODE_THINKING_DISPLAY`,
-/// of which `display` is the value, and `showThinkingSummaries` in one of the `settings` files.
-/// Thinking that the user turned off stays off with it.
+/// The flag wins over what the user can say: the variable `CLAUDE_CODE_THINKING_DISPLAY`, of which
+/// `display` is the value, and in one of the `settings` files `showThinkingSummaries` or that
+/// variable in `env`. Thinking that the user turned off stays off with it.
 fn asks_for_summaries(display: Option<&OsStr>, settings: &[PathBuf]) -> bool {
     let says = |file: &PathBuf| {
         std::fs::read(file)
             .ok()
             .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
-            .is_some_and(|settings| settings.get("showThinkingSummaries").is_some())
+            .is_some_and(|settings| {
+                settings.get("showThinkingSummaries").is_some()
+                    || settings["env"]
+                        .get("CLAUDE_CODE_THINKING_DISPLAY")
+                        .is_some()
+            })
     };
     display.is_none() && !settings.iter().any(says)
 }
@@ -111,6 +121,8 @@ fn claude_settings(directory: &Path) -> Vec<PathBuf> {
         .or_else(|| Some(dirs::home_dir()?.join(".claude")));
     let managed = if cfg!(target_os = "macos") {
         "/Library/Application Support/ClaudeCode"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
     } else {
         "/etc/claude-code"
     };

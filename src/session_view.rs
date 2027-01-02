@@ -72,9 +72,9 @@ enum Panel {
 }
 
 /// The level of the Thoughts, which every [`SessionView`] follows.
-pub struct Thoughts(pub ThoughtLevel);
+pub struct ChosenThoughtLevel(pub ThoughtLevel);
 
-impl Global for Thoughts {}
+impl Global for ChosenThoughtLevel {}
 
 pub struct SessionView {
     /// Holds the Session: its conversation.
@@ -105,6 +105,11 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    /// The item that a change of the level of the Thoughts keeps at the top of the view, until the
+    /// user scrolls.
+    anchor: Option<usize>,
+    /// The level of the Thoughts as last drawn.
+    level: ThoughtLevel,
     diagrams: Diagrams,
     mockups: Mockups,
     /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
@@ -164,7 +169,7 @@ impl SessionView {
                 this.take_feedback(cx);
                 cx.notify();
             }),
-            cx.observe_global::<Thoughts>(|this, cx| {
+            cx.observe_global::<ChosenThoughtLevel>(|this, cx| {
                 this.flipped_thoughts.clear();
                 cx.notify();
             }),
@@ -186,6 +191,8 @@ impl SessionView {
             composer,
             scroll: ScrollHandle::new(),
             following: true,
+            anchor: None,
+            level: cx.global::<ChosenThoughtLevel>().0,
             diagrams: Diagrams::new(cx),
             mockups: Mockups::default(),
             chosen: HashMap::new(),
@@ -596,6 +603,20 @@ impl SessionView {
         }
     }
 
+    /// The first item of the row at the top of the view, as last drawn.
+    fn top_item(&self) -> Option<usize> {
+        // In the coordinates of the rows, which do not move with the scroll.
+        let top = self.scroll.bounds().top() - self.scroll.offset().y;
+        let row = self.rows.iter().enumerate().find(|&(row, _)| {
+            let bounds = self.scroll.bounds_for_item(row);
+            bounds.is_some_and(|bounds| bounds.bottom() > top + px(1.))
+        });
+        row.map(|(_, row)| match row {
+            Row::Item(index) => *index,
+            Row::Group(items) => items.start,
+        })
+    }
+
     /// Where the card of the item at `index` was last drawn.
     fn card_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
         let row = tool_group::row_of(&self.rows, index)?;
@@ -769,7 +790,7 @@ impl SessionView {
         group: Option<&str>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let full = cx.global::<Thoughts>().0 == ThoughtLevel::Full;
+        let full = cx.global::<ChosenThoughtLevel>().0 == ThoughtLevel::Full;
         let open = full != self.flipped_thoughts.contains(&index);
         let group = group.map(str::to_owned);
         let muted = cx.theme().muted_foreground;
@@ -828,7 +849,7 @@ impl SessionView {
         let calls: Vec<&ToolCall> = tool_group::calls(&items[range.clone()]).collect();
         let id = calls[0].id.clone();
         // A group holds hidden Thoughts without showing them.
-        let hidden = cx.global::<Thoughts>().0 == ThoughtLevel::Hidden;
+        let hidden = cx.global::<ChosenThoughtLevel>().0 == ThoughtLevel::Hidden;
         // What the user opened stays in view, until they fold the group.
         let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {
             calls
@@ -1076,7 +1097,7 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
         Line => tr("One line", "한 줄"),
         Full => tr("Full", "전체"),
     };
-    let level = cx.global::<Thoughts>().0;
+    let level = cx.global::<ChosenThoughtLevel>().0;
     let current = name(level);
     let view = cx.entity();
     Popover::new("thoughts-popover")
@@ -1109,9 +1130,7 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
                         .label(format!("{mark}{}", name(choice)))
                         .on_click(move |_, window, cx| {
                             view.update(cx, |this, cx| this.close_panel(window, cx));
-                            if choice != level {
-                                choose_thoughts(choice, cx);
-                            }
+                            choose_thoughts(choice, cx);
                         })
                 }))
         })
@@ -1119,7 +1138,11 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
 
 /// Has every Session show the Thoughts at `level`, from now on too.
 fn choose_thoughts(level: ThoughtLevel, cx: &mut App) {
-    cx.set_global(Thoughts(level));
+    // Setting it, even to what it was, would reset the opened Thoughts.
+    if cx.global::<ChosenThoughtLevel>().0 != level {
+        cx.set_global(ChosenThoughtLevel(level));
+    }
+    // Saved even then, so that it replaces a value that cannot be read.
     if let Some(file) = crate::config_file()
         && let Err(error) = config::save_thoughts(&file, level)
     {
@@ -1310,19 +1333,19 @@ impl Render for SessionView {
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.status() == Status::Working;
         let elapsed = session.conversation.turn_elapsed();
-        let level = cx.global::<Thoughts>().0;
-        let thought = match session.conversation.items().last() {
-            Some(Item::Thought { text, ended: false })
-                if working && level == ThoughtLevel::Line =>
-            {
-                Some(thought_line(text, false)).filter(|line| !line.is_empty())
-            }
-            _ => None,
-        };
+        let level = cx.global::<ChosenThoughtLevel>().0;
+        let thought = tool_group::working_thought(session.conversation.items(), working, level)
+            .map(|text| thought_line(text, false));
         if std::mem::replace(&mut self.loads, session.conversation.loads())
             != session.conversation.loads()
         {
             self.flipped_thoughts.clear();
+            self.anchor = None;
+        }
+        // Before `rows` are those of the new level. The observer of the level runs too late for
+        // this. An item that is still held has not been scrolled away from.
+        if std::mem::replace(&mut self.level, level) != level {
+            self.anchor = self.anchor.or_else(|| self.top_item());
         }
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
@@ -1404,6 +1427,7 @@ impl Render for SessionView {
         if let Some((row, form)) = reveal {
             self.following = false;
             self.pinned = false;
+            self.anchor = None;
             let view = self.scroll.bounds();
             match self.scroll.bounds_for_item(row) {
                 // A form is sent from its end. A permission request is read from its top.
@@ -1418,6 +1442,7 @@ impl Render for SessionView {
         } else if std::mem::take(&mut self.toggled) | self.mockups.take_toggled() {
             self.following = false;
             self.pinned = false;
+            self.anchor = None;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
@@ -1425,7 +1450,13 @@ impl Render for SessionView {
         if let Some(row) = pinned_row.filter(|_| reveal.is_none()) {
             self.scroll.scroll_to_top_of_item(row);
         } else if self.following {
+            self.anchor = None;
             self.scroll.scroll_to_bottom();
+        } else if let Some(row) = self
+            .anchor
+            .and_then(|index| tool_group::row_from(&self.rows, index))
+        {
+            self.scroll.scroll_to_top_of_item(row);
         }
         v_flex()
             .flex_1()
@@ -1447,6 +1478,7 @@ impl Render for SessionView {
                     .on_scroll(cx.listener(|this, _, _, _| {
                         this.following = false;
                         this.pinned = false;
+                        this.anchor = None;
                     }))
                     .p_4()
                     .gap_4()
