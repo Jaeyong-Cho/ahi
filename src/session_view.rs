@@ -72,9 +72,9 @@ enum Panel {
 }
 
 /// The level of the Thoughts, which every [`SessionView`] follows.
-pub struct Thoughts(pub ThoughtLevel);
+pub struct ChosenThoughtLevel(pub ThoughtLevel);
 
-impl Global for Thoughts {}
+impl Global for ChosenThoughtLevel {}
 
 pub struct SessionView {
     /// Holds the Session: its conversation.
@@ -164,7 +164,7 @@ impl SessionView {
                 this.take_feedback(cx);
                 cx.notify();
             }),
-            cx.observe_global::<Thoughts>(|this, cx| {
+            cx.observe_global::<ChosenThoughtLevel>(|this, cx| {
                 this.flipped_thoughts.clear();
                 cx.notify();
             }),
@@ -769,7 +769,7 @@ impl SessionView {
         group: Option<&str>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let full = cx.global::<Thoughts>().0 == ThoughtLevel::Full;
+        let full = cx.global::<ChosenThoughtLevel>().0 == ThoughtLevel::Full;
         let open = full != self.flipped_thoughts.contains(&index);
         let group = group.map(str::to_owned);
         let muted = cx.theme().muted_foreground;
@@ -828,7 +828,7 @@ impl SessionView {
         let calls: Vec<&ToolCall> = tool_group::calls(&items[range.clone()]).collect();
         let id = calls[0].id.clone();
         // A group holds hidden Thoughts without showing them.
-        let hidden = cx.global::<Thoughts>().0 == ThoughtLevel::Hidden;
+        let hidden = cx.global::<ChosenThoughtLevel>().0 == ThoughtLevel::Hidden;
         // What the user opened stays in view, until they fold the group.
         let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {
             calls
@@ -1076,7 +1076,7 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
         Line => tr("One line", "한 줄"),
         Full => tr("Full", "전체"),
     };
-    let level = cx.global::<Thoughts>().0;
+    let level = cx.global::<ChosenThoughtLevel>().0;
     let current = name(level);
     let view = cx.entity();
     Popover::new("thoughts-popover")
@@ -1119,7 +1119,7 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
 
 /// Has every Session show the Thoughts at `level`, from now on too.
 fn choose_thoughts(level: ThoughtLevel, cx: &mut App) {
-    cx.set_global(Thoughts(level));
+    cx.set_global(ChosenThoughtLevel(level));
     if let Some(file) = crate::config_file()
         && let Err(error) = config::save_thoughts(&file, level)
     {
@@ -1310,7 +1310,7 @@ impl Render for SessionView {
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.status() == Status::Working;
         let elapsed = session.conversation.turn_elapsed();
-        let level = cx.global::<Thoughts>().0;
+        let level = cx.global::<ChosenThoughtLevel>().0;
         let thought = tool_group::working_thought(session.conversation.items(), working, level)
             .map(|text| thought_line(text, false));
         if std::mem::replace(&mut self.loads, session.conversation.loads())
