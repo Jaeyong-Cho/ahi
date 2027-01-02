@@ -378,20 +378,17 @@ impl Space {
         tree
     }
 
-    /// The Status of `of` and all below it that the user is to see first: needs you, then done,
-    /// then working, then idle.
+    /// The Status of `of` and all below it that the user is to see first.
     pub fn most_urgent_status(&self, of: &Session) -> Status {
-        let urgency = |status: &Status| match status {
-            Status::NeedsYou => 3,
-            Status::Done => 2,
-            Status::Working => 1,
-            Status::Idle => 0,
-        };
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
-        let statuses = tree.iter().map(|(_, session)| session.status());
-        let most_urgent = statuses.max_by_key(urgency);
-        most_urgent.expect("`of` is in its own tree")
+        let tree = tree.into_iter().map(|(_, session)| session);
+        most_urgent(tree).expect("`of` is in its own tree")
+    }
+
+    /// The Status of all its Sessions that the user is to see first. `None` without any.
+    pub fn status(&self) -> Option<Status> {
+        most_urgent(&self.sessions)
     }
 
     /// What choosing it shows: the latest of its open Sessions, else its last Terminal.
@@ -417,6 +414,18 @@ impl Space {
             self.branch(child, depth + 1, tree);
         }
     }
+}
+
+/// The Status of `sessions` that the user is to see first: needs you, then done, then working,
+/// then idle.
+fn most_urgent<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Option<Status> {
+    let statuses = sessions.into_iter().map(Session::status);
+    statuses.max_by_key(|status| match status {
+        Status::NeedsYou => 3,
+        Status::Done => 2,
+        Status::Working => 1,
+        Status::Idle => 0,
+    })
 }
 
 #[derive(Default)]
