@@ -157,7 +157,7 @@ mod unix {
     /// The second line of each program, which tells it from those of the user.
     const MARK: &str = "# The command of a Terminal of ahi.";
 
-    /// `ahi shim <program> [<argument>...]`, which the program of that name in a Terminal runs.
+    /// `ahi-cli shim <program> [<argument>...]`, which the program of that name in a Terminal runs.
     pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         let name = args.next();
         let named = Program::ALL
@@ -257,7 +257,7 @@ mod unix {
 
     fn with_commands(ahi: &Path, terminal: &str) -> io::Result<CommandBuilder> {
         let shim = ahi.join("shim");
-        let exe = quoted(&std::env::current_exe()?);
+        let exe = quoted(&crate::cli::program()?);
         for program in Program::ALL {
             let name = program.name();
             let script = format!("#!/bin/sh\n{MARK}\nexec {exe} shim {name} \"$@\"\n");

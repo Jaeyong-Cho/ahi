@@ -31,10 +31,10 @@ impl fmt::Display for Mismatch {
         let server = &self.version;
         f.write_str(&tr(
             format!(
-                "The Server is ahi {server}, and this is ahi {VERSION}. `ahi server stop` ends it."
+                "The Server is ahi {server}, and this is ahi {VERSION}. `ahi-cli server stop` ends it."
             ),
             format!(
-                "Server는 ahi {server}, 이 프로그램은 ahi {VERSION}입니다. `ahi server stop`으로 끝낼 수 있습니다."
+                "Server는 ahi {server}, 이 프로그램은 ahi {VERSION}입니다. `ahi-cli server stop`으로 끝낼 수 있습니다."
             ),
         ))
     }
@@ -119,8 +119,8 @@ pub fn remote(machine: &Machine) -> io::Result<(Client, Snapshot)> {
     }
 }
 
-/// Attaches to the Server that `command` carries on its standard input and output, as `ahi connect`
-/// does.
+/// Attaches to the Server that `command` carries on its standard input and output, as `ahi-cli
+/// connect` does.
 #[cfg(unix)]
 pub fn through(command: Command) -> io::Result<(Client, Snapshot)> {
     unix::through(command)
@@ -339,8 +339,8 @@ mod unix {
                 let log = directory.join("server.log");
                 let log = log.display();
                 return Err(io::Error::other(tr(
-                    format!("no answer from `ahi server`, see {log}"),
-                    format!("`ahi server`가 응답하지 않습니다. {log}을(를) 확인하세요"),
+                    format!("no answer from `ahi-cli server`, see {log}"),
+                    format!("`ahi-cli server`가 응답하지 않습니다. {log}을(를) 확인하세요"),
                 )));
             }
             // One that exited may have found the last one still there.

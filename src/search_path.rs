@@ -35,3 +35,16 @@ fn runs(file: &Path) -> bool {
 fn runs(file: &Path) -> bool {
     file.is_file()
 }
+
+/// Has this process, and what it starts, search [`with_homebrew`] too, on macOS.
+///
+/// # Safety
+///
+/// No other thread may have started.
+pub unsafe fn add_homebrew() {
+    if cfg!(target_os = "macos") {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // SAFETY: the caller's.
+        unsafe { std::env::set_var("PATH", with_homebrew(path)) };
+    }
+}

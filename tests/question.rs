@@ -93,7 +93,7 @@ fn a_question_with_a_mockup_that_cannot_be_read_says_where_in_each() {
     let body = "```mockup\n{\"type\": \"text\",}\n```\n\n```mockup\n[]\n```";
     let written = json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]});
 
-    // Read from text, as `ahi ask` does, so that serde_json could add a position of its own.
+    // Read from text, as `ahi-cli ask` does, so that serde_json could add a position of its own.
     let why = serde_json::from_str::<Question>(&written.to_string())
         .unwrap_err()
         .to_string();

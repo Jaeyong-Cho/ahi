@@ -74,7 +74,7 @@ pub struct Session {
     pub parent: Option<SessionId>,
     /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
     pub open: bool,
-    /// Whether its latest turn ended and no `ahi wait` of its Parent has told of it.
+    /// Whether its latest turn ended and no `ahi-cli wait` of its Parent has told of it.
     pub untold: bool,
     /// Whether a turn of it ended since this Server started. Not stored.
     pub ended_since_start: bool,
@@ -98,7 +98,7 @@ pub struct Session {
     /// The Role its Agent is to have. With one, `settings` holds only what was asked for, as the
     /// Role says the rest. `None` in a mirror.
     role: Option<String>,
-    /// What the Store and `ahi` know it by, the same in every run. Empty in a mirror.
+    /// What the Store and `ahi-cli` know it by, the same in every run. Empty in a mirror.
     key: String,
     /// That of `parent`. Empty in a mirror.
     parent_key: Option<String>,
@@ -719,7 +719,7 @@ impl Registry {
                 problem,
             },
             Message::Resumed { session } => Change::Resumed(session),
-            // Only for `ahi`.
+            // Only for `ahi-cli`.
             Message::Started { .. }
             | Message::Sent { .. }
             | Message::Waited(_)
@@ -1368,7 +1368,7 @@ impl Registry {
         sessions.find(|session| session.id == id)
     }
 
-    /// The Session that `ahi` names `key`.
+    /// The Session that `ahi-cli` names `key`.
     pub fn keyed(&self, key: &str) -> Option<&Session> {
         self.sessions().find(|session| session.key == key)
     }
@@ -1383,7 +1383,7 @@ impl Registry {
         std::iter::successors(parent(id), move |&id| parent(id))
     }
 
-    /// What `ahi` names the Session of `id`.
+    /// What `ahi-cli` names the Session of `id`.
     pub fn key(&self, id: SessionId) -> Option<&str> {
         self.session(id).map(|session| session.key.as_str())
     }

@@ -89,18 +89,22 @@ jobs:
       - run: cargo test --release --locked
       - if: runner.os == 'Windows'
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\ahi.iss'
+      # It installs for the user of the runner, which is thrown away.
+      - if: runner.os == 'Windows'
+        run: cargo test --release --locked --test install_app_windows -- --ignored
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: ahi-windows
           path: |
-            target/release/ahi.exe
+            target/release/ahi-app.exe
+            target/release/ahi-cli.exe
             target/release/ahi-windows-x64-setup.exe
           if-no-files-found: error
       - if: runner.os == 'Linux'
         run: |
           tar -czf target/ahi-linux-x64.tar.gz \
-            -C "$PWD/target/release" ahi -C "$PWD/assets" ahi.desktop icon.svg
+            -C "$PWD/target/release" ahi-app ahi-cli -C "$PWD/assets" ahi.desktop icon.svg
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
@@ -124,7 +128,9 @@ jobs:
           merge-multiple: true
       - run: |
           version=$(scripts/release-check.sh)
-          mv dist/ahi.exe dist/ahi-windows-x64.exe
+          for program in ahi-app ahi-cli; do
+            mv "dist/$program.exe" "dist/$program-windows-x64.exe"
+          done
           # The draft that scripts/release.sh made, with the dmg built from this commit.
           draft=$(gh release view "v$version" --json targetCommitish,assets \
             --jq '.targetCommitish + " " + ([.assets[].name] | join(" "))')
