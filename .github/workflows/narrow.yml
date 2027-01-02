@@ -1,0 +1,31 @@
+name: narrow
+on:
+  push:
+    branches: ['ci/review-fix*']
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-tests
+          save-if: false
+      - shell: powershell
+        run: |
+          $text = -join [char[]](0xD55C, 0xAE00)
+          "5.1 default $($OutputEncoding.WebName), console input $([Console]::InputEncoding.WebName)"
+          $text | python -c "import sys; print(sys.stdin.buffer.read().hex())"
+          $OutputEncoding = [Text.UTF8Encoding]::new()
+          "5.1 set"
+          $text | python -c "import sys; print(sys.stdin.buffer.read().hex())"
+      - shell: pwsh
+        run: |
+          $text = -join [char[]](0xD55C, 0xAE00)
+          "7 default $($OutputEncoding.WebName), console input $([Console]::InputEncoding.WebName)"
+          $text | python -c "import sys; print(sys.stdin.buffer.read().hex())"
+      - run: cargo build --release --locked --example fake_agent
+      - run: cargo test --release --locked --no-fail-fast --test server --test mcp -- --nocapture closing_asks outlives_the_server killed_server korean_reaches byte_order the_instructions
+      - if: always()
+        run: cargo test --release --locked --test server -- --ignored --nocapture an_agent_installed
