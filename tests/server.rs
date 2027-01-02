@@ -1493,6 +1493,15 @@ fn ahi_connect_that_fails_says_why() {
 }
 
 #[test]
+fn ahi_connect_that_says_more_than_utf_8_keeps_what_it_said() {
+    // By `sh` on Windows too, that of Git, whose `printf` writes the byte itself.
+    let mut command = Command::new("sh");
+    command.args(["-c", r"printf 'no \377 host' >&2; exit 255"]);
+    let error = client::through(command).err().unwrap().to_string();
+    assert_eq!(error, "no \u{fffd} host");
+}
+
+#[test]
 fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     let home = Home::new("[]");
     std::fs::create_dir(home.0.path().join("proj")).unwrap();

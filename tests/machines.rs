@@ -48,6 +48,30 @@ fn lists_the_hosts_of_ssh_and_those_of_config_toml() {
     );
 }
 
+/// As PowerShell 5 writes a file.
+#[test]
+fn lists_the_first_host_of_a_file_with_a_byte_order_mark() {
+    let home = tempfile::tempdir().unwrap();
+    write(&home.path().join(".ssh/config"), "\u{feff}Host first\n");
+
+    let found = machines::list(home.path(), &Config::load(&home.path().join("config.toml")));
+
+    assert_eq!(found, [machine("first", "first", None)]);
+}
+
+/// A backslash separates only on Windows, and is part of a name elsewhere.
+#[test]
+fn includes_a_file_of_the_home_by_the_separators_of_this_system() {
+    let home = tempfile::tempdir().unwrap();
+    write(&home.path().join(".ssh/config"), "Include ~\\.ssh\\more\n");
+    write(&home.path().join(".ssh/more"), "Host far\n");
+
+    let found = machines::list(home.path(), &Config::load(&home.path().join("config.toml")));
+
+    let far = [machine("far", "far", None)];
+    assert_eq!(found, far[..usize::from(cfg!(windows))]);
+}
+
 #[test]
 fn ssh_notices_a_link_that_dropped_or_never_comes_up() {
     let ssh = Machine::of("box".into()).ssh();
