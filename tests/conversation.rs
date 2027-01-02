@@ -173,7 +173,7 @@ fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
     conversation.apply(Event::ReplyChunk("yes".into()));
     conversation.apply(Event::ThoughtChunk("```mockup\nnot json\n```".into()));
 
-    assert_eq!(conversation.latest_reply(), Some("yes"));
+    assert_eq!(conversation.latest_reply().as_deref(), Some("yes"));
     assert_eq!(conversation.correction_due(), None);
 
     conversation.close();
@@ -181,6 +181,27 @@ fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
     assert_eq!(
         conversation.items()[2],
         thought("```mockup\nnot json\n```", true)
+    );
+}
+
+#[test]
+fn a_reply_that_only_thoughts_cut_is_one() {
+    let mut conversation = Conversation::default();
+    for event in [
+        Event::Prompted("hi".into()),
+        Event::ReplyChunk("before".into()),
+        Event::ToolCalled(call("1", "t", ToolKind::Read, ToolStatus::Completed)),
+        Event::ReplyChunk("first".into()),
+        Event::ThoughtChunk("hm".into()),
+        Event::ReplyChunk("second".into()),
+        Event::ThoughtChunk("done".into()),
+    ] {
+        conversation.apply(event);
+    }
+
+    assert_eq!(
+        conversation.latest_reply().as_deref(),
+        Some("first\n\nsecond")
     );
 }
 

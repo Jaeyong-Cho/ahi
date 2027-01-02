@@ -293,15 +293,28 @@ impl Conversation {
         self.items.is_empty() && !self.working
     }
 
-    /// The last Reply of the latest turn, as far as it is written.
-    pub fn latest_reply(&self) -> Option<&str> {
+    /// The last Reply of the latest turn, as far as it is written. One that only Thoughts cut is
+    /// whole, its parts a blank line apart.
+    pub fn latest_reply(&self) -> Option<String> {
         let newest_first = self.items.iter().rev();
-        newest_first
+        let mut parts = Vec::new();
+        let mut cut = true;
+        for item in newest_first
             .take_while(|item| !matches!(item, Item::User(_)))
-            .find_map(|item| match item {
-                Item::Reply { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
+            .skip_while(|item| !matches!(item, Item::Reply { .. }))
+        {
+            match item {
+                Item::Reply { text, .. } if cut => {
+                    parts.push(text.as_str());
+                    cut = false;
+                }
+                Item::Thought { .. } => cut = true,
+                // Another Reply right before is one of its own, as one after background work is.
+                _ => break,
+            }
+        }
+        parts.reverse();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// The prompt that has the Agent correct the Mockups of its Replies to the latest prompt of

@@ -4172,7 +4172,7 @@ fn a_reopened_child_has_a_tab_of_its_own_and_keeps_it() {
         s.conversation.items().len() == before + 2 && done(s)
     });
     let conversation = window.session(child).conversation.latest_reply();
-    let acp = conversation.unwrap().to_owned();
+    let acp = conversation.unwrap();
     window.client.send(Request::Close { session: child });
     while window.registry.session(child).is_some() {
         window.next();
