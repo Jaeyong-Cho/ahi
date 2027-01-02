@@ -1,7 +1,7 @@
 use ahi::conversation::ThoughtLevel::{Full, Hidden, Line};
 use ahi::conversation::{Item, ToolCall, ToolContent, ToolKind, ToolStatus};
 use ahi::language::Language;
-use ahi::tool_group::{Row, Summary, row_of, rows, summary, working_thought};
+use ahi::tool_group::{Row, Summary, row_from, row_of, rows, summary, working_thought};
 
 fn call(kind: ToolKind) -> Item {
     titled(kind, ToolStatus::Completed, "title")
@@ -265,4 +265,26 @@ fn a_group_is_summed_up_in_the_current_language() {
     let korean = summary(&unfinished);
     assert_eq!(korean.failed.as_deref(), Some("실패 2개"));
     assert_eq!(korean.stopped.as_deref(), Some("중단 1개"));
+}
+
+#[test]
+fn an_item_without_a_row_is_followed_by_the_next_one_that_has_it() {
+    let items = [
+        thought(true),
+        call(ToolKind::Read),
+        thought(true),
+        call(ToolKind::Read),
+        reply(),
+        thought(true),
+        reply(),
+    ];
+    let found = |level, index| row_from(&rows(&items, false, level), index);
+
+    // The group that holds it, or its own row.
+    assert_eq!(found(Line, 2), Some(1));
+    assert_eq!(found(Full, 2), Some(2));
+    // A hidden one has none.
+    assert_eq!(found(Hidden, 0), Some(0));
+    assert_eq!(found(Hidden, 5), Some(2));
+    assert_eq!(found(Hidden, 7), None);
 }

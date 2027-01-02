@@ -130,6 +130,14 @@ pub fn row_of(rows: &[Row], index: usize) -> Option<usize> {
     })
 }
 
+/// The row that shows the item at `index`, or else the first one that shows a later item.
+pub fn row_from(rows: &[Row], index: usize) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        Row::Item(item) => *item >= index,
+        Row::Group(items) => items.end > index,
+    })
+}
+
 /// A Tool Call that edits a file is never part of a Tool Group.
 fn groupable(item: &Item) -> bool {
     let diff = |content: &ToolContent| matches!(content, ToolContent::Diff { .. });

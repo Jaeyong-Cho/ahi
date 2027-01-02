@@ -105,6 +105,11 @@ pub struct SessionView {
     scroll: ScrollHandle,
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
+    /// The item that a change of the level of the Thoughts keeps at the top of the view, until the
+    /// user scrolls.
+    anchor: Option<usize>,
+    /// The level of the Thoughts as last drawn.
+    level: ThoughtLevel,
     diagrams: Diagrams,
     mockups: Mockups,
     /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
@@ -186,6 +191,8 @@ impl SessionView {
             composer,
             scroll: ScrollHandle::new(),
             following: true,
+            anchor: None,
+            level: cx.global::<ChosenThoughtLevel>().0,
             diagrams: Diagrams::new(cx),
             mockups: Mockups::default(),
             chosen: HashMap::new(),
@@ -594,6 +601,20 @@ impl SessionView {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// The first item of the row at the top of the view, as last drawn.
+    fn top_item(&self) -> Option<usize> {
+        // In the coordinates of the rows, which do not move with the scroll.
+        let top = self.scroll.bounds().top() - self.scroll.offset().y;
+        let row = self.rows.iter().enumerate().find(|&(row, _)| {
+            let bounds = self.scroll.bounds_for_item(row);
+            bounds.is_some_and(|bounds| bounds.bottom() > top + px(1.))
+        });
+        row.map(|(_, row)| match row {
+            Row::Item(index) => *index,
+            Row::Group(items) => items.start,
+        })
     }
 
     /// Where the card of the item at `index` was last drawn.
@@ -1317,6 +1338,12 @@ impl Render for SessionView {
             != session.conversation.loads()
         {
             self.flipped_thoughts.clear();
+            self.anchor = None;
+        }
+        // Before `rows` are those of the new level. The observer of the level runs too late for
+        // this. An item that is still held has not been scrolled away from.
+        if std::mem::replace(&mut self.level, level) != level {
+            self.anchor = self.anchor.or_else(|| self.top_item());
         }
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
@@ -1398,6 +1425,7 @@ impl Render for SessionView {
         if let Some((row, form)) = reveal {
             self.following = false;
             self.pinned = false;
+            self.anchor = None;
             let view = self.scroll.bounds();
             match self.scroll.bounds_for_item(row) {
                 // A form is sent from its end. A permission request is read from its top.
@@ -1412,6 +1440,7 @@ impl Render for SessionView {
         } else if std::mem::take(&mut self.toggled) | self.mockups.take_toggled() {
             self.following = false;
             self.pinned = false;
+            self.anchor = None;
         } else {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
@@ -1419,7 +1448,13 @@ impl Render for SessionView {
         if let Some(row) = pinned_row.filter(|_| reveal.is_none()) {
             self.scroll.scroll_to_top_of_item(row);
         } else if self.following {
+            self.anchor = None;
             self.scroll.scroll_to_bottom();
+        } else if let Some(row) = self
+            .anchor
+            .and_then(|index| tool_group::row_from(&self.rows, index))
+        {
+            self.scroll.scroll_to_top_of_item(row);
         }
         v_flex()
             .flex_1()
@@ -1441,6 +1476,7 @@ impl Render for SessionView {
                     .on_scroll(cx.listener(|this, _, _, _| {
                         this.following = false;
                         this.pinned = false;
+                        this.anchor = None;
                     }))
                     .p_4()
                     .gap_4()
