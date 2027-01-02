@@ -557,7 +557,14 @@ impl SpacesView {
                     view.update(cx, |view, cx| view.take_back(prompt, window, cx));
                 }
             }
-            Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),
+            Change::NeedsYou(id) => {
+                let notice = self.registry.read(cx).needs_you_notice(id);
+                show_notice(id, notice, cx);
+            }
+            Change::TurnOver { session, failed } if !window.is_window_active() => {
+                let notice = self.registry.read(cx).turn_over_notice(session, failed);
+                show_notice(session, notice, cx);
+            }
             Change::Problem(problem) => self.report(problem, cx),
             _ => {}
         }
@@ -1254,9 +1261,9 @@ fn close_on_quit(client: Rc<RefCell<Option<Client>>>, cx: &mut App) -> Subscript
     })
 }
 
-/// The OS notification that a Session needs the user.
-fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
-    let Some((title, body)) = registry.needs_you_notice(id) else {
+/// Shows the OS notification of the Session, which `notice` is the title and body of.
+fn show_notice(id: SessionId, notice: Option<(String, String)>, cx: &App) {
+    let Some((title, body)) = notice else {
         return;
     };
     cx.show_system_notification(SystemNotification {

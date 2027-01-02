@@ -309,6 +309,11 @@ pub enum Message {
         session: SessionId,
         event: Event,
     },
+    /// A turn of the Session completed or failed, and no other follows it by itself.
+    TurnOver {
+        session: SessionId,
+        failed: bool,
+    },
     /// The Queued Prompts of the Session are now these.
     Queue {
         session: SessionId,

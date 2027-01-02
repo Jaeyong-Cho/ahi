@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
-use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
+use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus, TurnEnd};
 use ahi::picks::Picks;
 use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
 use ahi::protocol::{
@@ -683,6 +683,117 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
             .iter()
             .any(|argument| argument.contains("watched"))
     );
+}
+
+impl Window {
+    /// The next turn that the Server tells is over: of which Session, and whether it failed.
+    fn turn_over(&mut self) -> (SessionId, bool) {
+        loop {
+            if let Change::TurnOver { session, failed } = self.next() {
+                return (session, failed);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_server_notifies_of_a_turn_that_is_over_only_while_no_window_is_attached() {
+    let home = Home::new(
+        r#"[
+            {"when": ["watched broken", [{"fail": "boom"}]]},
+            {"when": ["fine", [{"await_file": "fine"}, {"wait": 500}]]},
+            {"when": ["broken", [{"await_file": "broken"}, {"fail": "boom"}]]}
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+
+    // The window tells of these itself.
+    let mut window = home.window();
+    for (text, failed) in [("watched", false), ("watched broken", true)] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        assert_eq!(window.turn_over(), (session, failed));
+    }
+
+    for text in ["fine", "broken"] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        window.until(session, |s| s.conversation.items().len() == 1);
+    }
+    window.client.close();
+
+    std::fs::write(home.0.path().join("fine"), "").unwrap();
+    let arguments = home.notified("완료: fine");
+    // The Space is at home.
+    assert!(arguments.ends_with(&["~".into(), "완료: fine".into()]));
+
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    std::fs::write(home.0.path().join("broken"), "").unwrap();
+    let arguments = home.notified("Failed: broken");
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument.contains("watched"))
+    );
+}
+
+#[test]
+fn a_turn_with_queued_prompts_after_it_is_not_told_of_as_over() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("two", true)));
+    // Told once: the next is that of a later turn.
+    window.prompt(id, "three");
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("three", true)));
+}
+
+#[test]
+fn a_cancelled_turn_a_child_and_a_loaded_history_are_not_told_of_as_over() {
+    let home = Home::new(
+        r#"[
+            {"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}]},
+            {"when": ["stop", [{"wait": 60000}]]},
+            {"when": ["quit", ["cancelled"]]},
+            {"when": ["go", [{"ahi": ["start", "child"]}, {"ahi": ["wait"]}]]},
+            {"when": ["fine", [{"reply": "ok"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let ok = reply("ok", true);
+
+    // By the user, then by the Agent itself.
+    for text in ["stop", "quit"] {
+        window.prompt(id, text);
+        if text == "stop" {
+            window.client.send(Request::Cancel { session: id });
+        }
+        window.until(id, |s| s.conversation.turn_end == Some(TurnEnd::Cancelled));
+        window.prompt(id, "fine");
+        assert_eq!(window.turn_over(), (id, false));
+        assert_eq!(window.items(id).last(), Some(&ok), "after {text}");
+    }
+
+    // The turn of the Child is over before that of its Parent.
+    window.prompt(id, "go");
+    assert_eq!(window.turn_over(), (id, false));
+
+    let resumed = resume_in_place(&mut window, id, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+    window.prompt(resumed, "fine");
+    assert_eq!(window.turn_over(), (resumed, false));
+    assert_eq!(window.items(resumed).last(), Some(&ok));
 }
 
 #[test]
