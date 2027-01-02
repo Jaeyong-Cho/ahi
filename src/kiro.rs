@@ -24,6 +24,10 @@ ends.
 const COMMANDS_OF_KIRO: &str = "
 You have no tool for subagents: when a skill asks for a subagent, `ahi-cli start` each part \
 instead, then `ahi-cli wait`. `--role` is not for Kiro.
+
+`ahi-cli ask` and `ahi-cli wait` can take long. Give the shell command that runs one a `timeout` of \
+1800000, and leave `run_in_background` false: a command in the background does not keep your turn \
+open.
 ";
 
 /// Writes the agent where Kiro looks for it, and says where that is.
