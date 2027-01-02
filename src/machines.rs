@@ -98,6 +98,8 @@ fn read(file: &Path, home: &Path, depth: usize, found: &mut Vec<(String, bool)>)
     let Ok(text) = fs::read_to_string(file) else {
         return;
     };
+    // PowerShell 5 writes a byte order mark, which `ssh` reads past.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     // Where those that the current `Host` line names start and end.
     let mut block = 0..0;
     for line in text.lines() {
@@ -121,7 +123,10 @@ fn read(file: &Path, home: &Path, depth: usize, found: &mut Vec<(String, bool)>)
             }
             "include" if depth < MAX_DEPTH => {
                 for pattern in arguments {
-                    let path = match pattern.strip_prefix("~/") {
+                    let of_home = pattern
+                        .strip_prefix('~')
+                        .and_then(|rest| rest.strip_prefix(std::path::is_separator));
+                    let path = match of_home {
                         Some(rest) => home.join(rest),
                         None => home.join(".ssh").join(pattern),
                     };
