@@ -20,6 +20,7 @@ use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::image_view;
@@ -34,6 +35,8 @@ const LEFT_ROWS: (usize, usize) = (2, 12);
 /// checks use, and one while a list needs the room.
 const PANE_ROWS: (usize, usize) = (1, 3);
 const PANE_ROWS_BESIDE_LIST: (usize, usize) = (1, 1);
+/// The side of a small image in a Pane.
+const PANE_IMAGE: Pixels = px(40.);
 
 pub enum ComposerEvent {
     /// `Enter`, or the send or queue button, on this text. It stays until [`Composer::clear`].
@@ -133,7 +136,8 @@ struct Choice {
 
 pub struct Composer {
     prompt: Entity<TextareaState>,
-    /// Set in a Pane, which may be low: the input starts smaller there and grows less.
+    /// Set in a Pane, which is narrow and may be low: the box is tighter there, its input grows
+    /// less and its attached images are smaller.
     pub in_pane: bool,
     /// The rows of the input, as they were last given.
     rows: (usize, usize),
@@ -149,6 +153,8 @@ pub struct Composer {
     selected: usize,
     /// Of the list, which scrolls where a low Pane has no room for all of it.
     scroll: ScrollHandle,
+    /// Set from a turn of the wheel over the list until the mark moves.
+    wheeled: bool,
     /// Where the token started whose list `Esc` closed.
     dismissed: Option<usize>,
     /// Set while `/resume` picks: the input then filters what it lists.
@@ -194,6 +200,7 @@ impl Composer {
             listed_for: None,
             selected: 0,
             scroll: ScrollHandle::new(),
+            wheeled: false,
             dismissed: None,
             past: None,
             turn_open: false,
@@ -363,6 +370,12 @@ impl Composer {
         cx.notify();
     }
 
+    /// Whether a list is open above the input, or `/resume` waits for one. A low Pane then has
+    /// room for nothing else above the box, and for no attached images in it.
+    pub fn is_listing(&self, cx: &App) -> bool {
+        self.past.is_some() || self.menu(cx).is_some()
+    }
+
     fn menu(&self, cx: &App) -> Option<Menu> {
         let (token, choices) = match &self.past {
             Some(past) => (None, self.past_choices(past, cx)),
@@ -465,6 +478,7 @@ impl Composer {
     /// Marks the choice at `index`, and scrolls its row into view.
     fn mark(&mut self, index: usize) {
         self.selected = index;
+        self.wheeled = false;
         // The list starts with the first that it shows.
         self.scroll.scroll_to_item(index.min(LISTED - 1));
     }
@@ -772,6 +786,7 @@ impl Composer {
 
     /// The small ones of the attached images, each with a button that removes it.
     fn attached(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let in_pane = self.in_pane;
         let images = self.images.iter().enumerate().map(|(at, (_, image))| {
             let number = at + 1;
             let remove = Button::new(("remove-image", at))
@@ -790,20 +805,41 @@ impl Composer {
                 }));
             div()
                 .relative()
-                .child(image_view::small(Some(image.clone()), cx))
+                .child(
+                    image_view::small(Some(image.clone()), cx)
+                        .when(in_pane, |small| small.size(PANE_IMAGE)),
+                )
                 .child(div().absolute().top_0().right_0().child(remove))
         });
-        h_flex().flex_wrap().gap_2().p_1().children(images)
+        h_flex()
+            .id("attached")
+            .flex_wrap()
+            .map(|row| {
+                if in_pane {
+                    // It gives way to the input and the send button.
+                    row.gap_1().min_h_0().max_h(PANE_IMAGE).overflow_y_scroll()
+                } else {
+                    row.gap_2().p_1()
+                }
+            })
+            .children(images)
     }
 
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
         let first = menu.selected.saturating_sub(LISTED - 1);
         v_flex()
             .id("completions")
-            .min_h_0()
+            .map(|list| {
+                if self.in_pane {
+                    // The marked row, however low the Pane.
+                    list.min_h(px(34.)).mb_1()
+                } else {
+                    list.min_h_0().mb_2()
+                }
+            })
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .mb_2()
+            .on_scroll(cx.listener(|this, _, _, _| this.wheeled = true))
             .p_1()
             .rounded(cx.theme().radius)
             .border_1()
@@ -858,7 +894,13 @@ impl Render for Composer {
             .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx)));
         let row = h_flex()
             .items_end()
-            .gap_2()
+            .map(|row| {
+                if self.in_pane {
+                    row.gap_1()
+                } else {
+                    row.gap_2()
+                }
+            })
             .child(attach)
             .child(
                 div()
@@ -869,9 +911,19 @@ impl Render for Composer {
                     .children(self.controls.take()),
             )
             .child(self.button(cx));
+        let menu = self.menu(cx);
+        let listing = self.past.is_some() || menu.is_some();
+        let images = self.has_images() && !(self.in_pane && listing);
         let boxed = v_flex()
             .p_1()
-            .gap_1()
+            // A low Pane gives the conversation what is between the input and the row.
+            .map(|boxed| {
+                if self.in_pane {
+                    boxed.gap_0()
+                } else {
+                    boxed.gap_1()
+                }
+            })
             .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(if focused {
@@ -879,36 +931,39 @@ impl Render for Composer {
             } else {
                 cx.theme().input
             })
-            .children(self.has_images().then(|| self.attached(cx)))
-            .child(Textarea::new(&self.prompt).appearance(false).on_paste({
-                let this = cx.entity();
-                // Copied files or a copied image. The input pastes text itself.
-                move |clipboard, window, cx| {
-                    let entries = clipboard.entries();
-                    let files = entries.iter().find_map(|entry| match entry {
-                        ClipboardEntry::ExternalPaths(files) => Some(files),
-                        _ => None,
-                    });
-                    if let Some(files) = files {
-                        this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
-                        return true;
+            // In a Pane only the attached images give way.
+            .when(self.in_pane && images, |boxed| boxed.min_h_0())
+            .children(images.then(|| self.attached(cx)))
+            .child(div().flex_shrink_0().child(
+                Textarea::new(&self.prompt).appearance(false).on_paste({
+                    let this = cx.entity();
+                    // Copied files or a copied image. The input pastes text itself.
+                    move |clipboard, window, cx| {
+                        let entries = clipboard.entries();
+                        let files = entries.iter().find_map(|entry| match entry {
+                            ClipboardEntry::ExternalPaths(files) => Some(files),
+                            _ => None,
+                        });
+                        if let Some(files) = files {
+                            this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
+                            return true;
+                        }
+                        let image = entries.iter().find_map(|entry| match entry {
+                            ClipboardEntry::Image(image) => Some(image.clone()),
+                            _ => None,
+                        });
+                        let Some(image) = image else {
+                            return false;
+                        };
+                        this.update(cx, |this, cx| this.paste_image(image, window, cx));
+                        !entries
+                            .iter()
+                            .any(|entry| matches!(entry, ClipboardEntry::String(_)))
                     }
-                    let image = entries.iter().find_map(|entry| match entry {
-                        ClipboardEntry::Image(image) => Some(image.clone()),
-                        _ => None,
-                    });
-                    let Some(image) = image else {
-                        return false;
-                    };
-                    this.update(cx, |this, cx| this.paste_image(image, window, cx));
-                    !entries
-                        .iter()
-                        .any(|entry| matches!(entry, ClipboardEntry::String(_)))
-                }
-            }))
-            .child(row);
-        let menu = self.menu(cx);
-        let rows = match (self.in_pane, menu.is_some() || self.past.is_some()) {
+                }),
+            ))
+            .child(row.flex_shrink_0());
+        let rows = match (self.in_pane, listing) {
             (false, _) => LEFT_ROWS,
             (true, false) => PANE_ROWS,
             (true, true) => PANE_ROWS_BESIDE_LIST,
@@ -918,8 +973,16 @@ impl Render for Composer {
             self.prompt
                 .update(cx, |prompt, cx| prompt.set_auto_grow(rows.0, rows.1, cx));
         }
+        // The list of a Pane also shrinks without the mark moving, as a note comes up below.
+        if self.in_pane
+            && !self.wheeled
+            && let Some(menu) = &menu
+        {
+            self.scroll.scroll_to_item(menu.selected.min(LISTED - 1));
+        }
         let heading = self.past_heading(menu.is_some()).map(|heading| {
             div()
+                .flex_shrink_0()
                 .pb_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
@@ -928,10 +991,13 @@ impl Render for Composer {
         });
         // Captured, so that the list has its keys before the input does.
         v_flex()
-            // Else the input would be pushed out of a low Pane.
-            .min_h_0()
-            .px_4()
-            .pb_2()
+            .map(|this| {
+                if self.in_pane {
+                    this.min_h_0().px_2().pb_1()
+                } else {
+                    this.px_4().pb_2()
+                }
+            })
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.select(-1, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.select(1, cx)))
             .capture_action(cx.listener(Self::enter))

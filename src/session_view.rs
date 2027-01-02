@@ -1133,7 +1133,8 @@ fn controls(
     c: &ahi::conversation::Conversation,
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
-    // Without the Thought Level, and with the model settings cut off where they are too wide.
+    // The model settings and the Context Usage, each cut off where the Pane is too narrow. The
+    // Thought Level is one for all Sessions, which the left shows.
     in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Div {
@@ -1180,7 +1181,10 @@ fn controls(
                 .xsmall()
                 .map(|button| {
                     if in_pane {
-                        button.min_w_0().child(div().truncate().child(models))
+                        button
+                            .min_w_0()
+                            .px_0p5()
+                            .child(div().truncate().child(models))
                     } else {
                         button.label(models)
                     }
@@ -1202,9 +1206,12 @@ fn controls(
         });
     h_flex().gap_1().map(|row| {
         if in_pane {
-            row.child(div().min_w_0().overflow_hidden().child(model))
+            let usage = usage(c, matches!(panel, Some(Panel::Usage)), false, true, cx);
+            row.justify_between()
+                .whitespace_nowrap()
+                .child(div().min_w_0().overflow_hidden().child(model))
+                .child(div().min_w_0().overflow_hidden().child(usage))
         } else {
-            // The Thought Level is one for all Sessions, which the left shows.
             row.flex_wrap()
                 .child(model)
                 .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
@@ -1212,7 +1219,8 @@ fn controls(
     })
 }
 
-/// What stands below the composer's box: the usage, and what to tell about the settings.
+/// What stands below the composer's box: the usage, which a Pane has in its box instead, and what
+/// to tell about the settings.
 fn status_line(
     c: &ahi::conversation::Conversation,
     notice: Option<&str>,
@@ -1223,18 +1231,20 @@ fn status_line(
     cx: &Context<SessionView>,
 ) -> Div {
     let mut line = v_flex()
-        .map(|line| if in_pane { line.px_2() } else { line.px_4() })
-        .pb_2()
+        .map(|line| {
+            if in_pane {
+                line.px_2()
+            } else {
+                line.px_4().pb_2()
+            }
+        })
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(h_flex().child(usage(
-            c,
-            matches!(panel, Some(Panel::Usage)),
-            bars,
-            in_pane,
-            cx,
-        )));
+        .when(!in_pane, |line| {
+            let open = matches!(panel, Some(Panel::Usage));
+            line.child(h_flex().child(usage(c, open, bars, false, cx)))
+        });
     let danger = cx.theme().danger;
     if c.applying() && c.turn_open() {
         let text = tr(
@@ -1376,15 +1386,21 @@ fn usage(
         .context
         .map(|(used, size)| 100.0 * used as f64 / size as f64);
     let total = count(c.tokens.as_ref().map(|t| t.total));
+    let word = tr("Context", "컨텍스트");
+    let number = level("context-bar", context, bars, cx);
     let mut summary = h_flex()
         .flex_wrap()
         .gap_x_3()
-        .child(
-            h_flex()
-                .gap_1()
-                .child(tr("Context", "컨텍스트"))
-                .child(level("context-bar", context, bars, cx)),
-        )
+        .child(h_flex().gap_1().map(|row| {
+            if in_pane {
+                // The number stays where there is no room for all of the word.
+                row.min_w_0()
+                    .child(div().min_w_0().truncate().child(word))
+                    .child(number.flex_none())
+            } else {
+                row.child(word).child(number)
+            }
+        }))
         .when(!in_pane, |summary| {
             summary.child(tr(
                 format!("Session {total} tokens"),
@@ -1426,7 +1442,16 @@ fn usage(
                 .h_auto()
                 .min_h_5()
                 .accessibility_label(tr("Usage", "사용량"))
-                .child(summary),
+                .map(|button| {
+                    if in_pane {
+                        button
+                            .min_w_0()
+                            .px_0p5()
+                            .child(summary.flex_nowrap().min_w_0())
+                    } else {
+                        button.child(summary)
+                    }
+                }),
         )
         .content(move |_, _, cx| {
             let row = |name: &'static str, value: String| {
@@ -1647,7 +1672,10 @@ impl Render for SessionView {
         let turn_open = session.conversation.turn_open();
         let on_enter = on_enter(&self.composer.read(cx).value(cx), &session.conversation);
         let takes_images = session.conversation.takes_images;
-        let queue = queue_view::view(&session.queue, read_only.is_none(), cx);
+        let listing = self.in_pane && self.composer.read(cx).is_listing(cx);
+        let queue = (!listing)
+            .then(|| queue_view::view(&session.queue, read_only.is_none(), self.in_pane, cx))
+            .flatten();
         if working {
             self.spin(cx);
         }
@@ -1721,7 +1749,9 @@ impl Render for SessionView {
                     .px_4()
                     // A low Pane has little room for it.
                     .map(|this| {
-                        if self.in_pane {
+                        if listing {
+                            this.py_0()
+                        } else if self.in_pane {
                             this.py_2()
                         } else {
                             this.py_4()
@@ -1736,9 +1766,15 @@ impl Render for SessionView {
             .map(|this| match read_only {
                 Some(why) => this.children(queue).child(
                     div()
-                        .p_4()
+                        .map(|this| {
+                            if self.in_pane {
+                                this.px_2().py_1().text_xs()
+                            } else {
+                                this.p_4()
+                            }
+                        })
                         .text_color(cx.theme().muted_foreground)
-                        .child(why),
+                        .child(one_row("read-only", why.into(), self.in_pane)),
                 ),
                 None => this
                     .children(queue)
@@ -1752,8 +1788,13 @@ impl Render for SessionView {
                 );
                 this.child(
                     div()
-                        .px_4()
-                        .pb_2()
+                        .map(|this| {
+                            if self.in_pane {
+                                this.px_2()
+                            } else {
+                                this.px_4().pb_2()
+                            }
+                        })
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(one_row("closing-hint", text.into(), self.in_pane)),
