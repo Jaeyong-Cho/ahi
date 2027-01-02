@@ -1,11 +1,13 @@
 //! The chords and the `Ctrl+A` prefix that work on the tabs and the Spaces of a window, wherever
-//! its focus is, and what `Ctrl+C` does in a Session. Independent of GPUI.
+//! its focus is, the keys that move between its Panes, and what `Ctrl+C` does in a Session.
+//! Independent of GPUI.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::keys::Key;
+use crate::panes::Toward;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -21,6 +23,7 @@ pub enum Command {
     ChooseSpace,
     RenameTab,
     CloseWindow,
+    FocusPane(Toward),
 }
 
 /// What a key press comes to.
@@ -106,6 +109,20 @@ fn chord(key: &Key, mac: bool) -> Option<Command> {
     })
 }
 
+/// `Ctrl` alone with h, j, k or l, as Vim moves between its windows.
+fn toward(key: &Key) -> Option<Toward> {
+    if !key.control || key.shift || key.alt || key.platform {
+        return None;
+    }
+    match key.name {
+        "h" => Some(Toward::Left),
+        "j" => Some(Toward::Down),
+        "k" => Some(Toward::Up),
+        "l" => Some(Toward::Right),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct Prefix {
     armed: bool,
@@ -120,7 +137,9 @@ impl Prefix {
         self.armed = false;
     }
 
-    pub fn press(&mut self, key: &Key, mac: bool) -> Press {
+    /// `panes` says that Panes are on screen, without which the keys that move between them are
+    /// for what has the focus.
+    pub fn press(&mut self, key: &Key, mac: bool, panes: bool) -> Press {
         let modifier = ["shift", "control", "alt", "platform", "function"].contains(&key.name);
         if self.armed && modifier {
             return Press::Wait;
@@ -138,7 +157,8 @@ impl Prefix {
             };
         }
         if !armed {
-            return Press::Pass;
+            let toward = toward(key).filter(|_| panes);
+            return toward.map_or(Press::Pass, |toward| Press::Run(Command::FocusPane(toward)));
         }
         if key.control || key.alt || key.platform {
             return Press::Disarm;
