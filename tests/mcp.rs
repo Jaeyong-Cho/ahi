@@ -34,6 +34,7 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "flowchart",
         "sequenceDiagram",
         "erDiagram",
+        "stateDiagram-v2",
         "pie",
         "xychart-beta",
         "table",

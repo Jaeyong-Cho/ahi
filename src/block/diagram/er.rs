@@ -129,20 +129,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &ErDiagramModel) {
 
     // Over the lines and the entities, as mermaid has them.
     for (at, text) in labels {
-        let behind = Rect {
-            x: at.x - at.width / 2.0 - 2.0,
-            y: at.y - at.height / 2.0,
-            width: at.width + 4.0,
-            height: at.height,
-        };
-        draft.rect(behind, 2.0, Some(Color::Background), None);
-        // `wrap` measures at the size of the other text.
-        let lines = draft.wrap(text, at.width * TEXT / LABEL);
-        let above = (lines.len() as f64 - 1.0) / 2.0 * LABEL * 1.5;
-        for (index, line) in lines.iter().enumerate() {
-            let middle = (at.x, at.y - above + index as f64 * LABEL * 1.5);
-            draft.line_of_text(middle, line, LABEL, Color::Muted, Align::Center);
-        }
+        draft.edge_label(at, text, LABEL);
     }
 }
 

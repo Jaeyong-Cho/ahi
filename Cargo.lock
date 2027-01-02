@@ -4842,7 +4842,9 @@ checksum = "bd64fe77d92cd42d0499a045b542a040999b17aaa4013ff0b036fdc9d66889a8"
 dependencies = [
  "indexmap 2.15.0",
  "merman-core-preprocess",
+ "merman-markup",
  "merman-model",
+ "serde_json",
 ]
 
 [[package]]
@@ -5027,6 +5029,7 @@ dependencies = [
  "base64 0.23.1",
  "cssparser",
  "dugong",
+ "euclid",
  "indexmap 2.15.0",
  "kurbo",
  "merman-markup",

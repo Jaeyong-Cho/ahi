@@ -22,8 +22,9 @@ Choose by what the user wants to understand, in a ```mermaid block:
 
 - Components and how they talk: a flowchart, edges labelled.
 - Messages between parts, in order: a sequenceDiagram.
+- States and what changes them: stateDiagram-v2. Data and its relations: erDiagram. `:::focus` \
+works in both.
 - Steps and exceptions of a use case, or calls between functions: a flowchart.
-- Data and its relations: an erDiagram; `:::focus` works there too.
 - Shares of a whole: pie chart. Numbers or a trend: xychart-beta (bar or line).
 - Items compared by several properties: a Markdown table.
 

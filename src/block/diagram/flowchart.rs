@@ -7,8 +7,8 @@ use serde::Deserialize;
 
 use super::paint::{Paint, Role};
 use super::{
-    Cluster, Color, Command, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy,
-    rounded, smooth, stroke,
+    Cluster, Color, Command, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke,
+    TEXT, Xy, border_toward, reach, rounded, smooth, stroke,
 };
 
 #[derive(Deserialize)]
@@ -196,14 +196,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
 
     // Over the nodes, as mermaid has them.
     for (at, text) in labels {
-        let behind = Rect {
-            x: at.x - at.width / 2.0 - 2.0,
-            y: at.y - at.height / 2.0,
-            width: at.width + 4.0,
-            height: at.height,
-        };
-        draft.rect(behind, 2.0, Some(Color::Background), None);
-        draft.label((at.x, at.y), text, at.width, LINE_HEIGHT, Color::Muted);
+        draft.edge_label(at, text, TEXT);
     }
 }
 
@@ -264,38 +257,13 @@ impl Shape {
     /// The point of the border on the way from the middle of the node to `toward`.
     fn border_toward(&self, toward: Point) -> Point {
         let middle = (self.allocated.x, self.allocated.y);
-        let (dx, dy) = (toward.0 - middle.0, toward.1 - middle.1);
-        // How far along (dx, dy) the border is.
-        let reach = match &self.boundary {
+        border_toward(middle, toward, |(dx, dy)| match &self.boundary {
             Some(Outline::Circle { radius, .. }) => radius / dx.hypot(dy),
             Some(Outline::Ellipse { rx, ry, .. }) => 1.0 / (dx / rx).hypot(dy / ry),
             Some(Outline::Polygon { points }) => reach((dx, dy), points),
-            _ => {
-                let (w, h) = (self.allocated.width / 2.0, self.allocated.height / 2.0);
-                reach((dx, dy), &[[-w, -h], [w, -h], [w, h], [-w, h]])
-            }
-        };
-        if reach.is_finite() {
-            (middle.0 + dx * reach, middle.1 + dy * reach)
-        } else {
-            toward
-        }
-    }
-}
-
-/// How far along a ray from the origin, in lengths of `ray`, it leaves the polygon of `corners`.
-fn reach((dx, dy): Point, corners: &[[f64; 2]]) -> f64 {
-    let sides = corners.iter().zip(corners.iter().cycle().skip(1));
-    sides
-        .filter_map(|([ax, ay], [bx, by])| {
-            let (ex, ey) = (bx - ax, by - ay);
-            let cross = dx * ey - dy * ex;
-            let along_ray = (ax * ey - ay * ex) / cross;
-            let along_side = (ax * dy - ay * dx) / cross;
-            (cross != 0.0 && along_ray >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&along_side))
-                .then_some(along_ray)
+            _ => self.allocated.around_middle().reach((dx, dy)),
         })
-        .fold(f64::NAN, f64::max)
+    }
 }
 
 impl Outline {
