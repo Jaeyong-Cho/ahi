@@ -143,7 +143,7 @@ that you can see, from its top when it does not fit. Otherwise it first scrolls 
 
 ## Other machines
 
-On macOS and Linux, the sidebar lists this computer, the hosts of `~/.ssh/config` and the machines
+The sidebar lists this computer, the hosts of `~/.ssh/config` and the machines
 of `config.toml`, under a Machines heading that opens and closes the list. A click on a machine
 attaches the window to its Server over `ssh` and closes the list, and ahi comes back to that machine
 the next time it starts.
@@ -155,7 +155,8 @@ name = "build server"     # `host` if left out
 ahi = "~/bin/ahi-cli"     # where `ahi-cli` is there, if it is not found by itself
 ```
 
-Sign in with a key, as the window asks for no password. ahi must be installed there: it is looked
+Sign in with a key, as the window asks for no password. Windows uses the `ssh` that comes with it.
+The other computer runs macOS or Linux, and ahi must be installed there: it is looked
 for on the `PATH` of a command that `ssh` runs, in `~/.local/bin` and in `/Applications`. The Agents
 are those of the `config.toml` on that computer, and Add Space opens a Space in the home directory
 there. Leaving a machine, or closing the window, leaves its Agents running. `ahi-app --connect <host>`

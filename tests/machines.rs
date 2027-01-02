@@ -48,6 +48,30 @@ fn lists_the_hosts_of_ssh_and_those_of_config_toml() {
     );
 }
 
+/// As PowerShell 5 writes a file.
+#[test]
+fn lists_the_first_host_of_a_file_with_a_byte_order_mark() {
+    let home = tempfile::tempdir().unwrap();
+    write(&home.path().join(".ssh/config"), "\u{feff}Host first\n");
+
+    let found = machines::list(home.path(), &Config::load(&home.path().join("config.toml")));
+
+    assert_eq!(found, [machine("first", "first", None)]);
+}
+
+/// A backslash separates only on Windows, and is part of a name elsewhere.
+#[test]
+fn includes_a_file_of_the_home_by_the_separators_of_this_system() {
+    let home = tempfile::tempdir().unwrap();
+    write(&home.path().join(".ssh/config"), "Include ~\\.ssh\\more\n");
+    write(&home.path().join(".ssh/more"), "Host far\n");
+
+    let found = machines::list(home.path(), &Config::load(&home.path().join("config.toml")));
+
+    let far = [machine("far", "far", None)];
+    assert_eq!(found, far[..usize::from(cfg!(windows))]);
+}
+
 #[test]
 fn ssh_notices_a_link_that_dropped_or_never_comes_up() {
     let ssh = Machine::of("box".into()).ssh();
@@ -79,8 +103,8 @@ fn remembers_the_chosen_machine_and_forgets_it_for_this_computer() {
     );
 }
 
-/// Runs what `ssh` is given to run, as the shell of the other machine would.
-#[cfg(unix)]
+/// Runs what `ssh` is given to run, as the shell of the other machine would. On Windows, by the
+/// `sh` of Git.
 fn run_there(machine: &Machine, home: &Path) -> Output {
     let ssh = machine.ssh();
     let script = ssh.get_args().last().unwrap();
@@ -93,14 +117,16 @@ fn run_there(machine: &Machine, home: &Path) -> Output {
         .unwrap()
 }
 
-#[cfg(unix)]
 fn install(file: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     write(file, "#!/bin/sh\necho \"ran $1\"\n");
-    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    // The `sh` of Git runs any file that starts with `#!`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
-#[cfg(unix)]
 #[test]
 fn finds_a_cli_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
     let home = tempfile::tempdir().unwrap();
@@ -113,7 +139,6 @@ fn finds_a_cli_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn says_how_to_install_ahi_where_there_is_no_cli() {
     // The app of this computer would be found.

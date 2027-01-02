@@ -87,6 +87,9 @@ jobs:
       # One compile: this also builds the app uploaded below. A separate
       # `cargo build` would compile GPUI again without the dev-dependency features.
       - run: cargo test --release --locked
+      # It writes the `~/.ssh/config` of the user of the runner.
+      - if: runner.os == 'Windows'
+        run: cargo test --release --locked --test server -- --ignored
       - if: runner.os == 'Windows'
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\ahi.iss'
       # It installs for the user of the runner, which is thrown away.
