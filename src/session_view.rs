@@ -13,6 +13,7 @@ use ahi::connection::Setting;
 use ahi::conversation::{
     Item, QuestionOutcome, Status, ThoughtLevel, ToolCall, ToolContent, elapsed_text, thought_line,
 };
+use ahi::font_size::FontSize;
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::prompt::{Composed, Picture, Prompt};
@@ -49,6 +50,7 @@ use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::queue_view;
 use crate::spaces_view::{at_work, confirm_end};
+use crate::theme;
 use crate::tool_call_view::ToolCallView;
 use crate::tool_group_view::ToolGroupView;
 
@@ -73,7 +75,8 @@ const SPIN_STEPS: u8 = 12;
 /// at 60 Hz. Each step draws the Session again, which an animation would do on every frame.
 const SPIN_STEP: Duration = Duration::from_millis(60);
 
-/// What the height of a row follows from, besides the width of the conversation.
+/// What the height of a row follows from, besides the width of the conversation and the size of the
+/// text.
 #[derive(Clone, PartialEq)]
 struct Shape {
     row: Row,
@@ -153,8 +156,8 @@ pub struct SessionView {
     /// The shape that each row had when its height was last measured, by its place in `rows`.
     /// `None` for one that is always drawn, or whose Markdown was still being parsed.
     measured: Vec<Option<Shape>>,
-    /// The width that they were measured at.
-    width: Pixels,
+    /// The width and the size of the text that they were measured at.
+    measured_at: (Pixels, FontSize),
     /// The parsed Markdown of each Reply and the length of its text, by the index of its item. Kept
     /// here, as the window forgets what it does not draw.
     replies: HashMap<usize, (Entity<TextViewState>, usize)>,
@@ -239,7 +242,7 @@ impl SessionView {
             loads: 0,
             rows: Vec::new(),
             measured: Vec::new(),
-            width: px(0.),
+            measured_at: (px(0.), FontSize::default()),
             replies: HashMap::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
@@ -1923,10 +1926,11 @@ impl Render for SessionView {
         v_flex()
             .flex_1()
             .min_h_0()
-            // Text wraps anew at another width, so that every row is to be measured again.
+            // Text wraps anew at another width or size, so that every row is to be measured again.
             .on_prepaint(move |bounds, window, cx| {
                 view.update(cx, |this, cx| {
-                    if std::mem::replace(&mut this.width, bounds.size.width) != bounds.size.width {
+                    let at = (bounds.size.width, theme::font_size(cx));
+                    if std::mem::replace(&mut this.measured_at, at) != at {
                         this.measured.clear();
                         cx.on_next_frame(window, |_, _, cx| cx.notify());
                     }
