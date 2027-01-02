@@ -1,6 +1,6 @@
 //! A Question that an Agent puts to the user, and the Answers to it. Independent of GPUI.
 //!
-//! It is read with the same checks from `ahi ask`, from the socket and from a transcript.
+//! It is read with the same checks from `ahi-cli ask`, from the socket and from a transcript.
 
 use std::collections::{BTreeSet, HashSet};
 

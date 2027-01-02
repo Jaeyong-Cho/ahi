@@ -1,4 +1,4 @@
-//! The MCP server of ahi: `ahi mcp`, which an Agent runs over stdio. Its instructions tell the
+//! The MCP server of ahi: `ahi-cli mcp`, which an Agent runs over stdio. Its instructions tell the
 //! Agent how to write Blocks, so that the files of the user's project need not (ADR 0002).
 
 use std::error::Error;
@@ -7,7 +7,7 @@ use rmcp::model::ServerConfig;
 use rmcp::transport::stdio;
 use rmcp::{ServerHandler, ServiceExt};
 
-/// What makes the ahi binary this server.
+/// The command of `ahi-cli` that is this server.
 pub const COMMAND: &str = "mcp";
 
 /// Names the Session that a server, or the Agent itself, is of, in its environment.
@@ -46,13 +46,13 @@ Each node has a `type`:
 
 /// What an Agent can run in its shell, which is nothing on Windows.
 const COMMANDS: &str = "
-To ask the user, run `ahi ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
+To ask the user, run `ahi-cli ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
 can. It prints {\"answers\": [...]} in order; wait for them before dependent work.
 {\"body\": \"<markdown>\", \"questions\": [{\"prompt\": \"..\", \"kind\": \"single|multi|text|confirm\", \
 \"options\": [\"..\"], \"allow_other\": true}]}
 Options: single, multi only.
 
-To hand work to another agent, run `ahi start \"<task>\"`. It starts a Child Session, which the \
+To hand work to another agent, run `ahi-cli start \"<task>\"`. It starts a Child Session, which the \
 user sees under yours and can type into, and prints {\"session\": \"<id>\"}. It knows only the \
 task, so make it complete. Options: `--title <text>` to name it, `--directory <dir>` for where it \
 works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both default to yours. \
@@ -62,14 +62,14 @@ refused, with those it does. A Child Session closes by itself once its turn is o
 whose result you need must finish within the turn.
 
 In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
-asks for a subagent or a workflow, run `ahi start` for each part of it instead, then `ahi wait`.
+asks for a subagent or a workflow, run `ahi-cli start` for each part of it instead, then `ahi-cli wait`.
 
-To talk to another Session, run `ahi send <id> \"<text>\"`. It reaches its agent once its turn \
+To talk to another Session, run `ahi-cli send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \
 user. It also opens a closed Child Session again, if its Parent is open, to go on with its \
 conversation. For a child to report, give it your $AHI_SESSION in the task.
 
-To wait, run `ahi wait [<id>...]`, without ids for all children. It prints each status and last \
+To wait, run `ahi-cli wait [<id>...]`, without ids for all children. It prints each status and last \
 reply once one stops working or needs the user (`--all`: once none is working), when text is sent \
 to you, or after `--timeout <s>`, 180 by default: give the shell command a longer timeout, or pass \
 a shorter one. After `done` or `timeout`, wait again for those still working. `outcome` says if \

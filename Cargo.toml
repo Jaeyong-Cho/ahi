@@ -3,6 +3,16 @@ name = "ahi"
 version = "0.5.0"
 edition = "2024"
 publish = false
+default-run = "ahi-app"
+
+# The window, and everything else, which links none of it (ADR 0009).
+[[bin]]
+name = "ahi-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "ahi-cli"
+path = "src/bin/ahi-cli.rs"
 
 [features]
 # Lets another process of the user control the window, to check the screen (see AGENTS.md). Never
@@ -33,7 +43,7 @@ merman = { version = "=0.14.0", default-features = false, features = [
 ignore = "0.4"
 # Reads when a quota resets. gpui already builds it.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
-# The MCP server that `ahi mcp` is for an Agent.
+# The MCP server that `ahi-cli mcp` is for an Agent.
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -91,25 +91,14 @@ fn no_home() -> &'static str {
     tr("no home directory", "홈 디렉터리가 없습니다")
 }
 
-/// Has `tr` speak as `config.toml` says, for what is printed with no window.
-fn select_printed_language() {
-    // An empty path loads as a missing file does.
-    let config = Config::load(&config_file().unwrap_or_default());
-    config.language.unwrap_or_else(Language::system).select();
-}
-
 fn help() -> String {
-    let window = cli::usage("ahi [--connect <host>]");
-    let commands = cli::list();
+    let window = cli::usage("ahi-app [--connect <host>]");
     tr(
         format!(
             "{window}
-       ahi <command> [<argument>...]
 
-With no command, ahi opens its window, with --connect that of the Server of another machine.
-
-Commands, of which `ahi <command> --help` says more:
-{commands}
+Opens the window, with --connect that of the Server of another machine.
+The commands are those of `ahi-cli`: `ahi-cli --help` lists them.
 
 Options:
   -h, --help  Print this help
@@ -117,12 +106,9 @@ Options:
         ),
         format!(
             "{window}
-        ahi <command> [<argument>...]
 
-명령이 없으면 창을 엽니다. --connect를 쓰면 다른 Machine의 Server를 보는 창을 엽니다.
-
-명령 (`ahi <command> --help`로 자세히 봅니다):
-{commands}
+창을 엽니다. --connect를 쓰면 다른 Machine의 Server를 보는 창을 엽니다.
+명령은 `ahi-cli`에 있습니다. `ahi-cli --help`로 봅니다.
 
 옵션:
   -h, --help  이 도움말을 출력합니다
@@ -131,30 +117,47 @@ Options:
     )
 }
 
+/// `ahi-app` is a program of the window subsystem in a release, which Windows gives no console: so
+/// that what it is about to print is read where it was typed, it takes that of its parent. Not
+/// where there is a stdout already, as when the output is redirected.
+#[cfg(windows)]
+fn attach_to_console() {
+    use std::ffi::c_void;
+
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetStdHandle(which: u32) -> *mut c_void;
+        safe fn AttachConsole(process: u32) -> i32;
+    }
+
+    if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+        // Fails where the parent has none, and then there is no one to print to.
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 /// The host that the window is to attach to, if any, or what to exit with for arguments that
 /// open no window.
 fn window_arguments(args: Vec<OsString>) -> Result<Option<String>, ExitCode> {
-    let args: Vec<Option<&str>> = args.iter().map(|arg| arg.to_str()).collect();
-    match args.as_slice() {
-        [] => Ok(None),
-        [Some("--connect"), Some(host)] if !host.starts_with('-') => Ok(Some((*host).to_owned())),
-        [Some("--connect"), ..] => {
-            eprintln!("{}", cli::usage("ahi --connect <host>"));
-            Err(ExitCode::FAILURE)
-        }
-        [Some("--help" | "-h"), ..] => {
-            println!("{}", help());
-            Err(ExitCode::SUCCESS)
-        }
-        [Some("--version")] => {
-            println!("ahi {}", env!("CARGO_PKG_VERSION"));
-            Err(ExitCode::SUCCESS)
-        }
-        _ => {
-            eprintln!("{}", help());
-            Err(ExitCode::FAILURE)
-        }
+    let host = match args.as_slice() {
+        [] => return Ok(None),
+        [first, host] if first == "--connect" => host.to_str().filter(|h| !h.starts_with('-')),
+        _ => None,
+    };
+    if let Some(host) = host {
+        return Ok(Some(host.to_owned()));
     }
+    #[cfg(windows)]
+    attach_to_console();
+    Err(if args[0] == "--connect" {
+        eprintln!("{}", cli::usage("ahi-app --connect <host>"));
+        ExitCode::FAILURE
+    } else {
+        cli::about("ahi-app", &help(), &args)
+    })
 }
 
 /// Without the pairs that macOS reads for itself, such as `-AppleLanguages '(ko-KR)'`.
@@ -171,23 +174,11 @@ fn without_system_settings(mut args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
-    select_printed_language();
+    cli::select_printed_language();
+    // SAFETY: no other thread has started yet.
+    unsafe { ahi::search_path::add_homebrew() };
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let command = args.first().and_then(|name| cli::command(name));
-    // Not for `shim`: the program of the user that it may become gets the `PATH` that it was run
-    // with.
-    if cfg!(target_os = "macos") && args.first().is_none_or(|name| name != "shim") {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        // SAFETY: no other thread has started yet.
-        unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
-    }
-    // Run by an Agent or by a program, not to open a window.
-    if let Some(command) = command {
-        let mut args = args.into_iter();
-        args.next();
-        return command.run(args);
-    }
-    // `ahi --connect <host>`: the window is that of the Server of another machine.
+    // `ahi-app --connect <host>`: the window is that of the Server of another machine.
     let host = match window_arguments(without_system_settings(args)) {
         Ok(host) => host,
         Err(code) => return code,
