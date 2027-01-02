@@ -162,6 +162,7 @@ impl SessionView {
                     ComposerEvent::Submit(text) => this.send(text, window, cx),
                     ComposerEvent::Cancel => this.cancel(cx),
                     ComposerEvent::Resume(past) => this.resume(past, window, cx),
+                    ComposerEvent::Refused(why) => this.show_notice((*why).to_owned(), cx),
                 },
             ),
             cx.observe_in(&registry, window, |this, _, window, cx| {

@@ -27,6 +27,8 @@ pub enum ComposerEvent {
     Cancel,
     /// The user picked this of those given to [`Composer::listed`].
     Resume(PastConversation),
+    /// Why what the user just did was not done.
+    Refused(&'static str),
 }
 
 /// What the button of the box does.
@@ -411,6 +413,56 @@ impl Composer {
         picks
     }
 
+    /// `true`, and says why, where no file can be attached: the Agent of a Session on another
+    /// machine could not read it.
+    fn refuses_files(&self, cx: &mut Context<Self>) -> bool {
+        let refuses = self.directory.is_none();
+        if refuses {
+            cx.emit(ComposerEvent::Refused(tr(
+                "Files cannot be attached to a Session on another Machine.",
+                "다른 Machine의 Session에는 파일을 첨부할 수 없습니다.",
+            )));
+        }
+        refuses
+    }
+
+    /// Writes the `@` paths of the files that were pasted, dropped or chosen at the cursor.
+    fn attach(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuses_files(cx) {
+            return;
+        }
+        self.prompt.update(cx, |prompt, cx| {
+            let value = prompt.value();
+            let selected = prompt.selected_range();
+            let (before, after) = (&value[..selected.start], &value[selected.end..]);
+            let written = completion::attachment(before, after, paths);
+            prompt.replace(written, window, cx);
+            prompt.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The button took the focus.
+        self.focus(window, cx);
+        if self.refuses_files(cx) {
+            return;
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr("Attach", "첨부").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // Else it was cancelled, or there is no dialog to show.
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                let _ = this.update_in(cx, |this, window, cx| this.attach(&paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
     fn button(&self, cx: &mut Context<Self>) -> Button {
         // The past conversation that is selected is something to send too.
         let to_send =
@@ -538,9 +590,16 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.prompt.focus_handle(cx).is_focused(window);
+        let attach = Button::new("attach")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Plus)
+            .accessibility_label(tr("Attach files", "파일 첨부"))
+            .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx)));
         let row = h_flex()
             .items_end()
             .gap_2()
+            .child(attach)
             .child(
                 div()
                     .flex_1()
@@ -560,7 +619,20 @@ impl Render for Composer {
             } else {
                 cx.theme().input
             })
-            .child(Textarea::new(&self.prompt).appearance(false))
+            .child(Textarea::new(&self.prompt).appearance(false).on_paste({
+                let this = cx.entity();
+                // Copied files. The input pastes anything else itself.
+                move |clipboard, window, cx| {
+                    let files = clipboard.entries().iter().find_map(|entry| match entry {
+                        ClipboardEntry::ExternalPaths(files) => Some(files),
+                        _ => None,
+                    });
+                    if let Some(files) = files {
+                        this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
+                    }
+                    files.is_some()
+                }
+            }))
             .child(row);
         let menu = self.menu(cx);
         let heading = self.past_heading(menu.is_some()).map(|heading| {
@@ -584,6 +656,9 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                this.attach(files.paths(), window, cx)
+            }))
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
             .child(boxed)
