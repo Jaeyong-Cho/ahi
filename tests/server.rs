@@ -7372,3 +7372,56 @@ fn a_kiro_conversation_made_outside_ahi_is_switched_to_the_agent_of_ahi() {
 
     assert_eq!(replied(&items), "outside");
 }
+
+#[test]
+fn a_child_of_kiro_has_the_model_and_effort_it_is_started_with() {
+    // Also when Kiro tells of its models only after it has the session.
+    for later in ["", r#", "models_later""#] {
+        let (home, _) = kiro_home(&format!(
+            r#"{later},
+            {{"when": ["go", [
+                {{"ahi": ["start", "settings", "--model", "b", "--effort", "High"]}},
+                {{"ahi": ["wait"]}}
+            ]]}},
+            {{"when": ["settings", ["model_settings"]]}}"#
+        ));
+        let mut window = home.window();
+        let parent = window.open_session(&home);
+
+        let items = turn(&mut window, parent, "go");
+
+        let said = replied(&items);
+        assert!(said.contains("b/High/32K"), "{said}");
+    }
+}
+
+#[test]
+fn ahi_start_with_a_role_is_refused_by_kiro_which_has_none() {
+    let (home, _) =
+        kiro_home(r#", {"when": ["go", [{"ahi": ["start", "task", "--role", "reviewer"]}]]}"#);
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    assert!(
+        said.contains("This Agent offers no Role to choose."),
+        "{said}"
+    );
+    assert_eq!(window.sessions().count(), 1);
+}
+
+#[test]
+fn the_command_of_the_agent_of_ahi_is_not_offered() {
+    let (home, _) = kiro_home(r#", {"commands": [["compact", "Compact"]]}"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "one");
+    window.until(id, |s| !s.conversation.commands().is_empty());
+
+    let commands = &window.session(id).conversation.commands();
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["compact"]);
+}

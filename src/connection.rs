@@ -53,6 +53,9 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 /// How long a first prompt that names a command waits for the Agent to list them.
 const LIST_WAIT: Duration = Duration::from_secs(5);
 
+/// How long the model settings of a session of Kiro wait for it to tell of its models.
+const MODELS_WAIT: Duration = Duration::from_secs(5);
+
 /// The name by which `codex-acp` says what it is. It does not give its model the instructions of
 /// an MCP server that has no tools, as that of ahi is.
 const CODEX: &str = "@agentclientprotocol/codex-acp";
@@ -581,6 +584,19 @@ impl Offered {
     fn get(&self) -> Vec<Setting> {
         let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
         offer.settings.clone().unwrap_or_default()
+    }
+
+    /// Waits for a model setting, which Kiro may tell of only after it has the session.
+    async fn models(&self) {
+        let told = async {
+            while !self.get().iter().any(|setting| setting.model) {
+                smol::Timer::after(Duration::from_millis(50)).await;
+            }
+        };
+        let late = async {
+            smol::Timer::after(MODELS_WAIT).await;
+        };
+        smol::future::or(told, late).await;
     }
 
     fn roles(&self) -> Vec<String> {
@@ -1541,6 +1557,10 @@ async fn run(
                 loads,
                 unread: false,
             }));
+            let picks = choices.model.is_some() || choices.effort.is_some();
+            if kiro_here && (picks || !wanted.is_empty()) {
+                offered.models().await;
+            }
             if choices != Choices::default() {
                 let (failures, checked) =
                     apply_choices(&connection, &session, &offered, wanted, &choices).await?;

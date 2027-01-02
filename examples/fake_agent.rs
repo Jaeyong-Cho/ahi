@@ -153,6 +153,18 @@ fn modes(directory: &std::path::Path, wanted: Option<&str>) -> SessionConfigOpti
     .category(SessionConfigOptionCategory::Mode)
 }
 
+/// The settings of Kiro: its model, its effort and `mode`.
+fn kiro_options(
+    model_id: &str,
+    current: &ModelSettings,
+    mode: SessionConfigOption,
+) -> Vec<SessionConfigOption> {
+    let mut options = models(model_id, current, false, false);
+    options.truncate(1);
+    options.extend([effort(&current.effort), mode]);
+    options
+}
+
 /// The effort of Kiro.
 fn effort(current: &str) -> SessionConfigOption {
     SessionConfigOption::new(
@@ -416,8 +428,7 @@ fn main() -> Result<()> {
                         let mut options = models(&model_id, &current, toggle, roles);
                         if kiro {
                             let mode = modes(&directory.lock().unwrap(), Some(&mode));
-                            options.retain(|option| &*option.id.0 == model_id);
-                            options.extend([effort(&current.effort), mode]);
+                            options = kiro_options(&model_id, &current, mode);
                         }
                         responder.respond(SetSessionConfigOptionResponse::new(options))
                     }
@@ -515,13 +526,10 @@ fn main() -> Result<()> {
                                 unreachable!()
                             };
                             *mode.lock().unwrap() = select.current_value.to_string();
-                            let toggle = toggle.load(Ordering::Relaxed);
-                            let mut options =
-                                models(&model_id, &ModelSettings::default(), toggle, false);
-                            options.push(effort("Medium"));
+                            let current = ModelSettings::default();
+                            let options = kiro_options(&model_id, &current, option.clone());
                             if models_later {
-                                response = response.config_options(vec![option.clone()]);
-                                options.push(option);
+                                response = response.config_options(vec![option]);
                                 let (cx, id) = (cx.clone(), session.clone());
                                 cx.clone().spawn(async move {
                                     smol::Timer::after(Duration::from_millis(300)).await;
@@ -533,7 +541,6 @@ fn main() -> Result<()> {
                                     ))
                                 })?;
                             } else {
-                                options.push(option);
                                 response = response.config_options(options);
                             }
                         }
@@ -613,12 +620,10 @@ fn main() -> Result<()> {
                         }
                         if kiro {
                             let current = model.lock().unwrap().clone();
-                            let toggle = toggle.load(Ordering::Relaxed);
-                            let mut options = models(&model_id, &current, toggle, false);
                             // The mode that the session had.
                             let mode = mode.lock().unwrap().clone();
                             let mode = modes(&directory.lock().unwrap(), Some(&mode));
-                            options.extend([effort(&current.effort), mode]);
+                            let options = kiro_options(&model_id, &current, mode);
                             response = response.config_options(options);
                         }
                         responder.respond(response)?;
