@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use ahi::config::Agent;
 use ahi::connection::Event;
-use ahi::conversation::{Item, Status};
+use ahi::conversation::{Conversation, Item, Saved, Status, ToolCall, ToolKind, ToolStatus};
 use ahi::prompt::{Image, ImageKind, Prompt};
 use ahi::question::{Field, Input, Question};
 use ahi::registry::{Registry, SessionId};
@@ -390,7 +390,7 @@ fn a_transcript_of_before_there_were_images_opens_and_is_written_as_it_was() {
     assert_eq!(restored.title(), Some("hi"));
     let record = serde_json::from_value(record).unwrap();
     Store::new(dir.path().into())
-        .save_session("1-2-3", &record, &items)
+        .save_session("1-2-3", &record, &items, &mut Saved::default())
         .unwrap();
     assert_eq!(
         std::fs::read_to_string(session.join("transcript.jsonl")).unwrap(),
@@ -446,4 +446,163 @@ fn an_image_is_kept_beside_the_transcript_and_a_name_never_leads_out_of_there() 
     store.remove_image("1-2-3", &first.file);
     assert!(store.read_image("1-2-3", &first.file).is_err());
     assert_eq!(store.read_image("1-2-3", &second.file).unwrap(), b"two");
+}
+
+fn tool_call(id: &str, status: ToolStatus) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        title: format!("Run {id}"),
+        kind: ToolKind::Execute,
+        status,
+        content: Vec::new(),
+    }
+}
+
+/// The events of a turn that change items long after others followed them.
+fn events() -> Vec<Event> {
+    let mut events = vec![
+        Event::Prompted("hi".into()),
+        Event::ToolCalled(tool_call("a", ToolStatus::InProgress)),
+        Event::ToolCalled(tool_call("b", ToolStatus::InProgress)),
+    ];
+    events.extend((0..40).map(|n| Event::ReplyChunk(format!("line {n}\n"))));
+    events.extend([
+        Event::ToolCalled(tool_call("b", ToolStatus::Completed)),
+        Event::ThoughtChunk("hm".into()),
+        Event::ToolCalled(tool_call("a", ToolStatus::Failed)),
+        Event::ReplyChunk("Done".into()),
+        Event::TurnEnded,
+        // The Agent replays all of it.
+        Event::Loading,
+        Event::Recalled("hi".into()),
+        Event::ReplyChunk("Done".into()),
+        Event::Loaded,
+    ]);
+    events
+}
+
+/// A Registry with one Session that no Agent runs, and the transcript of it.
+fn unattended(store: &Path, space: &Path) -> (Registry, SessionId, std::path::PathBuf) {
+    let session = store.join("sessions/1-2-3");
+    std::fs::create_dir_all(&session).unwrap();
+    let record = serde_json::json!({
+        "directory": space, "agent": "Fake", "acp": null, "title": null,
+        "status": "Done", "open": true, "created": 1, "changed": 1
+    });
+    std::fs::write(session.join("session.json"), record.to_string()).unwrap();
+    let registry = load(store);
+    let id = only(&registry);
+    (registry, id, session.join("transcript.jsonl"))
+}
+
+/// What a restart makes of the items of the Session as they are.
+fn restored(registry: &Registry) -> Vec<Item> {
+    Conversation::restored(items(registry)).items().to_vec()
+}
+
+#[test]
+fn whatever_changed_since_the_last_save_is_there_after_a_restart() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, _) = unattended(dir.path(), space.path());
+    for event in events() {
+        registry.apply(id, event);
+        assert_eq!(registry.save(), Vec::<String>::new());
+
+        assert_eq!(items(&load(dir.path())), restored(&registry));
+    }
+}
+
+#[test]
+fn a_save_cut_off_anywhere_leaves_each_item_as_it_was_or_as_it_became() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, transcript) = unattended(dir.path(), space.path());
+    for event in [
+        Event::Prompted("hi".into()),
+        Event::ToolCalled(tool_call("a", ToolStatus::InProgress)),
+        Event::ReplyChunk("Running".into()),
+    ] {
+        registry.apply(id, event);
+    }
+    registry.save();
+    let (saved, before) = (std::fs::read(&transcript).unwrap(), restored(&registry));
+    registry.apply(id, Event::ToolCalled(tool_call("a", ToolStatus::Completed)));
+    registry.apply(id, Event::ReplyChunk(" it".into()));
+    registry.apply(id, Event::ThoughtChunk("hm".into()));
+    registry.save();
+    let (whole, after) = (std::fs::read(&transcript).unwrap(), restored(&registry));
+    assert!(whole.starts_with(&saved));
+
+    for length in saved.len()..=whole.len() {
+        std::fs::write(&transcript, &whole[..length]).unwrap();
+        let (registry, _) = Registry::load(Store::new(dir.path().into()));
+        let read = items(&registry);
+        assert!(read.len() >= before.len(), "cut at {length}");
+        for (index, item) in read.iter().enumerate() {
+            let was = before.get(index) == Some(item);
+            assert!(was || after[index] == *item, "cut at {length}: {item:?}");
+        }
+    }
+}
+
+#[test]
+fn saving_a_growing_reply_writes_little_of_a_long_conversation() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, transcript) = unattended(dir.path(), space.path());
+    registry.apply(id, Event::Prompted("x".repeat(100_000).into()));
+    registry.apply(id, Event::ReplyChunk("Hello".into()));
+    registry.save();
+    let before = std::fs::read(&transcript).unwrap();
+
+    registry.apply(id, Event::ReplyChunk(" world".into()));
+    registry.save();
+
+    let after = std::fs::read(&transcript).unwrap();
+    assert!(after.starts_with(&before));
+    assert!(after.len() - before.len() < 200);
+}
+
+#[test]
+fn a_transcript_stays_near_the_size_of_its_conversation() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, transcript) = unattended(dir.path(), space.path());
+    registry.apply(id, Event::Prompted("hi".into()));
+    for _ in 0..500 {
+        registry.apply(id, Event::ReplyChunk("0123456789".into()));
+        registry.save();
+    }
+
+    assert_eq!(items(&load(dir.path())), restored(&registry));
+    // The Reply has 5,000 bytes. All that its saves wrote is over a million.
+    assert!(std::fs::metadata(&transcript).unwrap().len() < 20_000);
+}
+
+#[test]
+fn a_damaged_line_does_not_move_a_change_to_another_item() {
+    let (dir, space, _) = temp();
+    let (_, _, transcript) = unattended(dir.path(), space.path());
+    let lines = concat!(
+        "{\"hologram\":{}}\n",
+        r#"{"user":"hi"}"#,
+        "\n",
+        r#"{"reply":{"text":"Hel","ended":false}}"#,
+        "\n",
+        r#"{"changed":[2,{"reply":{"text":"Hello","ended":true}}]}"#,
+        "\n",
+        r#"{"changed":[9,{"user":"nowhere"}]}"#,
+        "\n"
+    );
+    std::fs::write(transcript, lines).unwrap();
+
+    let (registry, problems) = Registry::load(Store::new(dir.path().into()));
+
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].ends_with("2 unreadable line(s)"),
+        "{problems:?}"
+    );
+    let reply = Item::Reply {
+        text: "Hello".into(),
+        ended: true,
+    };
+    assert_eq!(items(&registry), [Item::User("hi".into()), reply]);
 }

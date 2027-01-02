@@ -2,8 +2,9 @@
 
 use std::rc::Rc;
 
-use gpui_kit::App;
-use gpui_kit::component::{Theme, ThemeConfig, ThemeMode};
+use ahi::font_size::FontSize;
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode};
+use gpui_kit::{App, px};
 
 const TOKEN_LIGHT: &str = include_str!("token-light.json");
 
@@ -12,6 +13,19 @@ pub fn init(cx: &mut App) {
         serde_json::from_str(TOKEN_LIGHT).expect("token-light.json is a theme");
     Theme::global_mut(cx).light_theme = Rc::new(config);
     Theme::change(ThemeMode::Light, None, cx);
+}
+
+/// The size of the text, which only the theme holds.
+pub fn font_size(cx: &App) -> FontSize {
+    FontSize::new(cx.theme().font_size.into())
+}
+
+pub fn set_font_size(size: FontSize, cx: &mut App) {
+    // Not `global_mut`, which leaves the code of a Reply at its old size.
+    Theme::update(cx, |theme| {
+        theme.font_size = px(size.pixels());
+        theme.mono_font_size = px(size.mono_pixels());
+    });
 }
 
 #[cfg(test)]

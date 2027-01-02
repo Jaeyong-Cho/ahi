@@ -283,6 +283,11 @@ pub enum Change {
     Resumed(SessionId),
     /// The Session came to need the user.
     NeedsYou(SessionId),
+    /// See [`Message::TurnOver`].
+    TurnOver {
+        session: SessionId,
+        failed: bool,
+    },
     Problem(String),
     /// A prompt for the input of this window: one that the Server did not take, or a Queued Prompt
     /// to edit.
@@ -733,6 +738,7 @@ impl Registry {
                     Change::Nothing
                 }
             }
+            Message::TurnOver { session, failed } => Change::TurnOver { session, failed },
             Message::Queue { session, queue } => {
                 if let Some(session) = self.session_mut(session) {
                     session.queue = queue;
@@ -857,7 +863,8 @@ impl Registry {
                     created: session.created,
                     changed: session.changed,
                 };
-                match store.save_session(&session.key, &record, session.conversation.items()) {
+                let (items, saved) = session.conversation.to_save();
+                match store.save_session(&session.key, &record, items, saved) {
                     Ok(()) => {
                         session.unsaved = false;
                         session.recorded = true;
@@ -1586,10 +1593,27 @@ impl Registry {
 
     /// The title and body of the OS notification that the Session needs the user.
     pub fn needs_you_notice(&self, id: SessionId) -> Option<(String, String)> {
+        let (space, title) = self.notice_of(id)?;
+        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
+        Some((space, body))
+    }
+
+    /// The title and body of the OS notification that a turn of the Session is over.
+    pub fn turn_over_notice(&self, id: SessionId, failed: bool) -> Option<(String, String)> {
+        let (space, title) = self.notice_of(id)?;
+        let body = if failed {
+            tr(format!("Failed: {title}"), format!("실패: {title}"))
+        } else {
+            tr(format!("Done: {title}"), format!("완료: {title}"))
+        };
+        Some((space, body))
+    }
+
+    /// The names of the Space and of the Session, which a notification of it tells.
+    fn notice_of(&self, id: SessionId) -> Option<(String, &str)> {
         let space = self.space_of(id)?;
         let title = self.session(id).and_then(Session::title).unwrap_or("");
-        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
-        Some((space.name(), body))
+        Some((space.name(), title))
     }
 
     /// Why the Server refused the directory of a new Space, until it adds one that was asked for, or

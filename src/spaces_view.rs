@@ -557,7 +557,14 @@ impl SpacesView {
                     view.update(cx, |view, cx| view.take_back(prompt, window, cx));
                 }
             }
-            Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),
+            Change::NeedsYou(id) => {
+                let notice = self.registry.read(cx).needs_you_notice(id);
+                show_notice(id, notice, cx);
+            }
+            Change::TurnOver { session, failed } if !window.is_window_active() => {
+                let notice = self.registry.read(cx).turn_over_notice(session, failed);
+                show_notice(session, notice, cx);
+            }
             Change::Problem(problem) => self.report(problem, cx),
             _ => {}
         }
@@ -675,7 +682,7 @@ impl SpacesView {
 
     /// The top of the main column, which moves the window where it has no tab.
     fn top_of_main(&self, cx: &Context<Self>) -> impl IntoElement {
-        let bar = TitleBar::new().pl_0().border_b_0();
+        let bar = title_bar().pl_0();
         let bar = match self.tab_bar(cx) {
             // Out of the flow, so that many tabs scroll rather than widen the window.
             Some(tabs) => bar.bg(cx.theme().tab_bar).child(
@@ -705,9 +712,8 @@ impl SpacesView {
             })
             .collect();
         // In place of a title bar: it moves the window, beside the traffic lights of macOS.
-        let top = TitleBar::new()
+        let top = title_bar()
             .window_controls(false)
-            .border_b_0()
             .bg(cx.theme().transparent)
             // Out of the flow, so that a long host name is cut off rather than widen the bar.
             .child(
@@ -1174,6 +1180,15 @@ pub(crate) fn confirm_end(
     });
 }
 
+/// That of the component library is as high whatever the size of the text, which cuts off big tabs.
+/// The traffic lights of macOS keep their size, so it gets no lower.
+fn title_bar() -> TitleBar {
+    TitleBar::new()
+        .h(rems(34. / 16.))
+        .min_h(px(34.))
+        .border_b_0()
+}
+
 fn heading(text: &'static str) -> impl IntoElement {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
@@ -1254,9 +1269,9 @@ fn close_on_quit(client: Rc<RefCell<Option<Client>>>, cx: &mut App) -> Subscript
     })
 }
 
-/// The OS notification that a Session needs the user.
-fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
-    let Some((title, body)) = registry.needs_you_notice(id) else {
+/// Shows the OS notification of the Session, which `notice` is the title and body of.
+fn show_notice(id: SessionId, notice: Option<(String, String)>, cx: &App) {
+    let Some((title, body)) = notice else {
         return;
     };
     cx.show_system_notification(SystemNotification {

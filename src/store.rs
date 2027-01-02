@@ -5,15 +5,17 @@
 //! - `agent-model-defaults.json`: the confirmed settings for new Sessions, by Agent name.
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
 //!   they are the index and a damaged one costs only its Session.
-//! - `sessions/<key>/transcript.jsonl`: its items, one on a line.
+//! - `sessions/<key>/transcript.jsonl`: its items, one on a line. A later line may say what an item
+//!   before it became, as a [`Changed`].
 //! - `sessions/<key>/images/<file>`: the images of its prompts, which its items and queue name.
 //!
 //! A file is written beside itself and then renamed over itself, so that it is whole whenever the
-//! app dies.
+//! app dies. A transcript also has lines added to it, so that a save costs what changed and not the
+//! length of the conversation. One that is cut off then is left out, which leaves what was there.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{Item, Status, TurnEnd};
+use crate::conversation::{Item, Saved, Status, TurnEnd};
 use crate::prompt::{Image, ImageKind};
 use crate::queue::Queue;
 use crate::registry::SpaceId;
@@ -152,6 +154,14 @@ pub enum SavedTab {
     Session(String),
 }
 
+/// The line of a transcript that says what the item of this index, counting the lines of items from
+/// 0, became.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Changed<T> {
+    Changed(usize, T),
+}
+
 pub struct StoredSession {
     /// The name of its directory.
     pub key: String,
@@ -240,15 +250,18 @@ impl Store {
         )
     }
 
-    pub fn save_session(&self, key: &str, record: &Record, items: &[Item]) -> io::Result<()> {
+    /// `saved` is what the transcript has of `items`, and then what it has come to have.
+    pub fn save_session(
+        &self,
+        key: &str,
+        record: &Record,
+        items: &[Item],
+        saved: &mut Saved,
+    ) -> io::Result<()> {
         let directory = self.directory.join("sessions").join(key);
-        let mut transcript = Vec::new();
-        for item in items {
-            serde_json::to_writer(&mut transcript, item)?;
-            transcript.push(b'\n');
-        }
+        // When it fails, it is as if nothing was saved, and the next save writes it whole.
+        *saved = save_transcript(&directory.join(TRANSCRIPT), items, std::mem::take(saved))?;
         // The record last: a Session is there once it has one.
-        write(&directory.join(TRANSCRIPT), &transcript)?;
         write(&directory.join(RECORD), &serde_json::to_vec(record)?)
     }
 
@@ -315,6 +328,44 @@ fn read_json<T: DeserializeOwned>(file: &Path, problems: &mut Vec<String>) -> Op
         .ok()
 }
 
+/// Adds to the transcript what it lacks of `items`, or writes it whole when it has none of them or
+/// has doubled since it last was, so that what was replaced does not pile up.
+fn save_transcript(file: &Path, items: &[Item], saved: Saved) -> io::Result<Saved> {
+    let mut lines = Vec::new();
+    if saved.items > 0
+        && let Ok(mut transcript) = fs::OpenOptions::new().append(true).open(file)
+        && transcript.metadata()?.len() < saved.whole * 2
+    {
+        for index in saved.changed {
+            add_line(&mut lines, &Changed::Changed(index, &items[index]))?;
+        }
+        for item in &items[saved.items..] {
+            add_line(&mut lines, item)?;
+        }
+        transcript.write_all(&lines)?;
+        return Ok(Saved {
+            items: items.len(),
+            whole: saved.whole,
+            ..Saved::default()
+        });
+    }
+    for item in items {
+        add_line(&mut lines, item)?;
+    }
+    write(file, &lines)?;
+    Ok(Saved {
+        items: items.len(),
+        whole: lines.len() as u64,
+        ..Saved::default()
+    })
+}
+
+fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *lines, line)?;
+    lines.push(b'\n');
+    Ok(())
+}
+
 /// The items of the lines that can be read. `None` when the file is there and cannot be: a Session
 /// shown without them would be saved over them.
 fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>> {
@@ -327,15 +378,28 @@ fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>>
         }
     };
     let mut unread = 0;
-    let items = bytes
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_slice(line).map_err(|_| unread += 1).ok())
-        .collect();
+    // With a place for an item that cannot be read, which a change after it counts.
+    let mut items: Vec<Option<Item>> = Vec::new();
+    for line in bytes.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_slice(line) {
+            items.push(Some(item));
+        } else if let Ok(Changed::Changed(index, item)) = serde_json::from_slice(line) {
+            match items.get_mut(index) {
+                Some(place) => *place = Some(item),
+                None => unread += 1,
+            }
+        } else {
+            unread += 1;
+            items.push(None);
+        }
+    }
     if unread > 0 {
         keep_aside(file, format!("{unread} unreadable line(s)"), problems);
     }
-    Some(items)
+    Some(items.into_iter().flatten().collect())
 }
 
 fn write(file: &Path, contents: &[u8]) -> io::Result<()> {
