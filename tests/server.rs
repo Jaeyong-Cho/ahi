@@ -1315,7 +1315,7 @@ fn a_terminal_on_a_machine_goes_on_once_the_window_has_left() {
     connect().until_screen(terminal, |screen| screen.contains("done"));
 }
 
-/// The `sshd` of Git, which the runners of Windows have, until it is dropped. Its sessions run
+/// The `sshd` of Windows, which its runners have, until it is dropped. Its sessions run
 /// what they are sent in the HOME of a test, and the `~/.ssh/config` of the user calls it
 /// `ahi-test`.
 #[cfg(windows)]
@@ -1329,6 +1329,9 @@ struct Sshd {
 #[cfg(windows)]
 impl Sshd {
     fn start(home: &Home) -> Self {
+        // The shell of Git, which the forced command runs in, as the machine would run macOS or
+        // Linux.
+        let git = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"Git\bin\sh.exe");
         // An ASCII path, as those of the configuration of `sshd` are best.
         let files = tempfile::tempdir().unwrap();
         // With `/`, which `sshd` and its shell read too.
@@ -1365,10 +1368,11 @@ impl Sshd {
             format!(
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
                  PasswordAuthentication no\nStrictModes no\nPidFile {}\n\
-                 ForceCommand /bin/sh {}\n",
+                 ForceCommand \"{}\" {}\n",
                 file("host_key"),
                 file("user_key.pub"),
                 file("sshd.pid"),
+                slashed(&git),
                 file("there.sh"),
             ),
         )
@@ -1385,26 +1389,29 @@ impl Sshd {
         .into_bytes();
         hosts.extend(before.iter().flatten());
         std::fs::write(&config, hosts).unwrap();
-        // `sshd` must be started by an absolute path of its own kind.
-        let git = std::env::var("ProgramFiles").unwrap() + r"\Git\bin\sh.exe";
-        let child = Command::new(git)
-            .args(["-c", "exec /usr/bin/sshd -D -e -f \"$0\""])
-            .arg(file("sshd_config"))
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        // It starts only by an absolute path.
+        let child = Command::new(PathBuf::from(windows).join(r"System32\OpenSSH\sshd.exe"))
+            .args(["-D", "-e", "-f", &file("sshd_config")])
             .spawn()
             .unwrap();
-        let sshd = Self {
+        let mut sshd = Self {
             child,
             files,
             config,
             before,
         };
-        for _ in 0..500 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return sshd;
-            }
-            thread::sleep(Duration::from_millis(20));
+        // Each try to a port that nothing listens on takes Windows seconds.
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
+            assert_eq!(sshd.child.try_wait().unwrap(), None, "sshd ended");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no sshd on port {port}"
+            );
         }
-        panic!("no sshd on port {port}")
+        sshd
     }
 
     /// The command of the last session, as it arrived.
