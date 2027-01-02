@@ -26,7 +26,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcNotification, JsonRpcRequest,
-    Responder, V1, is_incoming_transport_closed,
+    Responder, UntypedMessage, V1, is_incoming_transport_closed,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -346,7 +346,8 @@ pub enum Event {
         client: u64,
     },
     Usage {
-        context: Option<(u64, u64)>,
+        /// The percentage of the context window that is occupied.
+        context: Option<f64>,
         cost: Option<String>,
     },
     Tokens(Option<Tokens>),
@@ -1291,6 +1292,8 @@ async fn run(
                 let offered = offered.clone();
                 let background = background.clone();
                 let of_kiro = of_kiro.clone();
+                // Kiro tells of these two apart, and an `Event::Usage` takes the place of both.
+                let (mut context, mut cost) = (None, None);
                 async move |notification: SessionNotification, _| {
                     if active
                         .get()
@@ -1300,6 +1303,7 @@ async fn run(
                             SessionUpdate::UsageUpdate(_)
                                 | SessionUpdate::TokenUsage(_)
                                 | SessionUpdate::ConfigOptionUpdate(_)
+                                | SessionUpdate::SessionInfoUpdate(_)
                         )
                     {
                         return Ok(());
@@ -1311,6 +1315,7 @@ async fn run(
                             SessionUpdate::AvailableCommandsUpdate(_)
                                 | SessionUpdate::ConfigOptionUpdate(_)
                                 | SessionUpdate::UsageUpdate(_)
+                                | SessionUpdate::SessionInfoUpdate(_)
                         )
                     {
                         return Ok(());
@@ -1353,8 +1358,24 @@ async fn run(
                                 _ => {}
                             }
                             Some(Event::Usage {
-                                context: (u.size > 0).then_some((u.used, u.size)),
+                                context: (u.size > 0)
+                                    .then(|| 100.0 * u.used as f64 / u.size as f64),
                                 cost: u.cost.map(|c| format!("{} {}", c.amount, c.currency)),
+                            })
+                        }
+                        SessionUpdate::SessionInfoUpdate(update)
+                            if of_kiro.load(Ordering::Relaxed) =>
+                        {
+                            let told = update.meta.as_ref().and_then(|meta| meta.get("kiro"));
+                            told.and_then(kiro::told).map(|told| {
+                                match told {
+                                    kiro::Told::Context(percent) => context = Some(percent),
+                                    kiro::Told::Cost(total) => cost = Some(total),
+                                }
+                                Event::Usage {
+                                    context,
+                                    cost: cost.clone(),
+                                }
                             })
                         }
                         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
@@ -1600,6 +1621,9 @@ async fn run(
                     Ok(())
                 })?;
             }
+            if kiro_here {
+                ask_account(&connection, events)?;
+            }
             let mut skills = Skills {
                 lists,
                 sent: HashMap::new(),
@@ -1680,9 +1704,26 @@ async fn run(
                     }
                     Err(error) => report(events, agent, describe(&error), need(&error)),
                 }
+                if kiro_here {
+                    ask_account(&connection, events)?;
+                }
             }
         })
         .await
+}
+
+/// Asks Kiro for the usage of the account, which nothing waits for. One that it cannot tell
+/// changes nothing.
+fn ask_account(connection: &ConnectionTo<Peer>, events: &Sender<Event>) -> Result<(), Error> {
+    let request = UntypedMessage::new(kiro::ACCOUNT_USAGE, serde_json::json!({}))?;
+    let (agent, events) = (connection.clone(), events.clone());
+    connection.spawn(async move {
+        let answer = agent.send_request(request).block_task().await;
+        if let Some(meters) = answer.ok().and_then(kiro::account) {
+            let _ = events.try_send(Event::Quota(meters));
+        }
+        Ok(())
+    })
 }
 
 /// The blocks of `prompt`: its text, unless images are all it has, and then those.

@@ -121,6 +121,16 @@ enum Step {
     KeepsMode,
     /// Of Kiro: a new session tells of its models only some time later. Not in a turn.
     ModelsLater,
+    /// Of Kiro: a `session_info_update` with this `_meta.kiro`, in a turn or in the history.
+    Info(serde_json::Value),
+    /// Of Kiro: what the requests for the usage of the account get, one each and then the last one
+    /// again. A `null` fails its request. Not in a turn.
+    AccountUsage(Vec<serde_json::Value>),
+}
+
+fn info(kiro: serde_json::Value) -> SessionUpdate {
+    let meta = Meta::from_iter([("kiro".into(), kiro)]);
+    SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta))
 }
 
 /// The `mode` setting of Kiro, with `wanted` current if it has that agent.
@@ -365,6 +375,15 @@ fn main() -> Result<()> {
     let kiro = steps.iter().any(|step| matches!(step, Step::Kiro));
     let keeps_mode = steps.iter().any(|step| matches!(step, Step::KeepsMode));
     let models_later = steps.iter().any(|step| matches!(step, Step::ModelsLater));
+    let mut account = steps
+        .iter()
+        .find_map(|step| match step {
+            Step::AccountUsage(answers) => Some(answers.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter();
+    let mut last_account = serde_json::Value::Null;
     // The mode that Kiro has applied.
     let mode = Arc::new(Mutex::new(String::from("vibe")));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
@@ -604,6 +623,7 @@ fn main() -> Result<()> {
                                     ))
                                 }
                                 Step::Tool(call) => SessionUpdate::ToolCall(call),
+                                Step::Info(kiro) => info(kiro),
                                 // A session that takes this long to load.
                                 Step::Wait(milliseconds) => {
                                     let wait = Duration::from_millis(milliseconds);
@@ -759,6 +779,7 @@ fn main() -> Result<()> {
                                     )?;
                                 }
                                 Step::Reply(text) => reply(text)?,
+                                Step::Info(kiro) => update(info(kiro))?,
                                 Step::Thought(text) => update(SessionUpdate::AgentThoughtChunk(
                                     ContentChunk::new(text.into()),
                                 ))?,
@@ -827,6 +848,7 @@ fn main() -> Result<()> {
                                 | Step::Kiro
                                 | Step::KeepsMode
                                 | Step::ModelsLater
+                                | Step::AccountUsage(_)
                                 | Step::When(..) => {}
                                 Step::Model => reply(model.model.clone())?,
                                 Step::Role => {
@@ -886,6 +908,24 @@ fn main() -> Result<()> {
                         }
                         answer(responder, StopReason::EndTurn)
                     })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            // Last, as it takes any request.
+            .on_receive_request(
+                async move |request: UntypedMessage,
+                            responder: Responder<serde_json::Value, V1>,
+                            _| {
+                    if request.method() != "_kiro/account/getUsage" {
+                        return responder.respond_with_error(Error::method_not_found());
+                    }
+                    last_account = account.next().unwrap_or_else(|| last_account.clone());
+                    match &last_account {
+                        serde_json::Value::Null => {
+                            responder.respond_with_error(Error::method_not_found())
+                        }
+                        answer => responder.respond(answer.clone()),
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )

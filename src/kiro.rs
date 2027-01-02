@@ -5,6 +5,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::connection::Meter;
 use crate::language::tr;
 use crate::mcp;
 
@@ -34,8 +38,110 @@ instead, then `ahi-cli wait`. `--role` is not for Kiro.
 open.
 
 Where a heredoc fails, as it can in your sandbox, pipe the JSON with printf: \
-`printf '%s' '<json>' | ahi-cli ask`.
+`printf '%s' '<json>' | ahi-cli ask`, with an apostrophe in it written \\u0027.
 ";
+
+/// The request, which Kiro does not advertise, for what [`account`] reads.
+pub const ACCOUNT_USAGE: &str = "_kiro/account/getUsage";
+
+/// What a `session_info_update` of Kiro tells of the usage of its session.
+pub enum Told {
+    /// The percentage of the context window that is occupied.
+    Context(f64),
+    /// The credit that the session has used in all.
+    Cost(String),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Info {
+    ContextUsage {
+        #[serde(rename = "usagePercentage")]
+        percent: f64,
+    },
+    SessionUsage {
+        credits: Vec<Credit>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Credit {
+    usage: f64,
+    unit: String,
+    unit_plural: String,
+}
+
+impl Credit {
+    fn read(&self) -> String {
+        let unit = if self.usage == 1.0 {
+            &self.unit
+        } else {
+            &self.unit_plural
+        };
+        if self.usage > 0.0 && self.usage < 0.005 {
+            format!("<0.01 {unit}")
+        } else {
+            format!("{:.2} {unit}", self.usage)
+        }
+    }
+}
+
+/// Reads `kiro`, that of the `_meta` of a `session_info_update`. `None` for another kind, and for
+/// one without its value.
+pub fn told(kiro: &Value) -> Option<Told> {
+    match Info::deserialize(kiro).ok()? {
+        Info::ContextUsage { percent } => Some(Told::Context(percent)),
+        Info::SessionUsage { credits } => {
+            let read: Vec<String> = credits.iter().map(Credit::read).collect();
+            (!read.is_empty()).then(|| Told::Cost(read.join(", ")))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Account {
+    success: bool,
+    data: AccountData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountData {
+    billing_cycle_reset: Option<String>,
+    usage_breakdowns: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Breakdown {
+    display_name: String,
+    used: f64,
+    limit: f64,
+    has_limit: bool,
+}
+
+/// The limits of the account in `answer`, that of [`ACCOUNT_USAGE`]. `None` if it tells of none.
+pub fn account(answer: Value) -> Option<Vec<Meter>> {
+    let Account { success, data } = serde_json::from_value(answer).ok()?;
+    // A date, which is taken to begin in UTC.
+    let reset = data
+        .billing_cycle_reset
+        .and_then(|date| date.parse::<jiff::civil::Date>().ok())
+        .map(|date| format!("{date}T00:00:00Z"));
+    let meters: Vec<Meter> = data
+        .usage_breakdowns
+        .into_iter()
+        .filter_map(|breakdown| serde_json::from_value::<Breakdown>(breakdown).ok())
+        .filter(|breakdown| breakdown.has_limit && breakdown.limit > 0.0)
+        .map(|breakdown| Meter {
+            name: breakdown.display_name,
+            percent: Some(100.0 * breakdown.used / breakdown.limit),
+            reset: reset.clone(),
+        })
+        .collect();
+    (success && !meters.is_empty()).then_some(meters)
+}
 
 /// The agent `ahi` that Kiro offers in a session.
 pub struct Offer<'a> {

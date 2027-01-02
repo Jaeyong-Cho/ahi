@@ -7534,6 +7534,187 @@ fn the_command_of_the_agent_of_ahi_is_not_offered() {
     assert_eq!(names, ["compact"]);
 }
 
+/// Usage as Kiro 3.14.0 tells of it.
+fn kiro_context(percent: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "context_usage", "usagePercentage": {percent},
+            "contextUsage": {{"usagePercentage": {percent}}}}}}}"#
+    )
+}
+
+fn kiro_credits(usage: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "session_usage",
+            "credits": [{{"usage": {usage}, "unit": "credit", "unitPlural": "credits"}}]}}}}"#
+    )
+}
+
+fn kiro_account(used: f64) -> String {
+    format!(
+        r#"{{"success": true, "message": "Plan: KIRO FREE | 1 usage breakdowns",
+            "data": {{"planName": "KIRO FREE", "billingCycleReset": "2027-02-01",
+            "usageBreakdowns": [{{"resourceType": "CREDIT", "displayName": "Credits",
+            "used": {used}, "limit": 50, "percentage": 1, "hasLimit": true}}]}}}}"#
+    )
+}
+
+fn credits_meter(session: &Session) -> (&str, Option<f64>, Option<&str>) {
+    let [meter] = &session.conversation.quota[..] else {
+        panic!("{:?}", session.conversation.quota);
+    };
+    (&meter.name, meter.percent, meter.reset.as_deref())
+}
+
+#[test]
+fn kiro_tells_context_and_session_credit_apart_and_both_stay() {
+    let turn_of_kiro = [
+        kiro_context(0.4768),
+        kiro_credits(0.03483676865671642),
+        r#"{"info": {"kind": "turn_completion", "status": "success"}}"#.into(),
+        kiro_context(0.48),
+        r#"{"when": ["more", [
+            {"info": {"kind": "session_usage", "credits": [
+                {"usage": 1.25, "unit": "credit", "unitPlural": "credits"}]}}]]}"#
+            .into(),
+        r#"{"when": ["less", [
+            {"info": {"kind": "context_usage"}},
+            {"info": {"kind": "session_usage"}},
+            {"info": {"kind": "something_new"}}]]}"#
+            .into(),
+    ];
+    let home = Home::new(&format!(r#"["kiro", {}]"#, turn_of_kiro.join(",")));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+    assert_eq!(window.session(id).conversation.context, Some(0.48));
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("0.03 credits")
+    );
+
+    // The total of the session, which takes the place of the one before it.
+    turn(&mut window, id, "more");
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("1.25 credits")
+    );
+
+    // What lacks its value changes nothing.
+    turn(&mut window, id, "less");
+    assert_eq!(window.session(id).conversation.context, Some(0.48));
+    assert!(window.session(id).conversation.cost.is_some());
+}
+
+#[test]
+fn a_small_credit_of_kiro_does_not_read_as_none() {
+    let home = Home::new(&format!(r#"["kiro", {}]"#, kiro_credits(0.0004)));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("<0.01 credits")
+    );
+    assert_eq!(window.session(id).conversation.context, None);
+}
+
+#[test]
+fn a_loaded_session_of_kiro_has_the_usage_it_replays() {
+    let history = [kiro_context(0.5946), kiro_credits(0.02961137247097844)].join(",");
+    let home = Home::new(&format!(
+        r#"["kiro", {{"listed": [["outside", "Earlier", "2000-01-01T00:00:00Z"]]}},
+            {{"load_session": [{history}]}}]"#
+    ));
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: "outside".into(),
+    });
+    let id = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+    window.until(id, |s| {
+        s.conversation.cost.is_some() && s.conversation.context.is_some()
+    });
+
+    assert_eq!(window.session(id).conversation.context, Some(0.5946));
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("0.03 credits")
+    );
+}
+
+#[test]
+fn the_account_of_kiro_is_asked_once_ready_and_after_each_turn() {
+    let answers = [kiro_account(0.69), kiro_account(20.)].join(",");
+    let scenario = format!(r#"["kiro", {{"account_usage": [{answers}]}}]"#);
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    window.until(id, |s| !s.conversation.quota.is_empty());
+    assert_eq!(
+        credits_meter(window.session(id)),
+        ("Credits", Some(1.38), Some("2027-02-01T00:00:00Z"))
+    );
+
+    turn(&mut window, id, "hi");
+    window.until(id, |s| s.conversation.quota[0].percent == Some(40.));
+}
+
+#[test]
+fn a_usage_of_the_account_that_kiro_cannot_tell_changes_nothing() {
+    let unknown = [
+        "null".into(),
+        r#"{"success": false, "message": "no"}"#.into(),
+        r#"{"success": true}"#.into(),
+        r#"{"success": true, "data": {"usageBreakdowns": [
+            {"displayName": "Credits", "hasLimit": false, "used": 3}, {"hasLimit": true}]}}"#
+            .to_owned(),
+    ];
+    let answers = [kiro_account(10.), unknown.join(","), kiro_account(30.)];
+    let scenario = format!(
+        r#"["kiro", {{"account_usage": [{}]}}, {{"reply": "ok"}}]"#,
+        answers.join(",")
+    );
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.until(id, |s| !s.conversation.quota.is_empty());
+
+    for _ in 0..4 {
+        turn(&mut window, id, "hi");
+        assert_eq!(credits_meter(window.session(id)).1, Some(20.));
+    }
+    turn(&mut window, id, "hi");
+    window.until(id, |s| {
+        s.conversation
+            .quota
+            .first()
+            .is_some_and(|meter| meter.percent == Some(60.))
+    });
+}
+
+#[test]
+fn a_session_of_kiro_goes_on_when_it_cannot_tell_its_account() {
+    let home = Home::new(r#"["kiro", {"reply": "ok"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+    turn(&mut window, id, "again");
+
+    assert!(window.session(id).conversation.quota.is_empty());
+    assert_eq!(window.status(id), Status::Done);
+}
+
 /// A sandbox of an Agent refuses the socket as the system does a file without the permission.
 #[test]
 fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server() {
@@ -7544,7 +7725,7 @@ fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server()
     // One that nothing listens on will do, as the permission is checked first.
     let socket = home.directory().join("server.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
 
     for args in [&["ask"][..], &["start", "task"], &["wait"]] {
         let mut command = home.command(args);
