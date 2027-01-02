@@ -9,6 +9,7 @@ use ahi::config::Agent;
 use ahi::connection::Event;
 use ahi::conversation::{Item, Status};
 use ahi::prompt::{Image, ImageKind, Prompt};
+use ahi::question::{Field, Input, Question};
 use ahi::registry::{Registry, SessionId};
 use ahi::store::Store;
 use common::fake;
@@ -111,6 +112,40 @@ fn spaces_sessions_and_conversations_are_there_after_a_restart() {
             Item::ToolCall(_)
         ]
     ));
+}
+
+/// An earlier ahi took such a body, and `ahi-cli ask` refuses it today.
+#[test]
+fn a_stored_question_with_a_diagram_that_cannot_be_drawn_is_there_after_a_restart() {
+    let (dir, space, _) = temp();
+    let agent = fake(dir.path(), r#"[{"reply": "Hello"}]"#);
+    let store = dir.path().join("store");
+    one_session(&store, space.path(), &agent);
+    let asked = Question {
+        body: "```mermaid\nclassDiagram\n  class A\n```".into(),
+        questions: vec![Field {
+            prompt: "Which?".into(),
+            input: Input::Text,
+        }],
+    };
+    let mut registry = load(&store);
+    let id = only(&registry);
+    registry.apply(
+        id,
+        Event::QuestionAsked {
+            id: 1,
+            question: asked.clone(),
+        },
+    );
+    assert_eq!(registry.save(), Vec::<String>::new());
+
+    let registry = load(&store);
+
+    let restored = items(&registry).into_iter().find_map(|item| match item {
+        Item::Question { question, .. } => Some(question),
+        _ => None,
+    });
+    assert_eq!(restored, Some(asked));
 }
 
 #[test]

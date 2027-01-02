@@ -42,6 +42,7 @@ use smol::channel::Sender;
 use crate::composer::{Composer, ComposerEvent, OnEnter};
 use crate::diagram_view::Diagrams;
 use crate::image_view;
+use crate::layers_view;
 use crate::mockup_view::Mockups;
 use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
@@ -875,6 +876,7 @@ impl SessionView {
     fn blocks(&self, index: usize, ended: bool) -> MarkdownExtensions {
         let markdown = MarkdownExtensions::default().raw_html(false);
         let markdown = self.diagrams.extend(markdown, ended);
+        let markdown = layers_view::extend(markdown, ended);
         self.mockups.extend(markdown, index, ended)
     }
 
@@ -1024,8 +1026,8 @@ impl SessionView {
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(
-                    "Asked the Agent to correct a Mockup.",
-                    "Agent에게 Mockup을 고쳐 달라고 요청했습니다.",
+                    "Asked the Agent to correct what could not be drawn.",
+                    "그릴 수 없는 그림을 고쳐 달라고 Agent에게 요청했습니다.",
                 ))
                 .into_any_element(),
             Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())

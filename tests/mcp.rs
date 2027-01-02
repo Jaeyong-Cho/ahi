@@ -33,9 +33,18 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "```mermaid",
         "flowchart",
         "sequenceDiagram",
+        "erDiagram",
+        "stateDiagram-v2",
         "pie",
         "xychart-beta",
         "table",
+        // `ahi-cli` prints it on every system, with no Server.
+        "```layers",
+        "`ahi-cli diagram layers`",
+        // What marks the part a diagram is about, a store and what is outside.
+        "`:::focus`",
+        "`[(name)]`",
+        "`([name])`",
         "```mockup",
         "`row`",
         "`col`",
@@ -96,6 +105,8 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "`outcome`",
             "`error`",
             "closed child is told once",
+            // A Child knows nothing else.
+            "so make it complete",
             // What is to be finished within the turn.
             "closes by itself once its turn is over",
             "must finish within the turn",

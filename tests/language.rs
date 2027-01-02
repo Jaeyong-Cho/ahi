@@ -1,7 +1,9 @@
 //! The language of the texts. It holds for the whole process, so one test does all the switching.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use ahi::block::diagram::{self, Measure};
 use ahi::conversation::{elapsed_text, thought_line};
 use ahi::language::{Language, tr};
 
@@ -14,6 +16,13 @@ fn switching_changes_the_texts() {
     assert_eq!(text(), "문서");
     Language::current().other().select();
     assert_eq!(text(), "Documents");
+
+    // What the user is shown of a diagram that ahi does not draw.
+    Language::Korean.select();
+    let measure: Measure = Arc::new(|_, _, _| 0.0);
+    let why = diagram::build("classDiagram\n  class A", measure).unwrap_err();
+    assert!(why.ends_with("만 그립니다"), "{why}");
+    Language::English.select();
 
     // A Thought with nothing but marks still has a line.
     assert_eq!(thought_line("---", true), "Thought");
