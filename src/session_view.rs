@@ -1,13 +1,14 @@
 //! A Session on screen: its conversation and the composer under it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
-use ahi::conversation::{Item, QuestionOutcome, Status, ToolCall, elapsed_text};
+use ahi::conversation::{Item, QuestionOutcome, Status, ToolCall, elapsed_text, thought_line};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
@@ -16,6 +17,7 @@ use ahi::registry::{Registry, SessionId};
 use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptAction};
 use ahi::tool_group::{self, Row};
 use ahi::usage::{nearly_full, short_count, time_left};
+use gpui_kit::assets::IconName as Asset;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -101,9 +103,13 @@ pub struct SessionView {
     chosen: HashMap<String, bool>,
     /// The same for Tool Groups, by the id of their first tool call.
     chosen_groups: HashMap<String, bool>,
+    /// The Thoughts that the user opened, by the index of their item.
+    opened_thoughts: HashSet<usize>,
+    /// [`Conversation::loads`](ahi::conversation::Conversation::loads) as last drawn.
+    loads: u32,
     /// The rows of the conversation, as last drawn: those that `scroll` counts.
     rows: Vec<Row>,
-    /// Set by a tool call or a Tool Group that the user opens or closes.
+    /// Set by a tool call, a Thought or a Tool Group that the user opens or closes.
     toggled: bool,
     /// Held by the permission card that the keys answer.
     permission_focus: FocusHandle,
@@ -170,6 +176,8 @@ impl SessionView {
             mockups: Mockups::default(),
             chosen: HashMap::new(),
             chosen_groups: HashMap::new(),
+            opened_thoughts: HashSet::new(),
+            loads: 0,
             rows: Vec::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
@@ -736,26 +744,99 @@ impl SessionView {
         .into_any_element()
     }
 
-    /// The Tool Group of `items`, which are all tool calls.
-    fn tool_group(&self, items: &[Item], cx: &Context<Self>) -> AnyElement {
-        let calls: Vec<&ToolCall> = tool_group::calls(items).collect();
+    /// The one line of the Thought at `index`, which a click opens to its text. `group` is as in
+    /// [`Self::tool_call`].
+    fn thought(
+        &self,
+        index: usize,
+        text: &str,
+        ended: bool,
+        group: Option<&str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let open = self.opened_thoughts.contains(&index);
+        let group = group.map(str::to_owned);
+        let muted = cx.theme().muted_foreground;
+        let line = Button::new(("thought", index))
+            .ghost()
+            .small()
+            .max_w_full()
+            .text_color(muted)
+            .icon(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .label(thought_line(text, ended))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if open {
+                    this.opened_thoughts.remove(&index);
+                } else {
+                    this.opened_thoughts.insert(index);
+                }
+                // Or folding the one item that held its group open would fold the group.
+                if let Some(group) = &group {
+                    this.chosen_groups.insert(group.clone(), true);
+                }
+                this.toggled = true;
+                cx.notify();
+            }));
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        svg()
+                            .path(Asset::Lightbulb.path())
+                            .size_4()
+                            .flex_none()
+                            .text_color(muted),
+                    )
+                    .child(div().min_w_0().child(line)),
+            )
+            .when(open, |this| {
+                this.child(
+                    div().pl_6().child(
+                        TextView::markdown(("thought-text", index), text.to_owned())
+                            .style(reply_style())
+                            .markdown_extensions(self.blocks(index, ended)),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The Tool Group of the items in `range`: tool calls and the Thoughts between them.
+    fn tool_group(&self, range: Range<usize>, items: &[Item], cx: &Context<Self>) -> AnyElement {
+        let calls: Vec<&ToolCall> = tool_group::calls(&items[range.clone()]).collect();
         let id = calls[0].id.clone();
-        // A call that the user opened stays in view, until they fold the group.
+        // What the user opened stays in view, until they fold the group.
         let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {
             calls
                 .iter()
                 .any(|call| self.chosen.get(&call.id) == Some(&true))
+                || range
+                    .clone()
+                    .any(|index| self.opened_thoughts.contains(&index))
         });
         let views = open.then(|| {
-            calls
-                .iter()
-                .map(|call| self.tool_call(call, Some(&id), cx))
+            range
+                .clone()
+                .filter_map(|index| match &items[index] {
+                    Item::ToolCall(call) => Some(self.tool_call(call, Some(&id), cx)),
+                    Item::Thought { text, ended } => {
+                        Some(self.thought(index, text, *ended, Some(&id), cx))
+                    }
+                    _ => None,
+                })
                 .collect()
         });
         ToolGroupView {
             id: id.clone(),
-            summary: tool_group::summary(items),
-            calls: views,
+            summary: tool_group::summary(&items[range]),
+            items: views,
             on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
                 this.chosen_groups.insert(id.clone(), open);
                 this.toggled = true;
@@ -793,6 +874,7 @@ impl SessionView {
                 .style(reply_style())
                 .markdown_extensions(self.blocks(index, *ended))
                 .into_any_element(),
+            Item::Thought { text, ended } => self.thought(index, text, *ended, None, cx),
             Item::Guidance(guidance) => v_flex()
                 .px_3()
                 .py_2()
@@ -1078,8 +1160,9 @@ fn count(tokens: Option<u64>) -> String {
     tokens.map(short_count).unwrap_or("—".into())
 }
 
-/// The end of the conversation while the Agent works. Background work has no turn to time.
-fn working_row(spun: u8, elapsed: Option<Duration>, cx: &App) -> Div {
+/// The end of the conversation while the Agent works: the line of its Thought, while one is
+/// written. Background work has no turn to time.
+fn working_row(spun: u8, thought: Option<String>, elapsed: Option<Duration>, cx: &App) -> Div {
     // It stands still for a user who asked for less motion.
     let eighths = if cx.reduce_motion() { 0 } else { spun };
     let angle = radians(f32::from(eighths) * std::f32::consts::FRAC_PI_4);
@@ -1088,8 +1171,13 @@ fn working_row(spun: u8, elapsed: Option<Duration>, cx: &App) -> Div {
         .text_color(cx.theme().muted_foreground)
         // Its one gap shows the turn: eight equal spokes look the same after each eighth.
         .child(Icon::new(IconName::LoaderCircle).small().rotate(angle))
-        .child(tr("Working…", "작업 중…"))
-        .children(elapsed.map(elapsed_text))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(thought.unwrap_or_else(|| tr("Working…", "작업 중…").into())),
+        )
+        .children(elapsed.map(|elapsed| div().flex_none().child(elapsed_text(elapsed))))
 }
 
 /// A share of a limit, as a bar and a number, both in the warning colour when nearly full.
@@ -1142,6 +1230,17 @@ impl Render for SessionView {
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.status() == Status::Working;
         let elapsed = session.conversation.turn_elapsed();
+        let thought = match session.conversation.items().last() {
+            Some(Item::Thought { text, ended: false }) if working => {
+                Some(thought_line(text, false)).filter(|line| !line.is_empty())
+            }
+            _ => None,
+        };
+        if std::mem::replace(&mut self.loads, session.conversation.loads())
+            != session.conversation.loads()
+        {
+            self.opened_thoughts.clear();
+        }
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
         if std::mem::replace(&mut self.keyed, pending) != pending
@@ -1154,7 +1253,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        self.rows = tool_group::rows(session.conversation.items());
+        self.rows = tool_group::rows(session.conversation.items(), working);
         let pinned_row = waiting
             .first()
             .filter(|_| self.pinned)
@@ -1194,7 +1293,7 @@ impl Render for SessionView {
             .iter()
             .map(|row| match row {
                 Row::Item(index) => self.item(*index, &items[*index], cx),
-                Row::Group(range) => self.tool_group(&items[range.clone()], cx),
+                Row::Group(range) => self.tool_group(range.clone(), items, cx),
             })
             .collect();
         let bars = window.viewport_size().width >= BARS_FROM;
@@ -1270,7 +1369,7 @@ impl Render for SessionView {
                     .gap_4()
                     .children(rows)
                     .when(working, |this| {
-                        this.child(working_row(self.spun, elapsed, cx))
+                        this.child(working_row(self.spun, thought, elapsed, cx))
                     }),
             )
             .map(|this| match read_only {

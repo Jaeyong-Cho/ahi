@@ -95,7 +95,7 @@ One use of a tool by an **Agent** in a **Session**, such as running a command or
 _Avoid_: Action, step
 
 **Tool Group**:
-Two or more **Tool Calls** in a row, of any kind, that the window folds into one line. One that edits a file is never part of it.
+Two or more **Tool Calls** in a row, of any kind, that the window folds into one line, with the **Thoughts** between them. One that edits a file is never part of it.
 _Avoid_: Batch, activity
 
 **Question**:

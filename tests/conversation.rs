@@ -9,7 +9,7 @@ use ahi::config::{Agent, Config, Hint};
 use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
 use ahi::conversation::{
     ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
-    ToolContent, ToolKind, ToolStatus, TurnEnd,
+    ToolContent, ToolKind, ToolStatus, TurnEnd, thought_line,
 };
 use ahi::guidance::{Guidance, Need};
 use common::fake;
@@ -93,6 +93,17 @@ fn reply(text: &str, ended: bool) -> Item {
 }
 
 #[test]
+fn the_line_of_a_thought_is_its_first_line_and_of_a_running_one_its_last() {
+    let text = "\n\n**Reading** the `config`\n\nThen the [store](store.rs).\n\n```\n";
+
+    assert_eq!(thought_line(text, true), "Reading the config");
+    assert_eq!(thought_line(text, false), "Then the store.");
+    assert_eq!(thought_line("## Plan", true), "Plan");
+    assert_eq!(thought_line("- first\n- second", false), "second");
+    assert_eq!(thought_line("```\n", true), "");
+}
+
+#[test]
 fn a_conversation_whose_history_is_loading_is_not_new() {
     let mut conversation = Conversation::default();
     assert!(conversation.is_new());
@@ -119,6 +130,57 @@ fn the_reply_streams_and_the_turn_ends() {
     assert_eq!(
         session.conversation.items(),
         [user("hi"), reply("Hello", true)]
+    );
+}
+
+fn thought(text: &str, ended: bool) -> Item {
+    Item::Thought {
+        text: text.into(),
+        ended,
+    }
+}
+
+#[test]
+fn thought_chunks_make_one_thought_until_something_else_comes() {
+    let mut session = Session::start(
+        r#"[{"thought": "\n\n"}, {"thought": "Look"}, {"thought": "ing"}, {"thought": "\n\n"},
+            {"reply": "a"}, {"thought": "b"}, {"tool": {"toolCallId": "1", "title": "t"}},
+            {"thought": "c"}, {"wait": 200}, {"thought": "d"}]"#,
+    );
+
+    session.prompt("hi");
+
+    session.until(|c| c.items().last() == Some(&thought("c", false)));
+    session.until(|c| c.status() == Status::Done);
+    let items = session.conversation.items();
+    assert_eq!(
+        items[..4],
+        [
+            user("hi"),
+            thought("Looking\n\n", true),
+            reply("a", true),
+            thought("b", true),
+        ]
+    );
+    assert!(matches!(items[4], Item::ToolCall(_)));
+    assert_eq!(items[5..], [thought("cd", true)]);
+}
+
+#[test]
+fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.apply(Event::ReplyChunk("yes".into()));
+    conversation.apply(Event::ThoughtChunk("```mockup\nnot json\n```".into()));
+
+    assert_eq!(conversation.latest_reply(), Some("yes"));
+    assert_eq!(conversation.correction_due(), None);
+
+    conversation.close();
+
+    assert_eq!(
+        conversation.items()[2],
+        thought("```mockup\nnot json\n```", true)
     );
 }
 
@@ -881,7 +943,11 @@ fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
 
 /// What the Agent of this name replies to `step` about its session, new or resumed.
 fn given(named: &str, step: &str, resumed: bool) -> serde_json::Value {
-    let dir = tempfile::tempdir().unwrap();
+    given_in(tempfile::tempdir().unwrap(), named, step, resumed)
+}
+
+/// As [`given`], in this directory.
+fn given_in(dir: tempfile::TempDir, named: &str, step: &str, resumed: bool) -> serde_json::Value {
     let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "{step}"]"#);
     let agent = fake(dir.path(), &scenario);
     let mut session = if resumed {
@@ -929,6 +995,7 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
+            "extraArgs": {"thinking-display": "summarized"},
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
@@ -942,6 +1009,33 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
 
         assert_eq!(received, meta, "resumed: {resumed}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_code_shows_its_thinking_as_the_user_has_said() {
+    let asked = |file: &str, settings: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".claude").join(file), settings).unwrap();
+        let named = "@agentclientprotocol/claude-agent-acp";
+        let meta = given_in(dir, named, "meta", false);
+        meta["claudeCode"]["options"]["extraArgs"].clone()
+    };
+    let summaries = serde_json::json!({"thinking-display": "summarized"});
+
+    for file in ["settings.json", "settings.local.json"] {
+        for set in ["true", "false"] {
+            let settings = format!(r#"{{"showThinkingSummaries": {set}}}"#);
+            assert_eq!(
+                asked(file, &settings),
+                serde_json::Value::Null,
+                "{file} {set}"
+            );
+        }
+    }
+    assert_eq!(asked("settings.json", r#"{"model": "opus"}"#), summaries);
+    assert_eq!(asked("settings.json", "no JSON"), summaries);
 }
 
 #[test]
