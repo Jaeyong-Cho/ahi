@@ -9,7 +9,7 @@ use ahi::config::{Agent, Config, Hint};
 use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
 use ahi::conversation::{
     ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
-    ToolContent, ToolKind, ToolStatus, TurnEnd,
+    ToolContent, ToolKind, ToolStatus, TurnEnd, thought_line,
 };
 use ahi::guidance::{Guidance, Need};
 use common::fake;
@@ -90,6 +90,17 @@ fn reply(text: &str, ended: bool) -> Item {
         text: text.into(),
         ended,
     }
+}
+
+#[test]
+fn the_line_of_a_thought_is_its_first_line_and_of_a_running_one_its_last() {
+    let text = "\n\n**Reading** the `config`\n\nThen the [store](store.rs).\n\n```\n";
+
+    assert_eq!(thought_line(text, true), "Reading the config");
+    assert_eq!(thought_line(text, false), "Then the store.");
+    assert_eq!(thought_line("## Plan", true), "Plan");
+    assert_eq!(thought_line("- first\n- second", false), "second");
+    assert_eq!(thought_line("```\n", true), "");
 }
 
 #[test]

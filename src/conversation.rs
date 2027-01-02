@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use markdown::ParseOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::block::unreadable_mockups;
@@ -653,6 +654,23 @@ impl Conversation {
             _ => None,
         })
     }
+}
+
+/// What the one line of a Thought says: its first line with text, or while it is written its last
+/// one, without the marks of Markdown.
+pub fn thought_line(text: &str, ended: bool) -> String {
+    // A line at a time, so that a fence or a list that is not over cannot hide it.
+    let plain = |line: &str| {
+        let tree = markdown::to_mdast(line, &ParseOptions::gfm()).ok()?;
+        Some(tree.to_string().trim().to_owned()).filter(|plain| !plain.is_empty())
+    };
+    let mut lines = text.lines();
+    let line = if ended {
+        lines.find_map(plain)
+    } else {
+        lines.rev().find_map(plain)
+    };
+    line.unwrap_or_default()
 }
 
 /// The time a turn has taken, in whole seconds: `5s`, `1m 05s`, `1h 02m`.

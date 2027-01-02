@@ -13,15 +13,34 @@ pub enum Row {
     Group(Range<usize>),
 }
 
-pub fn rows(items: &[Item]) -> Vec<Row> {
+/// The rows of the items. `working` says whether the working row is drawn after them, which is
+/// where a Thought that is still written shows.
+///
+/// A Tool Group is from one Tool Call to a later one with only Tool Calls and ended Thoughts
+/// between them.
+pub fn rows(items: &[Item], working: bool) -> Vec<Row> {
+    let items = match items {
+        [before @ .., Item::Thought { ended: false, .. }] if working => before,
+        _ => items,
+    };
     let mut rows = Vec::new();
     let mut start = 0;
-    for run in items.chunk_by(|a, b| groupable(a) && groupable(b)) {
-        let end = start + run.len();
-        match run.len() {
-            1 => rows.push(Row::Item(start)),
-            _ => rows.push(Row::Group(start..end)),
+    while start < items.len() {
+        let mut end = start + 1;
+        if groupable(&items[start]) {
+            for (index, item) in items.iter().enumerate().skip(end) {
+                if groupable(item) {
+                    end = index + 1;
+                } else if !matches!(item, Item::Thought { ended: true, .. }) {
+                    break;
+                }
+            }
         }
+        rows.push(if end - start > 1 {
+            Row::Group(start..end)
+        } else {
+            Row::Item(start)
+        });
         start = end;
     }
     rows

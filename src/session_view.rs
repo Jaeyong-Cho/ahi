@@ -1155,7 +1155,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        self.rows = tool_group::rows(session.conversation.items());
+        self.rows = tool_group::rows(session.conversation.items(), working);
         let pinned_row = waiting
             .first()
             .filter(|_| self.pinned)
