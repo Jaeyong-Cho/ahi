@@ -193,6 +193,7 @@ fn the_cli_refuses_unknown_and_surplus_arguments_with_the_usage() {
             (&["ask", "x"], "ahi-cli ask < question.json"),
             (&["start", "--nonsense"], "ahi-cli start <task>"),
             (&["send", "1"], "ahi-cli send <session> <text>"),
+            (&["send", "--bogus", "x"], "ahi-cli send <session> <text>"),
             (&["wait", "--nonsense"], "ahi-cli wait [<session>...]"),
             (&["wait", "-x"], "ahi-cli wait [<session>...]"),
         ],

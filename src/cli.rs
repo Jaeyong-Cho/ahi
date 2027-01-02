@@ -354,7 +354,7 @@ fn sent(command: &Command, args: Args) -> Result<Message, String> {
     let usage = || usage(command.usage);
     let args: Result<Vec<String>, _> = args.map(OsString::into_string).collect();
     let [to, text] = <[String; 2]>::try_from(args.map_err(|_| usage())?).map_err(|_| usage())?;
-    if text.trim().is_empty() {
+    if to.starts_with('-') || text.trim().is_empty() {
         return Err(usage());
     }
     let from = caller()?;
