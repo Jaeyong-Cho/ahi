@@ -121,6 +121,8 @@ fn claude_settings(directory: &Path) -> Vec<PathBuf> {
         .or_else(|| Some(dirs::home_dir()?.join(".claude")));
     let managed = if cfg!(target_os = "macos") {
         "/Library/Application Support/ClaudeCode"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
     } else {
         "/etc/claude-code"
     };
