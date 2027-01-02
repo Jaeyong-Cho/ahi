@@ -38,7 +38,7 @@ instead, then `ahi-cli wait`. `--role` is not for Kiro.
 open.
 
 Where a heredoc fails, as it can in your sandbox, pipe the JSON with printf: \
-`printf '%s' '<json>' | ahi-cli ask`.
+`printf '%s' '<json>' | ahi-cli ask`, with an apostrophe in it written \\u0027.
 ";
 
 /// The request, which Kiro does not advertise, for what [`account`] reads.
