@@ -196,6 +196,7 @@ fn main() -> ExitCode {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             // An empty path loads as a missing file does.
             let config = Config::load(&config_file().unwrap_or_default());
+            let chosen_theme = config.theme;
             select_language(config.language.unwrap_or_else(Language::system));
             cx.set_global(ChosenThoughtLevel(config.thoughts));
             theme::set_font_size(config.font_size, cx);
@@ -206,7 +207,8 @@ fn main() -> ExitCode {
             };
             // Windows shows no system notification of an app without one.
             cx.set_app_identity("io.github.jaeyong-cho.ahi", "ahi");
-            gpui_kit::open_window(options, cx, |window, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                theme::open(chosen_theme, window, cx);
                 let spaces = cx.new(|cx| SpacesView::new(config, host, window, cx));
                 cx.new(|_| Ahi { spaces })
             })

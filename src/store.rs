@@ -265,6 +265,21 @@ impl Store {
         write(&directory.join(RECORD), &serde_json::to_vec(record)?)
     }
 
+    /// When the record of the Session was last saved.
+    pub fn saved_at(&self, key: &str) -> io::Result<SystemTime> {
+        let directory = self.directory.join("sessions").join(key);
+        fs::metadata(directory.join(RECORD))?.modified()
+    }
+
+    /// Removes the directory of the Session. The record goes last, so that a removal cut off
+    /// midway leaves a closed one for the next to remove, never files without a record.
+    pub fn remove_session(&self, key: &str) -> io::Result<()> {
+        let directory = self.directory.join("sessions").join(key);
+        gone(fs::remove_dir_all(directory.join(IMAGES)))?;
+        gone(fs::remove_file(directory.join(TRANSCRIPT)))?;
+        gone(fs::remove_dir_all(directory))
+    }
+
     /// Writes an image of a prompt of the Session, under a name of its own.
     pub fn save_image(&self, key: &str, mime: ImageKind, data: &[u8]) -> io::Result<Image> {
         static SAVED: AtomicU64 = AtomicU64::new(0);
@@ -303,6 +318,14 @@ impl Store {
         let session = self.directory.join("sessions").join(key);
         Ok(session.join(IMAGES).join(file))
     }
+}
+
+/// What was already gone is removed.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    removed.or_else(|error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    })
 }
 
 /// Reports `error` unless it says that there is no such file.
