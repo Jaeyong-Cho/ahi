@@ -301,10 +301,10 @@ fn the_colors_an_agent_names_win_over_focus_and_shape() {
          classDef focus fill:#fde8d8\n  style B fill:#010203,color:#040506\n  \
          style C color:#070809",
     );
-    // Their fill keeps the ink of the theme, which can be read on it.
+    // With a fill and no color, the ink is one that can be read on that fill.
     assert_eq!(
         colors(&scene, "A", "a"),
-        (Color::Rgb(0xfde8d8), Color::Foreground)
+        (Color::Rgb(0xfde8d8), Color::InkOn(0xfde8d8))
     );
     assert_eq!(
         colors(&scene, "B", "b"),
