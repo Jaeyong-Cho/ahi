@@ -1,0 +1,188 @@
+//! What the main column shows of a Registry, and which part of it has the focus.
+
+mod common;
+
+use ahi::panes::Panes;
+use ahi::protocol::Message;
+use ahi::registry::{Registry, SessionId, SpaceId, Tab, Terminal, TerminalId};
+use common::fake;
+
+/// A window's copy of a Server with a Session `root`, its Children `a` and `b`, the Child `deep`
+/// of `a`, and a Session `other`.
+struct Window {
+    registry: Registry,
+    space: SpaceId,
+    root: SessionId,
+    a: SessionId,
+    b: SessionId,
+    deep: SessionId,
+    other: SessionId,
+}
+
+impl Window {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let agent = fake(directory.path(), "[]");
+        let mut server = Registry::default();
+        let space = server.find_or_add_space(directory.path().into());
+        let root = server.open_session(space, &agent).0;
+        let mut child = |parent| {
+            let at = directory.path().into();
+            let opened = server.open_child(parent, &agent, at, None, Default::default());
+            opened.expect("the Parent is there").0
+        };
+        let (a, b) = (child(root), child(root));
+        let deep = child(a);
+        let other = server.open_session(space, &agent).0;
+        Self {
+            registry: Registry::mirror(server.snapshot(&[agent])),
+            space,
+            root,
+            a,
+            b,
+            deep,
+            other,
+        }
+    }
+
+    fn terminal(&mut self) -> TerminalId {
+        let terminal = Terminal {
+            id: serde_json::from_str("99").unwrap(),
+            name: None,
+            screen: Default::default(),
+            directory: "/".into(),
+        };
+        let id = terminal.id;
+        let space = self.space;
+        self.registry.follow(Message::TerminalOpened {
+            space,
+            terminal,
+            yours: false,
+        });
+        id
+    }
+
+    fn close(&mut self, session: SessionId) {
+        self.registry.follow(Message::SessionClosed { session });
+    }
+
+    fn select(&self, panes: &mut Panes, session: SessionId) {
+        panes.select(Tab::Session(session), &self.registry);
+    }
+
+    fn new_panes(&self, session: SessionId) -> Panes {
+        Panes::new(Tab::Session(session), &self.registry)
+    }
+
+    /// The left, the Panes and the focus.
+    fn shown(&self, panes: &Panes) -> (Tab, Vec<SessionId>, Tab) {
+        let children = panes.children(&self.registry);
+        (panes.left(), children, panes.focused())
+    }
+}
+
+#[test]
+fn a_parent_is_on_the_left_with_its_open_direct_children_in_the_order_of_the_sidebar() {
+    let mut window = Window::new();
+    let panes = window.new_panes(window.root);
+    let root = Tab::Session(window.root);
+    assert_eq!(window.shown(&panes), (root, vec![window.a, window.b], root));
+
+    window.close(window.a);
+    assert_eq!(window.shown(&panes), (root, vec![window.b], root));
+}
+
+#[test]
+fn a_child_has_the_focus_in_its_pane_beside_its_parent() {
+    let window = Window::new();
+    let (root, b) = (Tab::Session(window.root), Tab::Session(window.b));
+    let mut panes = window.new_panes(window.b);
+    assert_eq!(window.shown(&panes), (root, vec![window.a, window.b], b));
+
+    window.select(&mut panes, window.root);
+    assert_eq!(window.shown(&panes), (root, vec![window.a, window.b], root));
+
+    window.select(&mut panes, window.other);
+    let other = Tab::Session(window.other);
+    assert_eq!(window.shown(&panes), (other, vec![], other));
+}
+
+#[test]
+fn a_grandchild_shows_its_parent_on_the_left_until_a_tab_is_chosen() {
+    let window = Window::new();
+    let (a, deep) = (Tab::Session(window.a), Tab::Session(window.deep));
+    let mut panes = window.new_panes(window.deep);
+    assert_eq!(window.shown(&panes), (a, vec![window.deep], deep));
+
+    // What is on the left already stays there.
+    window.select(&mut panes, window.a);
+    assert_eq!(window.shown(&panes), (a, vec![window.deep], a));
+
+    window.select(&mut panes, window.root);
+    let root = Tab::Session(window.root);
+    assert_eq!(window.shown(&panes), (root, vec![window.a, window.b], root));
+}
+
+#[test]
+fn the_focus_of_a_pane_that_closes_goes_to_the_left() {
+    let mut window = Window::new();
+    let mut panes = window.new_panes(window.b);
+
+    window.close(window.b);
+    assert!(panes.settle(&window.registry));
+
+    let root = Tab::Session(window.root);
+    assert_eq!(window.shown(&panes), (root, vec![window.a], root));
+}
+
+#[test]
+fn a_child_on_the_left_with_no_child_left_keeps_the_focus_in_a_pane_one_level_up() {
+    let mut window = Window::new();
+    let (root, a) = (Tab::Session(window.root), Tab::Session(window.a));
+    let mut on_the_left = window.new_panes(window.deep);
+    window.select(&mut on_the_left, window.a);
+    let mut on_the_pane = window.new_panes(window.deep);
+
+    window.close(window.deep);
+
+    for panes in [&mut on_the_left, &mut on_the_pane] {
+        assert!(panes.settle(&window.registry));
+        assert_eq!(window.shown(panes), (root, vec![window.a, window.b], a));
+    }
+}
+
+#[test]
+fn nothing_is_shown_once_the_left_is_gone() {
+    let mut window = Window::new();
+    let mut panes = window.new_panes(window.other);
+
+    window.close(window.other);
+
+    assert!(!panes.settle(&window.registry));
+}
+
+#[test]
+fn a_session_whose_parent_is_lost_stands_on_its_own() {
+    let mut window = Window::new();
+    window.close(window.root);
+    let a = Tab::Session(window.a);
+
+    let mut panes = window.new_panes(window.a);
+    assert_eq!(window.shown(&panes), (a, vec![window.deep], a));
+
+    assert!(panes.settle(&window.registry));
+    window.close(window.deep);
+    assert!(panes.settle(&window.registry));
+    assert_eq!(window.shown(&panes), (a, vec![], a));
+}
+
+#[test]
+fn a_terminal_has_no_pane() {
+    let mut window = Window::new();
+    let terminal = window.terminal();
+    let tab = Tab::Terminal(terminal);
+
+    let panes = Panes::new(tab, &window.registry);
+
+    assert_eq!(window.shown(&panes), (tab, vec![], tab));
+}

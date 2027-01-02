@@ -10,6 +10,8 @@
   holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
   and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/panes.rs` says what the main column shows and which part of it has the focus, which the
+  window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
   `Request` of `src/protocol.rs`.
