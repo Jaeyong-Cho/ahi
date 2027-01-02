@@ -212,6 +212,74 @@ fn the_focus_of_a_flowchart_stands_out_without_a_class_of_its_own() {
 }
 
 #[test]
+fn the_focus_of_a_shape_without_an_outline_can_be_read() {
+    for shape in [
+        "shape: text",
+        "shape: brace",
+        "shape: brace-r",
+        "shape: braces",
+        "icon: \"fa:user\"",
+        "img: \"https://x/y.png\"",
+        "shape: sm-circ",
+        "shape: fork",
+    ] {
+        let scene = scene(&format!(
+            "flowchart TD\n  A@{{ {shape}, label: \"why\" }}\n  class A focus"
+        ));
+        for mark in &scene.marks {
+            match mark {
+                // On no fill of the focus, so not in the ink that only it can carry.
+                Mark::Text { at, color, .. } => {
+                    let on_fill = scene.marks.iter().any(|under| {
+                        matches!(under, Mark::Path { commands, fill: Some(Color::Primary), .. }
+                            if around(commands, *at))
+                    });
+                    assert!(
+                        on_fill || *color != Color::PrimaryForeground,
+                        "{shape}: {:?}",
+                        scene.marks
+                    );
+                }
+                Mark::Path {
+                    fill: None,
+                    stroke: Some(stroke),
+                    commands,
+                } => {
+                    let on_fill = scene.marks.iter().any(|under| {
+                        matches!(under, Mark::Path { commands: area, fill: Some(Color::Primary), .. }
+                            if commands.first().and_then(end).is_some_and(|p| around(area, p)))
+                    });
+                    assert!(
+                        on_fill || stroke.color != Color::PrimaryForeground,
+                        "{shape}: {:?}",
+                        scene.marks
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Where `command` ends.
+fn end(command: &Command) -> Option<Point> {
+    match *command {
+        Command::Move(to) | Command::Line(to) => Some(to),
+        Command::Quad { to, .. } | Command::Cubic { to, .. } | Command::Arc { to, .. } => Some(to),
+        Command::Close => None,
+    }
+}
+
+/// Whether the box around the ends of `path` holds `point`.
+fn around(path: &[Command], (x, y): Point) -> bool {
+    let ends: Vec<Point> = path.iter().filter_map(end).collect();
+    ends.iter().any(|p| p.0 <= x + 0.5)
+        && ends.iter().any(|p| p.0 >= x - 0.5)
+        && ends.iter().any(|p| p.1 <= y + 0.5)
+        && ends.iter().any(|p| p.1 >= y - 0.5)
+}
+
+#[test]
 fn a_store_and_an_outside_system_are_told_apart_by_their_fill() {
     let scene = scene(
         "flowchart TD\n  A[(a)] --> B([b]) --> C(c) --> D[d]\n  \

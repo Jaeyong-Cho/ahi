@@ -220,6 +220,10 @@ fn paint(node: &FlowNode, model: &FlowchartModel) -> Paint {
 impl Shape {
     fn draw(&self, draft: &mut Draft, node: &FlowNode, paint: Paint) {
         let middle = (self.allocated.x, self.allocated.y);
+        let paint = match self.boundary {
+            Some(_) => paint,
+            None => paint.without_fill(),
+        };
         let border = stroke(paint.border, 1.5);
         if let Some(boundary) = &self.boundary {
             boundary.draw(draft, middle, Some(paint.fill), border);
@@ -249,7 +253,12 @@ impl Shape {
             );
             // A node without a label of its own shows its id.
             let text = node.label.as_deref().unwrap_or(&node.id);
-            draft.label(at, text, label.width, LINE_HEIGHT, paint.ink);
+            // The label of an icon or an image is outside the box that its fill covers.
+            let ink = match node.icon.is_some() || node.img.is_some() {
+                true => paint.without_fill().ink,
+                false => paint.ink,
+            };
+            draft.label(at, text, label.width, LINE_HEIGHT, ink);
         }
         decorate(draft, true);
     }

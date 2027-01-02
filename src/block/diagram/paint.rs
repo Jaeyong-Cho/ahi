@@ -12,10 +12,13 @@ pub(super) enum Role {
 }
 
 /// The colors of one box.
+#[derive(Clone, Copy)]
 pub(super) struct Paint {
     pub fill: Color,
     pub border: Color,
     pub ink: Color,
+    /// Whether these are the colors of the focus.
+    pub focus: bool,
 }
 
 impl Paint {
@@ -38,6 +41,7 @@ impl Paint {
             },
             border: Color::Primary,
             ink: Color::Foreground,
+            focus: false,
         };
         // The ink of the focus can be read on its fill alone, so it goes where that one does.
         if classes.any(|class| class == "focus") && !named.iter().any(|(name, _)| *name == "fill") {
@@ -45,6 +49,7 @@ impl Paint {
             // Else the inner lines of a shape, such as the rim of a cylinder, are lost.
             paint.border = Color::PrimaryForeground;
             paint.ink = Color::PrimaryForeground;
+            paint.focus = true;
         }
         for (name, color) in named {
             match name {
@@ -55,6 +60,21 @@ impl Paint {
             }
         }
         paint
+    }
+}
+
+impl Paint {
+    /// For a box that has no fill: the focus then shows in its lines and text, as what is read on
+    /// the fill alone would be lost.
+    pub fn without_fill(mut self) -> Self {
+        if self.focus {
+            for color in [&mut self.border, &mut self.ink] {
+                if *color == Color::PrimaryForeground {
+                    *color = Color::Primary;
+                }
+            }
+        }
+        self
     }
 }
 
