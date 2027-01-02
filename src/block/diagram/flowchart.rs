@@ -5,6 +5,7 @@ use merman::model::families::flowchart::{
 };
 use serde::Deserialize;
 
+use super::paint::{Paint, Role};
 use super::{
     Color, Command, Draft, Edge, Head, Node, Placed, Point, Rect, Stroke, TEXT, Xy, rounded, stroke,
 };
@@ -223,7 +224,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
             id: node.id.clone(),
             bounds: shape.allocated.around_middle(),
         });
-        shape.draw(draft, node, Paint::of(node, model));
+        shape.draw(draft, node, paint(node, model));
     }
 
     // Over the nodes, as mermaid has them.
@@ -239,52 +240,21 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
     }
 }
 
-/// The colors of one node: those of the theme, unless its classes or styles name others.
-struct Paint {
-    fill: Color,
-    border: Color,
-    ink: Color,
-}
-
-impl Paint {
-    fn of(node: &FlowNode, model: &FlowchartModel) -> Self {
-        let mut paint = Self {
-            fill: Color::Background,
-            border: Color::Primary,
-            ink: Color::Foreground,
-        };
-        let classes = std::iter::once("default").chain(node.classes.iter().map(String::as_str));
-        let styles = classes
-            .filter_map(|class| model.class_defs.get(class))
-            .flatten()
-            .chain(&node.styles);
-        for style in styles {
-            let Some((name, value)) = style.split_once(':') else {
-                continue;
-            };
-            let Some(color) = hex(value) else {
-                continue;
-            };
-            match name.trim() {
-                "fill" => paint.fill = color,
-                "stroke" => paint.border = color,
-                "color" => paint.ink = color,
-                _ => {}
-            }
+fn paint(node: &FlowNode, model: &FlowchartModel) -> Paint {
+    let role = match node.layout_shape.as_deref() {
+        Some("cylinder" | "cyl" | "db" | "database") => Role::Store,
+        Some("stadium" | "terminal" | "pill" | "round" | "rounded" | "roundedRect" | "event") => {
+            Role::Outside
         }
-        paint
-    }
-}
-
-/// `#rgb` or `#rrggbb`. Other ways to write a color are left to the theme.
-fn hex(value: &str) -> Option<Color> {
-    let digits = value.trim().strip_prefix('#')?;
-    let digits: String = match digits.len() {
-        3 => digits.chars().flat_map(|c| [c, c]).collect(),
-        6 => digits.to_string(),
-        _ => return None,
+        _ => Role::Plain,
     };
-    u32::from_str_radix(&digits, 16).ok().map(Color::Rgb)
+    let classes = node.classes.iter().map(String::as_str);
+    let styles = std::iter::once("default")
+        .chain(classes.clone())
+        .filter_map(|class| model.class_defs.get(class))
+        .flatten()
+        .chain(&node.styles);
+    Paint::of(role, classes, styles.map(String::as_str))
 }
 
 impl Shape {

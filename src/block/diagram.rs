@@ -1,6 +1,7 @@
 //! A diagram as what to paint and where.
 
 mod flowchart;
+mod paint;
 mod pie;
 mod sequence;
 mod xychart;
@@ -57,6 +58,10 @@ pub enum Color {
     Primary,
     PrimaryForeground,
     Note,
+    /// The faint fill of a store.
+    Store,
+    /// The faint fill of an external system or a user.
+    Outside,
     /// The color of a series of a chart, by its position.
     Series(usize),
     Rgb(u32),
