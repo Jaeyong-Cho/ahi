@@ -159,6 +159,11 @@ pub enum Request {
     Showing {
         session: Option<SessionId>,
     },
+    /// Whether the window is dark, for the shells that ask for the colors of their Terminal. The
+    /// window that told last wins.
+    Theme {
+        dark: bool,
+    },
     /// The past conversations of the Agent of the Session in its directory, which `/resume`
     /// offers. Answered with [`Message::Conversations`].
     Conversations {

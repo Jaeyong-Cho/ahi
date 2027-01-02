@@ -4266,6 +4266,23 @@ fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
 }
 
 #[test]
+fn a_shell_that_asks_for_the_background_is_told_that_of_the_theme() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // The answer is 24 bytes, which come as what is typed does.
+    let ask = "stty raw -echo; printf '\\033]11;?\\007'; \
+               a=$(dd bs=1 count=24 2>/dev/null | tr -d '\\007'); stty sane; echo \"bg=${a#*:}\"\r";
+
+    window.type_in(id, ask);
+    window.until_line(id, "bg=ffff/ffff/ffff");
+
+    window.client.send(Request::Theme { dark: true });
+    window.type_in(id, ask);
+    window.until_line(id, "bg=2626/2626/2424");
+}
+
+#[test]
 fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
     let home = Home::new("[]");
     let mut window = home.window();

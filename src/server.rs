@@ -8,7 +8,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -226,6 +227,8 @@ struct Server {
     /// The id of the latest Queued Prompt.
     last_queued: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
+    /// Whether the window that told last is dark, which every shell reads.
+    dark: Arc<AtomicBool>,
     /// The windows that a screen was held back from, which are owed the whole of it.
     behind: HashSet<(ClientId, TerminalId)>,
     clients: HashMap<ClientId, AttachedClient>,
@@ -267,6 +270,7 @@ async fn serve(
         stopping: HashSet::new(),
         last_queued,
         terminals: HashMap::new(),
+        dark: Arc::default(),
         behind: HashSet::new(),
         clients: HashMap::new(),
         inputs,
@@ -648,6 +652,7 @@ impl Server {
                     self.record(session, Event::Seen);
                 }
             }
+            Request::Theme { dark } => self.dark.store(dark, Ordering::Relaxed),
             Request::Showing { session } => {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.shows = session;
@@ -1260,6 +1265,7 @@ impl Server {
             directory,
             &self.directory,
             &terminal_name(id),
+            self.dark.clone(),
             move || {
                 let _ = printed.try_send(Input::Printed(id));
             },

@@ -243,7 +243,30 @@ fn themed(color: Color, cx: &App) -> Hsla {
             theme.yellow,
         ][index % 6],
         Color::Rgb(value) => rgb(value).into(),
+        Color::InkOn(fill) if theme.is_dark() => {
+            more_contrasting(rgb(fill).into(), theme.foreground, theme.background)
+        }
+        Color::InkOn(_) => theme.foreground,
     }
+}
+
+/// Which of `a` and `b` is read better on `fill`.
+fn more_contrasting(fill: Hsla, a: Hsla, b: Hsla) -> Hsla {
+    // The relative luminance and contrast ratio of WCAG.
+    let luminance = |color: Hsla| {
+        let color = Rgba::from(color);
+        let linear = |c: f32| match c <= 0.04045 {
+            true => c / 12.92,
+            false => ((c + 0.055) / 1.055).powf(2.4),
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let fill = luminance(fill) + 0.05;
+    let contrast = |color| {
+        let ink = luminance(color) + 0.05;
+        ink.max(fill) / ink.min(fill)
+    };
+    if contrast(b) > contrast(a) { b } else { a }
 }
 
 fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -345,5 +368,20 @@ fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Ap
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::rgb;
+
+    // Not `super::*`: GPUI's own `test` attribute would come with it.
+    use super::more_contrasting;
+
+    #[test]
+    fn the_ink_on_a_named_fill_is_the_one_that_contrasts_more() {
+        let (light, dark) = (rgb(0xc3c0b8).into(), rgb(0x262624).into());
+        assert_eq!(more_contrasting(rgb(0xfde8d8).into(), light, dark), dark);
+        assert_eq!(more_contrasting(rgb(0x010203).into(), light, dark), light);
     }
 }
