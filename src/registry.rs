@@ -857,7 +857,8 @@ impl Registry {
                     created: session.created,
                     changed: session.changed,
                 };
-                match store.save_session(&session.key, &record, session.conversation.items()) {
+                let (items, saved) = session.conversation.to_save();
+                match store.save_session(&session.key, &record, items, saved) {
                     Ok(()) => {
                         session.unsaved = false;
                         session.recorded = true;
