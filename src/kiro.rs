@@ -159,12 +159,12 @@ pub fn refusal(
         Some(_) if offer.is_some_and(|offer| offer.description != DESCRIPTION) => Some(tr(
             format!(
                 "Another agent in {folder} is also named `{AGENT}`, and Kiro runs it in place of \
-                 that of ahi. Find the other file with that `name:` line, change its `name:` line, \
-                 or move the file out of `agents`, then send your message again."
+                 that of ahi. Find that other file and change its `name:` line, or move the file out \
+                 of `agents`, then send your message again."
             ),
             format!(
                 "{folder}의 다른 agent도 이름이 `{AGENT}`여서 Kiro가 ahi의 agent 대신 그것을 \
-                 실행합니다. 그 `name:` 줄이 있는 다른 파일을 찾아 `name:` 줄을 바꾸거나 파일을 \
+                 실행합니다. 그 다른 파일을 찾아 `name:` 줄을 바꾸거나 파일을 \
                  `agents` 밖으로 옮긴 뒤 메시지를 다시 보내세요."
             ),
         )),
