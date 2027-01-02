@@ -507,10 +507,19 @@ impl SpacesView {
                     view.update(cx, |view, cx| view.listed(conversations, problem, cx));
                 }
             }
+            Change::Image {
+                session,
+                file,
+                picture,
+            } => {
+                if let Some(view) = self.views.get(&session) {
+                    view.update(cx, |view, cx| view.image_came(file, picture, cx));
+                }
+            }
             Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
             Change::Unsent { session, prompt } => {
                 if let Some(view) = self.views.get(&session) {
-                    view.update(cx, |view, cx| view.take_back(&prompt.text, window, cx));
+                    view.update(cx, |view, cx| view.take_back(prompt, window, cx));
                 }
             }
             Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),

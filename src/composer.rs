@@ -1,11 +1,15 @@
-//! The box where the user writes the prompt, with what `/` and `@` in it complete to listed above
-//! it, and the past conversations that `/resume` picks from.
+//! The box where the user writes the prompt and attaches images to it, with what `/` and `@` in it
+//! complete to listed above it, and the past conversations that `/resume` picks from.
 
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ahi::completion::{self, CLEAR, EXIT, Kind, NEW, OWN, RESUME, Token};
 use ahi::connection::Command;
 use ahi::language::tr;
+use ahi::prompt::{self, Composed, ImageKind, MOST_BYTES, Picture, Refusal};
 use ahi::protocol::PastConversation;
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName as Asset;
@@ -17,6 +21,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
+
+use crate::image_view;
 
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;
@@ -30,6 +36,35 @@ pub enum ComposerEvent {
     Resume(PastConversation),
     /// Why what the user just did was not done.
     Refused(&'static str),
+}
+
+/// What a file that was pasted, dropped or chosen turned out to be.
+enum Attached {
+    /// With no more of one that is too large than it takes to tell.
+    Image(Vec<u8>),
+    /// Any other file, which the Agent reads by its path.
+    File(PathBuf),
+}
+
+impl Attached {
+    /// Reads the file no further than its first bytes unless they say that it is an image.
+    fn read(path: PathBuf) -> Self {
+        let read = || -> io::Result<Option<Vec<u8>>> {
+            let mut file = File::open(&path)?;
+            let mut data = Vec::new();
+            (&mut file).take(12).read_to_end(&mut data)?;
+            if ImageKind::of(&data).is_none() {
+                return Ok(None);
+            }
+            file.take(MOST_BYTES as u64).read_to_end(&mut data)?;
+            Ok(Some(data))
+        };
+        // One that cannot be read, such as a directory, is the Agent's to report.
+        match read() {
+            Ok(Some(data)) => Self::Image(data),
+            Ok(None) | Err(_) => Self::File(path),
+        }
+    }
 }
 
 /// What `Enter` does with the text of the input.
@@ -105,6 +140,10 @@ pub struct Composer {
     /// Set while `/resume` picks: the input then filters what it lists.
     past: Option<Past>,
     turn_open: bool,
+    /// Those attached to the prompt, in order.
+    images: Vec<(ImageKind, Arc<Image>)>,
+    /// As of the Conversation of the Session.
+    takes_images: Option<bool>,
     /// The files of the drag over the window, until it is released or leaves.
     dragged: Option<ExternalPaths>,
     /// That of the text as last drawn.
@@ -141,6 +180,8 @@ impl Composer {
             dismissed: None,
             past: None,
             turn_open: false,
+            images: Vec::new(),
+            takes_images: None,
             dragged: None,
             on_enter: OnEnter::Prompt,
             controls: None,
@@ -155,7 +196,27 @@ impl Composer {
 
     pub fn is_empty(&self, cx: &App) -> bool {
         let prompt = self.prompt.read(cx);
-        prompt.value().is_empty() && !prompt.is_composing()
+        prompt.value().is_empty() && !prompt.is_composing() && self.images.is_empty()
+    }
+
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    /// The attached images, as a prompt takes them.
+    pub fn pictures(&self) -> Vec<Picture> {
+        let images = self.images.iter();
+        images
+            .map(|(mime, image)| Picture {
+                mime: *mime,
+                data: image.bytes.clone(),
+            })
+            .collect()
+    }
+
+    pub fn clear_images(&mut self, cx: &mut Context<Self>) {
+        self.images.clear();
+        cx.notify();
     }
 
     pub fn value(&self, cx: &App) -> SharedString {
@@ -177,7 +238,14 @@ impl Composer {
     }
 
     /// Fills the row under the input. Called on every frame: the render takes the element.
-    pub fn set_row(&mut self, controls: AnyElement, turn_open: bool, on_enter: OnEnter) {
+    pub fn set_row(
+        &mut self,
+        controls: AnyElement,
+        turn_open: bool,
+        on_enter: OnEnter,
+        takes_images: Option<bool>,
+    ) {
+        self.takes_images = takes_images;
         self.controls = Some(controls);
         self.turn_open = turn_open;
         self.on_enter = on_enter;
@@ -220,12 +288,21 @@ impl Composer {
         }
     }
 
-    /// Has the input hold `text` again, ahead of what was typed since it was submitted.
-    pub fn put_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the input hold `back` again, ahead of what was typed and attached since it was
+    /// submitted.
+    pub fn put_back(&mut self, back: Composed, window: &mut Window, cx: &mut Context<Self>) {
+        let images = back.images.into_iter();
+        let images = images.map(|picture| (picture.mime, image_view::shown(picture)));
+        self.images.splice(0..0, images);
+        cx.notify();
+        let text = back.text;
+        if text.is_empty() {
+            return;
+        }
         self.prompt.update(cx, |prompt, cx| {
             let typed = prompt.value();
             let value = if typed.is_empty() {
-                text.to_owned()
+                text
             } else {
                 format!("{text}\n{typed}")
             };
@@ -433,29 +510,84 @@ impl Composer {
         picks
     }
 
-    /// `true`, and says why, where no file can be attached: the Agent of a Session on another
-    /// machine could not read it.
-    fn refuses_files(&self, cx: &mut Context<Self>) -> bool {
-        let refuses = self.directory.is_none();
-        if refuses {
-            cx.emit(ComposerEvent::Refused(tr(
-                "Files cannot be attached to a Session on another Machine.",
-                "다른 Machine의 Session에는 파일을 첨부할 수 없습니다.",
-            )));
-        }
-        refuses
+    /// Attaches the files that were pasted, dropped or chosen: images as they are, and the others
+    /// as their `@` paths.
+    fn attach(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let paths = paths.to_vec();
+        // Off this thread: an image may be large, or on a slow disk.
+        let read = cx.background_executor().spawn(async move {
+            let paths = paths.into_iter();
+            paths.map(Attached::read).collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut files = Vec::new();
+                for attached in read {
+                    match attached {
+                        Attached::Image(data) => this.attach_image(data, cx),
+                        Attached::File(path) => files.push(path),
+                    }
+                }
+                this.mention(&files, window, cx);
+            });
+        })
+        .detach();
     }
 
-    /// Writes the `@` paths of the files that were pasted, dropped or chosen at the cursor.
-    fn attach(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuses_files(cx) {
+    fn attach_image(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        // While `/resume` lists, attaching does nothing.
+        if self.past.is_some() {
             return;
+        }
+        let kind = match self.takes_images {
+            Some(false) => Err(Refusal::AgentTakesNone),
+            _ => prompt::accept(&data, self.images.len()),
+        };
+        match kind {
+            Ok(mime) => {
+                let image = image_view::shown(Picture { mime, data });
+                self.images.push((mime, image));
+                cx.notify();
+            }
+            Err(refusal) => cx.emit(ComposerEvent::Refused(refusal.reason())),
+        }
+    }
+
+    /// Attaches the image that the clipboard holds, whatever it is there as.
+    fn paste_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(image.format, ImageFormat::Tiff | ImageFormat::Bmp) {
+            return self.attach_image(image.bytes, cx);
+        }
+        let converted = cx.background_executor().spawn(async move {
+            // What cannot be converted is then refused for what it is.
+            image_view::as_png(&image.bytes).unwrap_or(image.bytes)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let data = converted.await;
+            let _ = this.update(cx, |this, cx| this.attach_image(data, cx));
+        })
+        .detach();
+    }
+
+    /// Writes the `@` paths of `files` at the cursor. The Agent of a Session on another machine
+    /// could not read them.
+    fn mention(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        // The input filters what `/resume` lists.
+        if files.is_empty() || self.past.is_some() {
+            return;
+        }
+        if self.directory.is_none() {
+            return cx.emit(ComposerEvent::Refused(tr(
+                "Only images can be attached to a Session on another Machine.",
+                "다른 Machine의 Session에는 이미지만 첨부할 수 있습니다.",
+            )));
         }
         self.prompt.update(cx, |prompt, cx| {
             let value = prompt.value();
             let selected = prompt.selected_range();
             let (before, after) = (&value[..selected.start], &value[selected.end..]);
-            let written = completion::attachment(before, after, paths);
+            let written = completion::attachment(before, after, files);
             prompt.replace(written, window, cx);
             prompt.focus(window, cx);
         });
@@ -465,7 +597,7 @@ impl Composer {
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The button took the focus.
         self.focus(window, cx);
-        if self.refuses_files(cx) {
+        if self.past.is_some() {
             return;
         }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -518,7 +650,7 @@ impl Composer {
     }
 
     fn button(&self, cx: &mut Context<Self>) -> Button {
-        let typed = !self.value(cx).trim().is_empty();
+        let typed = !self.value(cx).trim().is_empty() || self.has_images();
         let (to_send, on_enter) = match self.past {
             None => (typed, self.on_enter),
             // The text only filters what `/resume` lists, and `Enter` picks the selected one.
@@ -603,6 +735,32 @@ impl Composer {
         Some(heading)
     }
 
+    /// The small ones of the attached images, each with a button that removes it.
+    fn attached(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let images = self.images.iter().enumerate().map(|(at, (_, image))| {
+            let number = at + 1;
+            let remove = Button::new(("remove-image", at))
+                .secondary()
+                .xsmall()
+                .icon(IconName::Close)
+                .accessibility_label(tr(
+                    format!("Remove image {number}"),
+                    format!("이미지 {number} 빼기"),
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.images.remove(at);
+                    // The button took the focus.
+                    this.focus(window, cx);
+                    cx.notify();
+                }));
+            div()
+                .relative()
+                .child(image_view::small(Some(image.clone()), cx))
+                .child(div().absolute().top_0().right_0().child(remove))
+        });
+        h_flex().flex_wrap().gap_2().p_1().children(images)
+    }
+
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
         let first = menu.selected.saturating_sub(LISTED - 1);
         v_flex()
@@ -681,18 +839,31 @@ impl Render for Composer {
             } else {
                 cx.theme().input
             })
+            .children(self.has_images().then(|| self.attached(cx)))
             .child(Textarea::new(&self.prompt).appearance(false).on_paste({
                 let this = cx.entity();
-                // Copied files. The input pastes anything else itself.
+                // Copied files or a copied image. The input pastes text itself.
                 move |clipboard, window, cx| {
-                    let files = clipboard.entries().iter().find_map(|entry| match entry {
+                    let entries = clipboard.entries();
+                    let files = entries.iter().find_map(|entry| match entry {
                         ClipboardEntry::ExternalPaths(files) => Some(files),
                         _ => None,
                     });
                     if let Some(files) = files {
                         this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
+                        return true;
                     }
-                    files.is_some()
+                    let image = entries.iter().find_map(|entry| match entry {
+                        ClipboardEntry::Image(image) => Some(image.clone()),
+                        _ => None,
+                    });
+                    let Some(image) = image else {
+                        return false;
+                    };
+                    this.update(cx, |this, cx| this.paste_image(image, window, cx));
+                    !entries
+                        .iter()
+                        .any(|entry| matches!(entry, ClipboardEntry::String(_)))
                 }
             }))
             .child(row);

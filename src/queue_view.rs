@@ -6,7 +6,7 @@ use ahi::protocol::Request;
 use ahi::queue::Queue;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -34,17 +34,25 @@ pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement
                     this.focus(window, cx);
                 }))
         };
+        let text = &queued.prompt.text;
+        let text =
+            (!text.is_empty()).then(|| div().line_clamp(2).text_ellipsis().child(text.clone()));
+        let count = queued.prompt.images.len();
+        let images = (count > 0).then(|| {
+            let plural = if count == 1 { "" } else { "s" };
+            let words = tr(
+                format!("{count} image{plural}"),
+                format!("이미지 {count}장"),
+            );
+            h_flex()
+                .gap_1()
+                .child(Icon::new(IconName::Image).xsmall())
+                .child(words)
+        });
         h_flex()
             .items_start()
             .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .line_clamp(2)
-                    .text_ellipsis()
-                    .child(queued.prompt.text.clone()),
-            )
+            .child(v_flex().flex_1().min_w_0().children(text).children(images))
             .child(button(
                 "edit-queued",
                 IconName::Pencil,

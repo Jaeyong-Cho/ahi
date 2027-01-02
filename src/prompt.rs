@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::language::tr;
 
 /// The most bytes of one image.
-const MOST_BYTES: usize = 5 * 1024 * 1024;
+pub const MOST_BYTES: usize = 5 * 1024 * 1024;
 
 /// The most images of one prompt.
 pub const MOST_IMAGES: usize = 10;

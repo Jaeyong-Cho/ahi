@@ -42,6 +42,8 @@ merman = { version = "=0.14.0", default-features = false, features = [
     "diagram-xychart",
     "layout-dagre",
 ] }
+# Writes as PNG an image that the clipboard has as TIFF or BMP. gpui already builds it.
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "tiff"] }
 # The files a `@` in the prompt completes to, without what git ignores.
 ignore = "0.4"
 # Reads when a quota resets. gpui already builds it.
