@@ -181,12 +181,16 @@ pub fn unreadable(
         )
 }
 
-/// The Scene at its own size. Where there is less room it shrinks to fit, down to a size that can
-/// still be read, and then scrolls sideways.
+/// The Scene at its own size, centered. Where there is less room it shrinks to fit, down to a size
+/// that can still be read, and then scrolls sideways.
 fn picture(source: &str, scene: Arc<Scene>) -> impl IntoElement {
     const SMALLEST: f32 = 0.7;
     let (width, height) = (scene.width as f32, scene.height as f32);
-    let mut fitted = div().w_full().max_w(px(width)).min_w(px(width * SMALLEST));
+    let mut fitted = div()
+        .w_full()
+        .max_w(px(width))
+        .min_w(px(width * SMALLEST))
+        .mx_auto();
     fitted.style().aspect_ratio = Some(width / height);
     let mut scroll = div()
         .id(("diagram", gpui_kit::hash(&source)))
