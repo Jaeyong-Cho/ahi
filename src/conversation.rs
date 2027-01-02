@@ -668,6 +668,17 @@ pub enum ThoughtLevel {
     Full,
 }
 
+impl ThoughtLevel {
+    /// As `config.toml` writes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Line => "line",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// What the one line of a Thought says: its first line with text, or while it is written its last
 /// one, without the marks of Markdown.
 pub fn thought_line(text: &str, ended: bool) -> String {
