@@ -106,7 +106,7 @@ impl Repository {
                         "홈 디렉터리를 찾을 수 없습니다.",
                     ))
                 })?;
-                home.join(".local/bin/ahi")
+                home.join(".local/bin/ahi-app")
             };
             let mut bash = Command::new("bash");
             bash.args(["-c", r#"set -o pipefail; curl -fsSL "$0" | bash"#])

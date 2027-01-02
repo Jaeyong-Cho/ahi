@@ -168,6 +168,15 @@ On macOS and Linux, this installs into `/Applications` on a Mac and into `~/.loc
 curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.sh | bash
 ```
 
+It installs two programs: `ahi-app`, which shows the window, and `ahi-cli`, which is everything else.
+
+- On a Mac both are in `/Applications/ahi.app/Contents/MacOS`, and the script links
+  `~/.local/bin/ahi-cli` to the one there. The dmg alone makes no link.
+- On Linux both are in `~/.local/bin`, and the application menu starts `ahi-app`. The script removes
+  the `ahi` of 0.5.0 and older there.
+
+To type `ahi-cli` in a terminal, have `~/.local/bin` on your `PATH`.
+
 On Windows, run this in PowerShell. It installs for your user, without administrator rights:
 
 ```powershell
@@ -184,8 +193,13 @@ registered developer, so a downloaded one is warned about:
 ## Update
 
 When there is a newer release, an update button appears at the top right. It installs the release,
-and then restarts the app into it. Beside the button that restarts, it says how many conversations
-and shells that ends. Their tabs come back, as after any restart of the Server.
+both programs together, and then restarts the app into it. Beside the button that restarts, it says
+how many conversations and shells that ends. Their tabs come back, as after any restart of the
+Server. To update without the button, run the install command again.
+
+From 0.5.0 or older, the command `ahi` is now `ahi-cli`: change the permission rules and aliases that
+name `ahi`, and the `ahi` path of a `[[machine]]`, and update the other machines too. On Linux and
+Windows the button's restart looks for `ahi`, which is gone, so open the app yourself that one time.
 
 ## Language
 

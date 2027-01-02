@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds ahi.app around the release binary, and a dmg to install it from: scripts/bundle-macos.sh <output dir>
+# Builds ahi.app around the release binaries, and a dmg to install it from: scripts/bundle-macos.sh <output dir>
 set -euo pipefail
 
 target=${CARGO_TARGET_DIR:-target}
@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/icon.iconset"
-cp "$target/release/ahi" "$app/Contents/MacOS/"
+cp "$target/release/ahi-app" "$target/release/ahi-cli" "$app/Contents/MacOS/"
 
 for size in 16 32 128 256 512; do
   sips -z $size $size assets/icon.png --out "$work/icon.iconset/icon_${size}x$size.png" >/dev/null
@@ -23,7 +23,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>ahi</string>
+  <key>CFBundleExecutable</key><string>ahi-app</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundleIdentifier</key><string>io.github.jaeyong-cho.ahi</string>
   <key>CFBundleName</key><string>ahi</string>
@@ -35,6 +35,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
+# The code inside a bundle is signed before the bundle, which seals it.
+codesign --force --sign - "$app/Contents/MacOS/ahi-cli"
 codesign --force --sign - "$app"
 
 # Opening the dmg shows the app beside a link to Applications to drag it onto.

@@ -100,7 +100,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           tar -czf target/ahi-linux-x64.tar.gz \
-            -C "$PWD/target/release" ahi -C "$PWD/assets" ahi.desktop icon.svg
+            -C "$PWD/target/release" ahi-app ahi-cli -C "$PWD/assets" ahi.desktop icon.svg
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
