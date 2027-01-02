@@ -7161,7 +7161,9 @@ fn closing_asks_first_while_an_agent_of_what_would_close_is_at_work() {
         Closing::Terminal(terminal),
         Closing::Space(space),
     ] {
-        assert_eq!(window.ask_close(closing), Some((true, false)));
+        let got = window.ask_close(closing.clone());
+        let log = std::fs::read_to_string(home.directory().join("server.log")).unwrap();
+        assert_eq!(got, Some((true, false)), "{closing:?}\n{log}");
     }
     assert!(window.registry.session(session).is_some());
 }

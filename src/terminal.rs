@@ -239,6 +239,11 @@ impl Shell {
         }
         #[cfg(windows)]
         if let Some(shell) = self.pid {
+            eprintln!(
+                "DIAG shell {shell} command {command} at_work {} children {:?}",
+                lock(&self.emulator).report.at_work,
+                process::children(shell)
+            );
             if !command && lock(&self.emulator).report.at_work {
                 return true;
             }
