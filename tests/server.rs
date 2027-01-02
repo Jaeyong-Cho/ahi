@@ -5794,7 +5794,7 @@ const UNDRAWN: &str = r#"{"reply": "```mermaid\nclassDiagram\n  class A\n```\n"}
 
 /// The error of the diagram of [`UNDRAWN`].
 const NO_CLASS: &str = "Diagram 1: Unsupported diagram type: classDiagram; only flowcharts, \
-                        sequence diagrams, pie charts and XY charts are drawn";
+                        sequence diagrams, state diagrams, pie charts and XY charts are drawn";
 
 /// What the Agent is asked when the Blocks of `errors` cannot be drawn.
 fn correction(errors: &[&str]) -> String {
@@ -5874,7 +5874,7 @@ fn one_correction_lists_every_block_of_the_turn_that_cannot_be_drawn() {
     let errors = [
         "Mockup 2: The top level is not an object (line 1 column 1)",
         "Diagram 2: Unsupported diagram type: classDiagram; only flowcharts, sequence diagrams, \
-         pie charts and XY charts are drawn",
+         state diagrams, pie charts and XY charts are drawn",
         "Layers 1: `layers` is empty",
     ];
     assert_eq!(window.items(id)[4], Item::Correction(correction(&errors)));

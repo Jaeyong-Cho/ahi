@@ -36,6 +36,7 @@ merman = { version = "=0.14.0", default-features = false, features = [
     "diagram-flowchart",
     "diagram-pie",
     "diagram-sequence",
+    "diagram-state",
     "diagram-xychart",
     "layout-dagre",
 ] }
