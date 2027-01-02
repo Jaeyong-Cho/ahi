@@ -1,5 +1,5 @@
-//! The Server: `ahi server` in a HOME of its own, with the fake Agent of `examples/fake_agent.rs`,
-//! spoken to over its socket as a window does.
+//! The Server: `ahi-cli server` in a HOME of its own, with the fake Agent of
+//! `examples/fake_agent.rs`, spoken to over its socket as a window does.
 #![cfg(unix)]
 
 mod common;
@@ -66,10 +66,10 @@ impl Home {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ahi-cli"));
         let path = std::env::var("PATH").unwrap();
-        // So that an Agent runs this `ahi`, not one that is installed.
-        let built = std::path::Path::new(env!("CARGO_BIN_EXE_ahi"));
+        // So that an Agent runs this `ahi-cli`, not one that is installed.
+        let built = std::path::Path::new(env!("CARGO_BIN_EXE_ahi-cli"));
         let built = built.parent().unwrap().display();
         command
             .args(args)
@@ -321,7 +321,7 @@ fn prompted_pid(window: &mut Window, id: SessionId) -> String {
     }
 }
 
-/// The ids and outcomes of the Sessions that the last `ahi wait` of the last Reply printed.
+/// The ids and outcomes of the Sessions that the last `ahi-cli wait` of the last Reply printed.
 fn told(window: &Window, parent: SessionId) -> Vec<(String, serde_json::Value)> {
     let printed = last_printed(window.reply_of(parent));
     let sessions = printed["sessions"].as_array();
@@ -697,7 +697,7 @@ fn a_server_in_the_process_of_the_window_saves_as_it_closes() {
     window.client.close();
 }
 
-/// A window on another machine: `ahi connect`, which `ssh` would run there.
+/// A window on another machine: `ahi-cli connect`, which `ssh` would run there.
 #[test]
 fn a_window_through_ahi_connect_has_the_same_conversation_as_one_on_the_socket() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 500}, {"reply": "lo"}]"#);
@@ -1142,7 +1142,11 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
 
     let said = window.reply_of(parent);
-    for why in ["Nobody", "/nowhere is not a directory", "ahi start <task>"] {
+    for why in [
+        "Nobody",
+        "/nowhere is not a directory",
+        "ahi-cli start <task>",
+    ] {
         assert!(said.contains(why), "no {why:?}: {said}");
     }
     assert_eq!(window.sessions().count(), 1);
@@ -1468,7 +1472,7 @@ fn ahi_start_with_a_role_not_offered_says_what_is_and_leaves_no_child() {
 }
 
 impl Home {
-    /// `ahi start <task> --model b` as the Session `from` runs it, left running.
+    /// `ahi-cli start <task> --model b` as the Session `from` runs it, left running.
     fn starting(&self, from: &str) -> std::process::Child {
         let mut command = self.command(&["start", "later", "--model", "b"]);
         command.env("AHI_SESSION", from);
@@ -1533,7 +1537,7 @@ fn closing_the_parent_of_a_child_that_has_yet_to_start_refuses_its_start() {
 }
 
 /// Lets an Agent start a Child that is prompted with the id of its Parent, and returns both, each
-/// with its id as `ahi` knows it. The window shows the Child, which so stays open.
+/// with its id as `ahi-cli` knows it. The window shows the Child, which so stays open.
 fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2] {
     let parent = window.open_session(home);
     window.prompt(parent, "go");
@@ -1584,7 +1588,7 @@ fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
 }
 
 impl Home {
-    /// What `ahi send` prints when the Session `from` runs it.
+    /// What `ahi-cli send` prints when the Session `from` runs it.
     fn send(&self, from: &str, to: &str, text: &str) -> String {
         let mut command = self.command(&["send", to, text]);
         let output = command.env("AHI_SESSION", from).output().unwrap();
@@ -1694,7 +1698,7 @@ fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
     assert!(home.send("nobody", &parent, "hi").contains("nobody"));
     assert!(
         home.send(&child, &parent, " ")
-            .contains("ahi send <session>")
+            .contains("ahi-cli send <session>")
     );
     // Restored, and their Agent cannot load what it had.
     home.stop();
@@ -1720,13 +1724,14 @@ fn a_title_or_text_does_not_break_the_wrapper_of_what_is_sent() {
     assert_eq!(window.items(parent)[2], user(&wrapped));
 }
 
-/// What the last `ahi` of the only Reply printed.
+/// What the last `ahi-cli` of the only Reply printed.
 fn last_printed(reply: &str) -> serde_json::Value {
     let line = reply.trim_end().lines().last().unwrap();
     serde_json::from_str(line).unwrap_or_else(|_| panic!("{reply}"))
 }
 
-/// What `ahi wait` printed to the Parent, which ran `steps` for "go", and the ids of its Children.
+/// What `ahi-cli wait` printed to the Parent, which ran `steps` for "go", and the ids of its
+/// Children.
 fn waited(steps: &str, children: &str) -> (serde_json::Value, Vec<String>) {
     let home = Home::new(&format!(r#"[{{"when": ["go", [{steps}]]}}, {children}]"#));
     let mut window = home.window();
@@ -2385,7 +2390,7 @@ fn a_session_with_no_parent_is_done_while_its_shell_runs() {
 }
 
 impl Home {
-    /// `ahi wait` as the Session `from` runs it, left running.
+    /// `ahi-cli wait` as the Session `from` runs it, left running.
     fn waiting(&self, from: &str) -> std::process::Child {
         let mut command = self.command(&["wait"]);
         command.env("AHI_SESSION", from);
@@ -2444,7 +2449,7 @@ fn a_wait_that_is_over_without_an_answer_takes_nothing_that_is_sent() {
     let output = waiting.wait_with_output().unwrap();
     assert!(!output.status.success(), "{output:?}");
 
-    // Its `ahi wait` is killed.
+    // Its `ahi-cli wait` is killed.
     window.prompt(parent, "long");
     let mut waiting = home.waiting(&to);
     waiting.kill().unwrap();
@@ -2472,7 +2477,7 @@ fn ahi_wait_that_cannot_wait_says_why() {
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
 
     let said = window.reply_of(parent);
-    for why in ["no Child Session", "nobody", "ahi wait [<session>...]"] {
+    for why in ["no Child Session", "nobody", "ahi-cli wait [<session>...]"] {
         assert!(said.contains(why), "no {why:?}: {said}");
     }
 }
@@ -2481,7 +2486,7 @@ fn ahi_wait_that_cannot_wait_says_why() {
 const WHICH: &str = r#"{"body": "Pick one.", "questions": [{"prompt": "Which?", "kind": "single", "options": ["a", "b"]}]}"#;
 
 impl Home {
-    /// `ahi ask` as the Session `from` runs it with `question` on its input, left running.
+    /// `ahi-cli ask` as the Session `from` runs it with `question` on its input, left running.
     fn asking(&self, from: &str, question: &str) -> std::process::Child {
         let mut command = self.command(&["ask"]);
         command.env("AHI_SESSION", from);
@@ -2572,7 +2577,7 @@ fn ahi_ask_prints_the_answers_that_a_window_submits() {
     );
 }
 
-/// What `ahi ask` came to, which is not to wait for ever.
+/// What `ahi-cli ask` came to, which is not to wait for ever.
 fn over(mut asking: std::process::Child) -> std::process::Output {
     for _ in 0..1000 {
         if asking.try_wait().unwrap().is_some() {
@@ -2581,10 +2586,10 @@ fn over(mut asking: std::process::Child) -> std::process::Output {
         std::thread::sleep(Duration::from_millis(20));
     }
     asking.kill().unwrap();
-    panic!("`ahi ask` still waits")
+    panic!("`ahi-cli ask` still waits")
 }
 
-/// What an `ahi ask` that got no Answers said.
+/// What an `ahi-cli ask` that got no Answers said.
 fn refused(asking: std::process::Child) -> String {
     let output = over(asking);
     assert!(!output.status.success(), "{output:?}");
@@ -2598,7 +2603,7 @@ fn needs_you(session: &Session) -> bool {
 
 #[test]
 fn cancelling_the_turn_cancels_its_question() {
-    // Its turn goes on after the cancel, as that of an Agent whose `ahi ask` has yet to return.
+    // Its turn goes on after the cancel, as that of an Agent whose `ahi-cli ask` has yet to return.
     let (home, mut window, session, key) =
         asker(r#", {"when": ["stubborn", ["await_cancel", {"wait": 60000}]]}"#);
     window.client.send(Request::Cancel { session });
@@ -2691,7 +2696,7 @@ fn ahi_ask_refuses_a_question_that_cannot_be_answered() {
     let bad = r#"{"questions": [{"prompt": "Which?", "kind": "single"}]}"#;
 
     assert!(refused(home.asking(&key, bad)).contains("options"));
-    assert!(refused(home.asking(&key, "not JSON")).contains("ahi ask"));
+    assert!(refused(home.asking(&key, "not JSON")).contains("ahi-cli ask"));
     assert!(refused(home.asking("nobody", WHICH)).contains("nobody"));
     let broken =
         r#"{"body": "```mockup\n{\n```", "questions": [{"prompt": "Which?", "kind": "text"}]}"#;
@@ -3425,7 +3430,7 @@ fn closed_child() -> (Home, Window, [(SessionId, String); 2]) {
 const SLOW_LOAD: &str = r#"[{"load_session": [{"wait": 2000}]}, "prompt"]"#;
 
 impl Home {
-    /// `ahi send` as the Session `from` runs it, left running.
+    /// `ahi-cli send` as the Session `from` runs it, left running.
     fn sending(&self, from: &str, to: &str, text: &str) -> std::process::Child {
         let mut command = self.command(&["send", to, text]);
         command.env("AHI_SESSION", from);
@@ -3471,8 +3476,8 @@ fn what_is_sent_while_a_child_reopens_starts_its_turns_in_order() {
     assert_eq!(said, ["one", "two", "three"]);
 }
 
-/// A Parent in a long turn, as `ahi wait` needs, whose Child the user closed and whose `ahi send`
-/// another Session is about to run.
+/// A Parent in a long turn, as `ahi-cli wait` needs, whose Child the user closed and whose `ahi-cli
+/// send` another Session is about to run.
 fn waiting_parent_of_a_closed_child() -> (Home, Window, [(SessionId, String); 2]) {
     let home = Home::new(&format!(
         r#"[{{"load_session": []}}, {START}, {{"when": ["long", [{{"wait": 60000}}]]}}]"#

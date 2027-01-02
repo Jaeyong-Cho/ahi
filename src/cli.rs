@@ -1,20 +1,21 @@
-//! The commands of `ahi`, in one table: what runs each, its usage and what the help says of it.
+//! The commands of `ahi-cli`, in one table: what runs each, its usage and what the help says of it.
 //! `ask`, `start`, `send` and `wait` are what an Agent runs in its shell: each says to the Server
 //! what it is asked and prints what it answers as JSON. Independent of GPUI.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::language::tr;
+use crate::config::Config;
+use crate::language::{Language, tr};
 use crate::protocol::{Choices, Message, Request};
 use crate::{config, mcp};
 
 /// The arguments that follow the name of a command.
 pub type Args = std::vec::IntoIter<OsString>;
 
-pub struct Command {
+struct Command {
     name: &'static str,
     usage: &'static str,
     /// `None` for one that the user does not type, which no list names.
@@ -25,7 +26,7 @@ pub struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         name: "ask",
-        usage: "ahi ask < question.json",
+        usage: "ahi-cli ask < question.json",
         about: Some(|| {
             tr(
                 "Ask the user a Question and print the answers",
@@ -36,7 +37,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "start",
-        usage: "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
+        usage: "ahi-cli start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
                 [--model <value>] [--effort <value>] [--role <name>]",
         about: Some(|| {
             tr(
@@ -48,19 +49,19 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "send",
-        usage: "ahi send <session> <text>",
+        usage: "ahi-cli send <session> <text>",
         about: Some(|| tr("Send text to a Session", "Session에 글을 보냅니다")),
         run: |command, args| print(sent(command, args)),
     },
     Command {
         name: "wait",
-        usage: "ahi wait [<session>...] [--any|--all] [--timeout <seconds>]",
+        usage: "ahi-cli wait [<session>...] [--any|--all] [--timeout <seconds>]",
         about: Some(|| tr("Wait for Sessions", "Session을 기다립니다")),
         run: |command, args| print(waited(command, args)),
     },
     Command {
         name: mcp::COMMAND,
-        usage: "ahi mcp",
+        usage: "ahi-cli mcp",
         about: Some(|| {
             tr(
                 "Run the MCP server of an Agent",
@@ -71,13 +72,13 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "server",
-        usage: "ahi server [stop]",
+        usage: "ahi-cli server [stop]",
         about: Some(|| tr("Run or stop the Server", "Server를 실행하거나 끝냅니다")),
         run: server,
     },
     Command {
         name: "connect",
-        usage: "ahi connect",
+        usage: "ahi-cli connect",
         about: Some(|| {
             tr(
                 "Pipe to the Server, as a window on another machine does over SSH",
@@ -89,22 +90,86 @@ const COMMANDS: &[Command] = &[
     #[cfg(unix)]
     Command {
         name: "shim",
-        usage: "ahi shim <program> [<argument>...]",
+        usage: "ahi-cli shim <program> [<argument>...]",
         about: None,
         run: |_, args| crate::shim::run(args),
     },
 ];
 
-/// The command of this name.
-pub fn command(name: &OsStr) -> Option<&'static Command> {
-    COMMANDS.iter().find(|command| name == command.name)
+/// Where `ahi-cli` is: beside the running program, which is `ahi-app` or `ahi-cli` itself.
+pub fn program() -> std::io::Result<PathBuf> {
+    let name = format!("ahi-cli{}", std::env::consts::EXE_SUFFIX);
+    Ok(std::env::current_exe()?.with_file_name(name))
 }
 
-/// A line for each command that the user can type.
-pub fn list() -> String {
+/// Has `tr` speak as `config.toml` says, for what is printed with no window.
+pub fn select_printed_language() {
+    let file = config::directory().map(|directory| directory.join("config.toml"));
+    // An empty path loads as a missing file does.
+    let config = Config::load(&file.unwrap_or_default());
+    config.language.unwrap_or_else(Language::system).select();
+}
+
+/// `ahi-cli` with these arguments: the command that the first names, or else what [`about`] says.
+pub fn run(args: Vec<OsString>) -> ExitCode {
+    select_printed_language();
+    let mut args = args.into_iter();
+    let Some(first) = args.as_slice().first() else {
+        println!("{}", help());
+        return ExitCode::SUCCESS;
+    };
+    match COMMANDS.iter().find(|command| first == command.name) {
+        Some(command) => {
+            args.next();
+            command.run(args)
+        }
+        None => about("ahi-cli", &help(), args.as_slice()),
+    }
+}
+
+/// Answers `--help`, `-h` and `--version` of `program`, and refuses any other arguments with
+/// `help`.
+pub fn about(program: &str, help: &str, args: &[OsString]) -> ExitCode {
+    match args.first().and_then(|arg| arg.to_str()) {
+        Some("--help" | "-h") => println!("{help}"),
+        Some("--version") if args.len() == 1 => {
+            println!("{program} {}", env!("CARGO_PKG_VERSION"));
+        }
+        _ => {
+            eprintln!("{help}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn help() -> String {
+    let first = usage("ahi-cli <command> [<argument>...]");
     let line = |command: &Command| Some(format!("  {:9}{}", command.name, command.about?()));
-    let lines: Vec<String> = COMMANDS.iter().filter_map(line).collect();
-    lines.join("\n")
+    let commands: Vec<String> = COMMANDS.iter().filter_map(line).collect();
+    let commands = commands.join("\n");
+    tr(
+        format!(
+            "{first}
+
+Commands, of which `ahi-cli <command> --help` says more:
+{commands}
+
+Options:
+  -h, --help  Print this help
+  --version   Print the version"
+        ),
+        format!(
+            "{first}
+
+명령 (`ahi-cli <command> --help`로 자세히 봅니다):
+{commands}
+
+옵션:
+  -h, --help  이 도움말을 출력합니다
+  --version   버전을 출력합니다"
+        ),
+    )
 }
 
 pub fn usage(usage: &str) -> String {
@@ -113,7 +178,7 @@ pub fn usage(usage: &str) -> String {
 
 impl Command {
     /// Runs it, or only says how to, when `--help` or `-h` is its first argument.
-    pub fn run(&self, args: Args) -> ExitCode {
+    fn run(&self, args: Args) -> ExitCode {
         let first = args.as_slice().first();
         if first.is_some_and(|arg| arg == "--help" || arg == "-h") {
             println!("{}", usage(self.usage));
@@ -142,7 +207,7 @@ fn exit<E: std::fmt::Display>(done: Result<(), E>) -> ExitCode {
     }
 }
 
-/// `ahi mcp`, which an Agent runs.
+/// `ahi-cli mcp`, which an Agent runs.
 fn serve_mcp(command: &Command, args: Args) -> ExitCode {
     if !args.as_slice().is_empty() {
         return command.refuse();
@@ -154,7 +219,7 @@ fn no_home() -> &'static str {
     tr("no home directory", "홈 디렉터리가 없습니다")
 }
 
-/// `ahi server`, which a window starts, and `ahi server stop`.
+/// `ahi-cli server`, which a window starts, and `ahi-cli server stop`.
 fn server(command: &Command, args: Args) -> ExitCode {
     let stop = match args.as_slice() {
         [] => false,
@@ -177,13 +242,13 @@ fn server(command: &Command, args: Args) -> ExitCode {
     {
         let _ = stop;
         exit(Err(tr(
-            "ahi server is not available on this system: the window owns the Sessions",
-            "이 시스템에서는 ahi server를 사용할 수 없습니다. Session은 창이 가집니다",
+            "ahi-cli server is not available on this system: the window owns the Sessions",
+            "이 시스템에서는 ahi-cli server를 사용할 수 없습니다. Session은 창이 가집니다",
         )))
     }
 }
 
-/// `ahi connect`, which `ssh` runs for a window on another machine.
+/// `ahi-cli connect`, which `ssh` runs for a window on another machine.
 fn connect(command: &Command, args: Args) -> ExitCode {
     if !args.as_slice().is_empty() {
         return command.refuse();
@@ -194,7 +259,7 @@ fn connect(command: &Command, args: Args) -> ExitCode {
             config::directory()
                 .ok_or_else(|| std::io::Error::other(no_home()))
                 .and_then(|directory| {
-                    let mut server = std::process::Command::new(std::env::current_exe()?);
+                    let mut server = std::process::Command::new(program()?);
                     crate::client::pipe(&directory, server.arg("server"))
                 }),
         )
@@ -202,8 +267,8 @@ fn connect(command: &Command, args: Args) -> ExitCode {
     #[cfg(not(unix))]
     {
         exit(Err(tr(
-            "ahi connect is not available on this system",
-            "이 시스템에서는 ahi connect를 사용할 수 없습니다",
+            "ahi-cli connect is not available on this system",
+            "이 시스템에서는 ahi-cli connect를 사용할 수 없습니다",
         )))
     }
 }
