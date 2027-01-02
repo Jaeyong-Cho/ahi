@@ -7,10 +7,11 @@ A window on another machine speaks the same protocol: `ahi --connect <host>` run
 ## Considered Options
 
 - **herdr-core**, which already keeps agents running without a window: it runs them in terminals and draws their TUIs, so there is no conversation for ahi to draw.
-- **The window keeping its own Registry where there is no Unix socket (Windows), and a remote one elsewhere**: two ways to do each task. Instead the same Server runs on a thread of the window's process there and speaks over channels.
+- **The window keeping its own Registry on Windows, and a remote one elsewhere**: two ways to do each task. Windows has Unix sockets too, by the crate `uds_windows`, so the same Server and window run there.
+- **Named pipes on Windows**: a naming and a security descriptor of their own, and a synchronous handle of one blocks a write while a read is pending.
 
 ## Consequences
 
-- On Windows, closing the window still ends the Agents.
+- On Windows the socket has the ACL of `%APPDATA%\ahi`, which admits the user, SYSTEM and Administrators, where elsewhere its mode does. The Server is in a job that ends what its Agents started along with it, as Windows ends no process group.
 - A window reads `config.toml` for what it shows, and the Server reads it again whenever it starts an Agent. An Agent gets the environment of the window that started the Server, not of the one that is open.
 - A Server outlives the window that started it, so after an update an old one can answer a new window. The hello tells the version of each, so the window then offers to restart the Server. No command of the CLI says hello: `server stop` stops one of any version, and through `connect` it is the window at the other end that judges. The hellos and `stop` keep their shape across versions for that, and the Server says in its hello how many Sessions a restart would stop. A window on another machine ends no Server: it names both versions for the user to run `ahi server stop` there, and its update restarts the app alone.

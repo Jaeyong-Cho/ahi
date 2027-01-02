@@ -12,6 +12,5 @@ One executable, `ahi`, was the window, the Server, the MCP server and the comman
 
 - Nothing is called `ahi` any more but the app that the system lists. The install scripts remove the old executable, as it would open a window of the old version.
 - The two are installed side by side, and `ahi-app` starts the Server from the `ahi-cli` beside it. They are always of one version.
-- On Windows the Server still runs in the process of the window (ADR 0003). `ahi-cli` is there for what an Agent runs.
 - A window finds no `ahi-cli` on a Machine that has 0.5.0 or older, and says to install it. Such a Machine had to be updated anyway, as the versions must match.
 - The update button of 0.5.0 restarts `ahi`, which is gone on Linux and Windows. The user opens the App by hand that one time. On macOS it restarts `ahi.app`, which stays.

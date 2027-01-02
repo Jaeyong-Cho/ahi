@@ -15,4 +15,3 @@ Codex does not give its model the instructions of an MCP server that has no tool
 ## Consequences
 
 - A question lasts as long as its command: one that the shell ends, or whose turn ends or is cancelled, shows as cancelled. The instructions therefore have the agent give the command the longest timeout it can.
-- Without a Unix socket (Windows), an agent cannot ask.
