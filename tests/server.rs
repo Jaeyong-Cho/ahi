@@ -1065,7 +1065,7 @@ fn queued_prompts_of_a_killed_server_are_restored_held_and_can_be_sent_on() {
     let home = Home::new(r#"[{"load_session": []}, {"wait": 60000}]"#);
     let mut server = home.command(&["server"]).spawn().unwrap();
     // So that the window attaches to this one and starts none.
-    while !home.directory().join(client::SOCKET).exists() {
+    while !home.has_socket() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut window = home.window();
@@ -6088,7 +6088,7 @@ fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_dire
     for killed in [false, true] {
         let home = Home::new("[]");
         let mut server = home.command(&["server"]).spawn().unwrap();
-        while !home.directory().join(client::SOCKET).exists() {
+        while !home.has_socket() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let mut window = home.window();
