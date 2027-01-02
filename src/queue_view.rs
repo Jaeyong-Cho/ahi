@@ -1,5 +1,6 @@
 //! The Queued Prompts of a Session, listed above the composer's box, each with a button to edit it
 //! and one to delete it. Held ones are headed by their count and a button that sends them on.
+//! A read-only Session has no box: there they can only be deleted.
 
 use ahi::language::tr;
 use ahi::protocol::Request;
@@ -10,12 +11,17 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::session_view::SessionView;
 
-/// `None` without any.
-pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement + use<>> {
+/// `None` without any. `composing` is whether the Session has a composer to edit or send them with.
+pub fn view(
+    queue: &Queue,
+    composing: bool,
+    cx: &Context<SessionView>,
+) -> Option<impl IntoElement + use<>> {
     let rows = queue.prompts.iter().map(|queued| {
         let prompt = queued.id;
         let button = |name, icon: IconName, label, edit| {
@@ -45,12 +51,14 @@ pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement
                     .text_ellipsis()
                     .child(queued.text.clone()),
             )
-            .child(button(
-                "edit-queued",
-                IconName::Pencil,
-                tr("Edit queued prompt", "대기 중인 프롬프트 수정"),
-                true,
-            ))
+            .when(composing, |this| {
+                this.child(button(
+                    "edit-queued",
+                    IconName::Pencil,
+                    tr("Edit queued prompt", "대기 중인 프롬프트 수정"),
+                    true,
+                ))
+            })
             .child(button(
                 "delete-queued",
                 IconName::X,
@@ -77,18 +85,20 @@ pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement
                     .text_color(cx.theme().foreground)
                     .child(text),
             )
-            .child(
-                Button::new("send-queued")
-                    .primary()
-                    .xsmall()
-                    .label(label)
-                    .accessibility_label(label)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.send_request(|session| Request::SendQueued { session });
-                        // The button took the focus.
-                        this.focus(window, cx);
-                    })),
-            )
+            .when(composing, |this| {
+                this.child(
+                    Button::new("send-queued")
+                        .primary()
+                        .xsmall()
+                        .label(label)
+                        .accessibility_label(label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send_request(|session| Request::SendQueued { session });
+                            // The button took the focus.
+                            this.focus(window, cx);
+                        })),
+                )
+            })
     });
     (!queue.prompts.is_empty()).then(|| {
         v_flex()
