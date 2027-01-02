@@ -7,9 +7,11 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::block::layers;
 use crate::config::{Config, no_home};
 use crate::language::{Language, tr};
 use crate::protocol::{Choices, Message, Request};
+use crate::question::Question;
 use crate::{config, mcp};
 
 /// The arguments that follow the name of a command.
@@ -58,6 +60,17 @@ const COMMANDS: &[Subcommand] = &[
         usage: "ahi-cli wait [<session>...] [--any|--all] [--timeout <seconds>]",
         about: Some(|| tr("Wait for Sessions", "Session을 기다립니다")),
         run: |command, args| print(waited(command, args)),
+    },
+    Subcommand {
+        name: "diagram",
+        usage: "ahi-cli diagram layers",
+        about: Some(|| {
+            tr(
+                "Print the syntax of a diagram",
+                "다이어그램 문법을 출력합니다",
+            )
+        }),
+        run: diagram,
     },
     Subcommand {
         name: mcp::COMMAND,
@@ -214,6 +227,17 @@ fn exit<E: std::fmt::Display>(done: Result<(), E>) -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `ahi-cli diagram`, which an Agent runs before it writes a Block of a kind of its own.
+fn diagram(command: &Subcommand, args: Args) -> ExitCode {
+    match args.as_slice() {
+        [kind] if kind == "layers" => {
+            println!("{}", layers::SYNTAX);
+            ExitCode::SUCCESS
+        }
+        _ => command.refuse(),
     }
 }
 
@@ -402,8 +426,10 @@ fn asked(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     std::io::stdin()
         .read_to_string(&mut written)
         .map_err(|error| error.to_string())?;
-    let question =
-        serde_json::from_str(&written).map_err(|error| format!("{error}\n{}", usage()))?;
+    let usage = |why: String| format!("{why}\n{}", usage());
+    let question: Question =
+        serde_json::from_str(&written).map_err(|error| usage(error.to_string()))?;
+    question.drawable().map_err(usage)?;
     ask_server(Request::Ask { from, question })
 }
 

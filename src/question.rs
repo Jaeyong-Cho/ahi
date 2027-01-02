@@ -1,12 +1,14 @@
 //! A Question that an Agent puts to the user, and the Answers to it. Independent of GPUI.
 //!
-//! It is read with the same checks from `ahi-cli ask`, from the socket and from a transcript.
+//! It is read with the same checks from `ahi-cli ask`, from the socket and from a transcript. Only
+//! what an Agent asks now is also checked for [`Question::drawable`]: a record of the user is read
+//! whatever ahi can draw of it.
 
 use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{block::unreadable_mockups, language::tr};
+use crate::{block::unreadable_blocks, language::tr};
 
 /// Markdown, and the questions that are answered together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +98,16 @@ impl Field {
 }
 
 impl Question {
+    /// Why Blocks of the body cannot be drawn, a line for each.
+    pub fn drawable(&self) -> Result<(), String> {
+        let unreadable = unreadable_blocks([self.body.as_str()]);
+        if unreadable.is_empty() {
+            Ok(())
+        } else {
+            Err(unreadable.join("\n"))
+        }
+    }
+
     /// The Answers, one for each of the questions in order, once `drafts` answers all of them.
     pub fn answers(&self, drafts: &[Draft]) -> Option<Vec<Answer>> {
         if drafts.len() != self.questions.len() {
@@ -147,10 +159,6 @@ impl TryFrom<Written> for Question {
     fn try_from(written: Written) -> Result<Self, String> {
         if written.questions.is_empty() {
             return Err(tr("`questions` is empty", "`questions`가 비어 있습니다").into());
-        }
-        let unreadable = unreadable_mockups([written.body.as_str()]);
-        if !unreadable.is_empty() {
-            return Err(unreadable.join("\n"));
         }
         let questions: Result<_, _> = written.questions.into_iter().map(field).collect();
         Ok(Question {

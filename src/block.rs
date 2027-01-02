@@ -1,7 +1,10 @@
 //! The Blocks of a Reply, and what is in them. Independent of GPUI.
 
 pub mod diagram;
+pub mod layers;
 pub mod mockup;
+
+use std::sync::Arc;
 
 use markdown::{ParseOptions, mdast::Node};
 
@@ -12,6 +15,8 @@ pub enum Block {
     Diagram { source: String, closed: bool },
     /// A proposed screen as JSON, which [`mockup::parse`] reads.
     Mockup { source: String, closed: bool },
+    /// The layers of a system as JSON, which [`layers::parse`] reads.
+    Layers { source: String, closed: bool },
 }
 
 impl Block {
@@ -22,6 +27,7 @@ impl Block {
         match lang? {
             "mermaid" => Some(Self::Diagram { source, closed }),
             "mockup" => Some(Self::Mockup { source, closed }),
+            "layers" => Some(Self::Layers { source, closed }),
             _ => None,
         }
     }
@@ -62,20 +68,32 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
     found
 }
 
-/// For each Mockup of `replies` that cannot be read, in order: which one of all of theirs it is,
-/// and where in it and why. A fence left open counts as ended with its Reply.
-pub fn unreadable_mockups<'a>(replies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+/// For each Block of `replies` that cannot be drawn, in order: which one of all of theirs of its
+/// kind it is, and why. A fence left open counts as ended with its Reply.
+pub fn unreadable_blocks<'a>(replies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    // Whether a diagram can be drawn does not depend on the font, which only its window has.
+    let measure: diagram::Measure =
+        Arc::new(|text, size, _| text.chars().count() as f64 * size * 0.6);
+    let [mut diagrams, mut mockups, mut layers] = [0; 3];
     replies
         .into_iter()
         .flat_map(blocks)
-        .filter_map(|block| match block {
-            Block::Mockup { source, .. } => Some(source),
-            Block::Diagram { .. } => None,
-        })
-        .zip(1..)
-        .filter_map(|(source, number)| {
-            let why = mockup::parse(&source).err()?;
-            Some(format!("Mockup {number}: {why}"))
+        .filter_map(|block| {
+            let (kind, number, why) = match block {
+                Block::Diagram { source, .. } => (
+                    "Diagram",
+                    &mut diagrams,
+                    diagram::build(&source, measure.clone()).err(),
+                ),
+                Block::Mockup { source, .. } => {
+                    ("Mockup", &mut mockups, mockup::parse(&source).err())
+                }
+                Block::Layers { source, .. } => {
+                    ("Layers", &mut layers, layers::parse(&source).err())
+                }
+            };
+            *number += 1;
+            Some(format!("{kind} {number}: {}", why?))
         })
         .collect()
 }

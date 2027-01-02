@@ -18,11 +18,13 @@ use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status, TurnEnd};
 use crate::language::{Language, tr};
+use crate::prompt::{self, Composed, Image, ImageKind, Picture, Prompt, Refusal};
 use crate::protocol::{
     Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot,
     TurnOutcome, VERSION, Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
+use crate::queue::{Queue, QueuedPrompt};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
 use crate::screen::Size;
 use crate::shim::{Past, Program, Start};
@@ -61,7 +63,7 @@ enum Input {
 }
 
 /// What a command asked of a Session whose conversation the user is yet to pick.
-struct Held {
+struct Unpicked {
     model: Option<String>,
     prompt: Option<String>,
 }
@@ -81,7 +83,7 @@ struct AttachedClient {
     /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
     /// them. A client that only commands the Server says none, and is no window.
     greeted: bool,
-    /// The Session that it has in front of the user.
+    /// The Session that has its focus.
     shows: Option<SessionId>,
 }
 
@@ -187,8 +189,8 @@ struct Server {
     registry: Registry,
     /// What went wrong that belongs to no Session, for every window that attaches.
     problems: Vec<String>,
-    /// By the Session they are for, the oldest first. Only one with a turn open has any, and they
-    /// end with the Server.
+    /// By the Session they are for, the oldest first. Only one with a turn open, or with Queued
+    /// Prompts to go out ahead of them, has any, and they end with the Server.
     inboxes: HashMap<SessionId, VecDeque<Letter>>,
     /// By the Child.
     starting: HashMap<SessionId, Starting>,
@@ -200,11 +202,15 @@ struct Server {
     /// By the Terminal a command was typed in, the client that waits for its Session to close.
     commands: HashMap<TerminalId, ClientId>,
     /// The prompts of commands that wait for the history of their Session to be read.
-    queued: HashMap<SessionId, String>,
+    awaiting_history: HashMap<SessionId, String>,
     /// Until the user picks its conversation, or prompts it as it is.
-    held: HashMap<SessionId, Held>,
+    unpicked: HashMap<SessionId, Unpicked>,
     /// The id of the latest Question.
     asked: u64,
+    /// The Sessions whose open turn the user cancelled.
+    stopping: HashSet<SessionId>,
+    /// The id of the latest Queued Prompt.
+    last_queued: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
     /// The windows that a screen was held back from, which are owed the whole of it.
     behind: HashSet<(ClientId, TerminalId)>,
@@ -229,6 +235,9 @@ async fn serve(
     received: Receiver<Input>,
 ) -> HashMap<ClientId, AttachedClient> {
     let (registry, problems) = Registry::load(Store::new(directory.clone()));
+    // Above those of the restored ones, so that no two share an id.
+    let restored = registry.sessions().flat_map(|s| &s.queue.prompts);
+    let last_queued = restored.map(|prompt| prompt.id).max().unwrap_or(0);
     let mut server = Server {
         directory,
         registry,
@@ -238,9 +247,11 @@ async fn serve(
         waiters: HashMap::new(),
         askers: HashMap::new(),
         commands: HashMap::new(),
-        queued: HashMap::new(),
-        held: HashMap::new(),
+        awaiting_history: HashMap::new(),
+        unpicked: HashMap::new(),
         asked: 0,
+        stopping: HashSet::new(),
+        last_queued,
         terminals: HashMap::new(),
         behind: HashSet::new(),
         clients: HashMap::new(),
@@ -390,6 +401,9 @@ impl Server {
                     self.finish_reopening(session, letters);
                 }
             }
+            Input::Agent(session, Event::RecalledImage(picture)) => {
+                self.recall_image(session, picture);
+            }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
@@ -529,13 +543,42 @@ impl Server {
                 }
             }
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
-            Request::Prompt { session, text } => {
-                self.held.remove(&session);
-                if self.prompt(client, session, &text) {
-                    self.registry.prompted(session);
-                } else {
-                    self.tell(client, Message::Unsent { session, text });
+            Request::Prompt { session, prompt } => {
+                self.unpicked.remove(&session);
+                self.take_prompt(client, session, prompt);
+            }
+            Request::Unqueue {
+                session,
+                prompt,
+                edit,
+            } => {
+                let unsent = self.change_queue(session, |server| {
+                    let removed = server.registry.queue_mut(session)?.remove(prompt)?.prompt;
+                    // Read and deleted before the windows are told of the queue.
+                    let unsent = edit.then(|| server.composed(session, &removed));
+                    server.remove_images(session, &removed.images);
+                    // It may be the one that the others, or a letter, waited behind.
+                    server.send_if_idle(session);
+                    unsent
+                });
+                // With no prompt left to send, no event follows to end a wait for the Session.
+                self.settle();
+                if let Some(prompt) = unsent {
+                    self.tell(client, Message::Unsent { session, prompt });
                 }
+            }
+            Request::Image { session, file } => {
+                let picture = self.picture(session, &file);
+                let image = Message::Image {
+                    session,
+                    file,
+                    picture,
+                };
+                self.tell(client, image);
+            }
+            Request::SendQueued { session } => {
+                self.unpicked.remove(&session);
+                self.send_held(client, session);
             }
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
@@ -543,6 +586,9 @@ impl Server {
                     && open.conversation.turn_open()
                 {
                     connection.cancel();
+                    // What waits is held from now, so that a later prompt can send it on.
+                    self.stopping.insert(session);
+                    self.hold_queue(session);
                     // Its Agent may not end the turn before its `ahi-cli wait` or `ahi-cli ask`
                     // returns.
                     self.end_waits(session);
@@ -786,8 +832,8 @@ impl Server {
         open: impl FnOnce(&mut Self, Option<String>) -> SessionId,
     ) {
         let terminal = self.registry.session(current).and_then(|s| s.terminal);
-        let held = self.held.remove(&current);
-        let (model, prompt) = held.map_or((None, None), |held| (held.model, held.prompt));
+        let unpicked = self.unpicked.remove(&current);
+        let (model, prompt) = unpicked.map_or((None, None), |asked| (asked.model, asked.prompt));
         // Closed first, as the one to open may be below it. Told last, so that no window has
         // nothing selected in between.
         let closed = self.registry.close(current);
@@ -884,6 +930,7 @@ impl Server {
                 && !session.status().at_work()
                 && !self.starting.contains_key(&id)
                 && self.inboxes.get(&id).is_none_or(VecDeque::is_empty)
+                && session.queue.prompts.is_empty()
                 && !self
                     .registry
                     .sessions()
@@ -913,8 +960,9 @@ impl Server {
             self.inboxes.remove(&id);
             self.end_waits(id);
             self.end_asks(id);
-            self.queued.remove(&id);
-            self.held.remove(&id);
+            self.awaiting_history.remove(&id);
+            self.unpicked.remove(&id);
+            self.stopping.remove(&id);
             self.broadcast(|_| Message::SessionClosed { session: id });
             let terminal = self.registry.session(id).and_then(|s| s.terminal);
             if let Some(terminal) = terminal
@@ -1035,7 +1083,7 @@ impl Server {
         self.opened(client, id);
         if picks {
             let (model, prompt) = (command.model, command.prompt);
-            self.held.insert(id, Held { model, prompt });
+            self.unpicked.insert(id, Unpicked { model, prompt });
         } else {
             self.prompt_for_command(client, id, command.prompt);
         }
@@ -1071,7 +1119,7 @@ impl Server {
         let Some(prompt) = prompt else { return };
         if !self.prompt(client, id, &prompt) {
             // Its history is still being read.
-            self.queued.insert(id, prompt);
+            self.awaiting_history.insert(id, prompt);
         }
     }
 
@@ -1433,7 +1481,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(to)));
         };
         let (id, open) = (receiver.id, receiver.open);
-        let queued = receiver.conversation.turn_open();
+        let queued = receiver.conversation.turn_open() || receiver.queue.waits();
         let letter = Letter { from, text };
         if !open {
             return self.reopen_child(client, id, to, letter);
@@ -1549,10 +1597,15 @@ impl Server {
         matches!(self.starting.get(&id), Some(Starting::Reopened(_)))
     }
 
-    /// The Status that `ahi-cli wait` goes by. A Child that is being opened again is working until
-    /// its new turn.
+    /// Whether a new turn of `session` is to start by itself, and none is open: it is being opened
+    /// again, or its Queued Prompts wait for its Agent.
+    fn turn_to_come(&self, session: &Session) -> bool {
+        self.reopening(session.id) || session.queue.waits() && !session.conversation.turn_open()
+    }
+
+    /// The Status that `ahi-cli wait` goes by. A Session with a turn to come is working until it.
     fn awaited_status(&self, session: &Session) -> Status {
-        if self.reopening(session.id) {
+        if self.turn_to_come(session) {
             Status::Working
         } else {
             session.status()
@@ -1563,7 +1616,7 @@ impl Server {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             // What an earlier turn came to is not what is waited for.
-            let earlier = self.reopening(id);
+            let earlier = self.turn_to_come(session);
             let reply = session.conversation.latest_reply().filter(|_| !earlier);
             let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
             let (outcome, error) = match end {
@@ -1612,6 +1665,10 @@ impl Server {
         // Else no turn would end the Question.
         if !asking.conversation.turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
+        }
+        // Checked here too: `ahi-cli` may be of an earlier ahi than this Server.
+        if let Err(why) = question.drawable() {
+            return self.tell(client, Message::Refused(why));
         }
         let session = asking.id;
         self.asked += 1;
@@ -1662,6 +1719,10 @@ impl Server {
     /// Starts a turn of `id` with the oldest letter for it, and its Agent again should that have
     /// died. A letter is taken once, so that an Agent that keeps dying ends with them.
     fn deliver(&mut self, id: SessionId) {
+        // The prompts of the user go first.
+        if self.registry.session(id).is_some_and(|s| s.queue.waits()) {
+            return;
+        }
         let Some(letter) = self.inboxes.get_mut(&id).and_then(VecDeque::pop_front) else {
             return;
         };
@@ -1676,8 +1737,8 @@ impl Server {
         let session = self.registry.session(id);
         if session.is_some_and(|s| s.conversation.turn_open()) {
             // Its history is being read, and it is prompted after that.
-            self.queued.insert(id, text);
-        } else if !self.start_turn(id, &text) {
+            self.awaiting_history.insert(id, text);
+        } else if !self.start_turn(id, text.into()) {
             // No Agent is left to take any of them.
             self.inboxes.remove(&id);
         }
@@ -1708,6 +1769,201 @@ impl Server {
         }
     }
 
+    /// A prompt of the user for `id`: it joins the queue, which a turn starts with at once when
+    /// none is open. One that no Agent can take goes back to `client`.
+    fn take_prompt(&mut self, client: ClientId, id: SessionId, composed: Composed) {
+        let kept = self
+            .revive(client, id)
+            .then(|| self.keep_images(id, &composed));
+        let kept = kept.and_then(|kept| {
+            kept.map_err(|why| self.tell(client, Message::Problem(why)))
+                .ok()
+        });
+        let Some(prompt) = kept else {
+            let unsent = Message::Unsent {
+                session: id,
+                prompt: composed,
+            };
+            return self.tell(client, unsent);
+        };
+        self.change_queue(id, |server| {
+            server.last_queued += 1;
+            let queued = QueuedPrompt {
+                id: server.last_queued,
+                prompt,
+            };
+            if let Some(queue) = server.registry.queue_mut(id) {
+                queue.push(queued);
+            }
+            server.send_if_idle(id);
+        });
+    }
+
+    /// Lifts the hold of the queue of `id`, if it has one and an Agent can take it.
+    fn send_held(&mut self, client: ClientId, id: SessionId) {
+        let held = self.registry.session(id).is_some_and(|s| s.queue.held);
+        if !held || !self.revive(client, id) {
+            return;
+        }
+        self.change_queue(id, |server| {
+            if let Some(queue) = server.registry.queue_mut(id) {
+                queue.held = false;
+            }
+            server.send_if_idle(id);
+        });
+    }
+
+    /// Has an Agent for the prompts of `id`, starting it again if need be. Whether there is one.
+    fn revive(&mut self, client: ClientId, id: SessionId) -> bool {
+        // Its history may be read first, which is a turn of its own.
+        if self
+            .registry
+            .session(id)
+            .is_some_and(|s| !s.conversation.turn_open())
+        {
+            self.resume(client, id);
+        }
+        let session = self.registry.session(id);
+        session.is_some_and(|s| s.connection.is_some())
+    }
+
+    fn store(&self) -> Store {
+        Store::new(self.directory.clone())
+    }
+
+    /// `composed` as the Server keeps it, with its images written beside the transcript of `id`,
+    /// or why they are not taken.
+    fn keep_images(&self, id: SessionId, composed: &Composed) -> Result<Prompt, String> {
+        let mut prompt = Prompt::from(composed.text.clone());
+        if composed.images.is_empty() {
+            return Ok(prompt);
+        }
+        let session = self.registry.session(id).expect("it takes the prompt");
+        if session.conversation.takes_images == Some(false) {
+            return Err(Refusal::AgentTakesNone.reason().to_owned());
+        }
+        // All of them are checked before any is written.
+        let images = composed.images.iter().enumerate();
+        let kinds = images
+            .map(|(before, picture)| prompt::accept(&picture.data, before))
+            .collect::<Result<Vec<ImageKind>, Refusal>>()
+            .map_err(|refusal| refusal.reason().to_owned())?;
+        let key = self.registry.key(id).expect("found above");
+        let store = self.store();
+        for (kind, picture) in kinds.into_iter().zip(&composed.images) {
+            match store.save_image(key, kind, &picture.data) {
+                Ok(image) => prompt.images.push(image),
+                Err(error) => {
+                    self.remove_images(id, &prompt.images);
+                    return Err(error.to_string());
+                }
+            }
+        }
+        Ok(prompt)
+    }
+
+    fn picture(&self, id: SessionId, file: &str) -> Option<Picture> {
+        let data = self.store().read_image(self.registry.key(id)?, file).ok()?;
+        let mime = ImageKind::of(&data)?;
+        Some(Picture { mime, data })
+    }
+
+    /// `prompt` with the bytes of its images, as an Agent or a window gets it.
+    fn composed(&self, id: SessionId, prompt: &Prompt) -> Composed {
+        let images = prompt.images.iter();
+        let images: Vec<Picture> = images
+            .filter_map(|image| self.picture(id, &image.file))
+            .collect();
+        if images.len() < prompt.images.len() {
+            let why = tr(
+                "An image of a prompt could not be read, and was left out.",
+                "프롬프트의 이미지를 읽지 못해 빼고 보냅니다.",
+            );
+            self.broadcast(|_| Message::Problem(why.to_owned()));
+        }
+        Composed {
+            text: prompt.text.clone(),
+            images,
+        }
+    }
+
+    fn remove_images(&self, id: SessionId, images: &[Image]) {
+        if let Some(key) = self.registry.key(id) {
+            self.store().remove_images(key, images);
+        }
+    }
+
+    /// Keeps an image of a replayed history, as a part of what the user sent.
+    fn recall_image(&mut self, id: SessionId, picture: Picture) {
+        let Some(key) = self.registry.key(id) else {
+            return;
+        };
+        match self.store().save_image(key, picture.mime, &picture.data) {
+            Ok(image) => {
+                let part = Prompt {
+                    images: vec![image],
+                    ..Prompt::default()
+                };
+                self.record(id, Event::Recalled(part));
+            }
+            Err(error) => self.broadcast(|_| Message::Problem(error.to_string())),
+        }
+    }
+
+    /// Goes on with `id`, if it has no turn open: with its queue, else with a letter.
+    fn send_if_idle(&mut self, id: SessionId) {
+        let session = self.registry.session(id);
+        if session.is_some_and(|s| !s.conversation.turn_open()) && !self.send_queued(id) {
+            self.deliver(id);
+        }
+    }
+
+    /// Starts a turn of `id`, which has none open, with what of its queue is next. Whether it did.
+    fn send_queued(&mut self, id: SessionId) -> bool {
+        self.hold_refused_images(id);
+        let Some(prompt) = self.registry.take_queued_turn(id) else {
+            return false;
+        };
+        // Only now: a Queued Prompt that is deleted is none that the Session was given.
+        self.registry.prompted(id);
+        self.start_turn(id, prompt)
+    }
+
+    /// Holds the queue of `id` when its next turn has images and its Agent takes none, for the
+    /// user to take them back.
+    fn hold_refused_images(&mut self, id: SessionId) {
+        let refused = self.registry.session(id).is_some_and(|s| {
+            s.conversation.takes_images == Some(false)
+                && !s.queue.held
+                && s.queue.next_has_images(s.conversation.commands())
+        });
+        if refused {
+            if let Some(queue) = self.registry.queue_mut(id) {
+                queue.hold();
+            }
+            let why = Refusal::AgentTakesNone.reason();
+            self.broadcast(|_| Message::Problem(why.to_owned()));
+        }
+    }
+
+    /// Does `change`, and tells the windows of the queue of `id` if it is another one after.
+    fn change_queue<T>(&mut self, id: SessionId, change: impl FnOnce(&mut Self) -> T) -> T {
+        let queue = |server: &Self| server.registry.session(id).map(|s| s.queue.clone());
+        let before = queue(self);
+        let changed = change(self);
+        if let Some(queue) = queue(self).filter(|queue| Some(queue) != before.as_ref()) {
+            self.broadcast(|_| Message::Queue {
+                session: id,
+                queue: queue.clone(),
+            });
+        }
+        changed
+    }
+
+    fn hold_queue(&mut self, id: SessionId) {
+        self.change_queue(id, |server| server.registry.queue_mut(id).map(Queue::hold));
+    }
+
     /// One turn at a time.
     fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
         let Some(session) = self.registry.session(id) else {
@@ -1722,32 +1978,47 @@ impl Server {
         if session.is_some_and(|s| s.conversation.turn_open()) {
             return false;
         }
-        self.start_turn(id, text)
+        self.start_turn(id, text.into())
     }
 
     /// Prompts the Agent of `id`, which has no turn open. Whether it has one to prompt.
-    fn start_turn(&mut self, id: SessionId, text: &str) -> bool {
+    fn start_turn(&mut self, id: SessionId, prompt: Prompt) -> bool {
+        let composed = self.composed(id, &prompt);
         let session = self.registry.session(id);
         let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
             return false;
         };
-        connection.prompt(text.to_owned());
-        self.record(id, Event::Prompted(text.to_owned()));
+        connection.prompt(composed);
+        self.record(id, Event::Prompted(prompt));
         true
     }
 
-    /// Has the Agent of `id`, whose turn just ended, correct the Mockups that cannot be read, once
-    /// for each prompt of the user.
-    fn correct(&mut self, id: SessionId) {
+    /// Starts what follows the turn of `id` that `ended`: the first of these that there is.
+    fn follow_turn(&mut self, id: SessionId, ended: &Event) {
+        // The prompt of a command, which waited for the history to be read.
+        if let Some(prompt) = self.awaiting_history.remove(&id) {
+            self.start_turn(id, prompt.into());
+        } else if !self.change_queue(id, |server| server.send_queued(id))
+            && !(matches!(ended, Event::TurnEnded) && self.correct(id))
+        {
+            self.deliver(id);
+        }
+    }
+
+    /// Has the Agent of `id`, whose turn just ended, correct the Blocks that cannot be drawn, once
+    /// for each prompt of the user. Whether there was one to correct.
+    fn correct(&mut self, id: SessionId) -> bool {
         let Some(session) = self.registry.session(id) else {
-            return;
+            return false;
         };
         if let Some(connection) = &session.connection
             && let Some(text) = session.conversation.correction_due()
         {
-            connection.prompt(text.clone());
+            connection.prompt(text.clone().into());
             self.record(id, Event::Corrected(text));
+            return true;
         }
+        false
     }
 
     /// The directory that the user means by `typed`, which may start with `~` or be relative to the
@@ -1827,16 +2098,23 @@ impl Server {
             self.end_waits(session);
             // The conversation has closed their Questions with the turn.
             self.end_asks(session);
-            match self.queued.remove(&session) {
-                Some(prompt) => {
-                    self.start_turn(session, &prompt);
-                }
-                None => self.deliver(session),
+            // The Agent that was stopped, or failed, is not to go on by itself. The user's cancel
+            // held the queue already, and a prompt since then has sent it on.
+            let by_user = self.stopping.remove(&session);
+            if matches!(event, Event::Failed(_))
+                || matches!(event, Event::TurnCancelled) && !by_user
+            {
+                self.hold_queue(session);
             }
-            // After those, so that a prompt that waited is the latest one, and none is due.
-            if matches!(event, Event::TurnEnded) {
-                self.correct(session);
-            }
+            self.follow_turn(session, &event);
+        } else if matches!(event, Event::Failed(_)) {
+            // An Agent that could not start took none of the prompts that waited for it.
+            self.hold_queue(session);
+            self.change_queue(session, |server| server.send_if_idle(session));
+        }
+        // Prompts with images waited for the Agent to say whether it takes them.
+        if matches!(event, Event::TakesImages(_)) {
+            self.change_queue(session, |server| server.send_if_idle(session));
         }
         // After the delivery, as a Session with a letter goes on working.
         self.settle();

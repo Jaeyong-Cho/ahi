@@ -4,12 +4,15 @@
 - `src/main.rs` and the modules it declares are the UI, the program `ahi-app`. `src/bin/ahi-cli.rs`
   is the program `ahi-cli`, which links no GPUI and opens no window (ADR 0009).
 - `src/block.rs` turns a Reply into Blocks, `src/block/diagram.rs` a mermaid diagram into a Scene,
-  and `src/block/mockup.rs` the JSON of a Mockup into its nodes. `src/diagram_view.rs` only paints
-  Scenes, and `src/mockup_view.rs` only draws those nodes.
+  `src/block/mockup.rs` the JSON of a Mockup into its nodes, and `src/block/layers.rs` that of
+  Layers, whose syntax it also holds. `src/diagram_view.rs` only paints Scenes,
+  `src/mockup_view.rs` only draws those nodes, and `src/layers_view.rs` the Layers.
 - `src/terminal.rs` runs the shell of a Terminal and emulates it, for the Server alone. The window
   holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
   and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
-- Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/prompt.rs` holds what a prompt is, its text and images, and the limits of those images.
+  `src/queue.rs` holds the Queued Prompts of a Session and which of them the next turn takes.
+- Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` and `Queue` hold.
 - `src/panes.rs` says what the main column shows and which part of it has the focus, which the
   window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its

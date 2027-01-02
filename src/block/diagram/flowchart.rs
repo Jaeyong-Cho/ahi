@@ -5,11 +5,11 @@ use merman::model::families::flowchart::{
 };
 use serde::Deserialize;
 
+use super::paint::{Paint, Role};
 use super::{
-    Color, Command, Draft, Edge, Head, Node, Placed, Point, Rect, Stroke, TEXT, Xy, rounded, stroke,
+    Cluster, Color, Command, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke,
+    TEXT, Xy, border_toward, reach, rounded, smooth, stroke,
 };
-
-const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 pub(super) struct Layout {
@@ -17,14 +17,6 @@ pub(super) struct Layout {
     edges: Vec<LaidEdge>,
     #[serde(rename = "shapeGeometries")]
     shapes: Vec<Shape>,
-}
-
-#[derive(Deserialize)]
-struct Cluster {
-    #[serde(flatten)]
-    around: Placed,
-    title: String,
-    title_label: Placed,
 }
 
 #[derive(Deserialize)]
@@ -135,31 +127,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
     let edges: HashMap<&str, &FlowEdge> = model.edges.iter().map(|e| (e.id.as_str(), e)).collect();
     let nodes: HashMap<&str, &FlowNode> = model.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    // A subgraph holds smaller ones, which must stay in sight.
-    let mut clusters: Vec<&Cluster> = layout.clusters.iter().collect();
-    clusters.sort_by(|a, b| {
-        (b.around.width * b.around.height).total_cmp(&(a.around.width * a.around.height))
-    });
-    for cluster in &clusters {
-        let border = stroke(Color::Border, 1.0);
-        draft.rect(
-            cluster.around.around_middle(),
-            4.0,
-            Some(Color::MutedBackground),
-            border,
-        );
-    }
-    // Before the edges, so that no title covers an arrow.
-    for cluster in &clusters {
-        let title = cluster.title_label;
-        draft.label(
-            (title.x, title.y),
-            &cluster.title,
-            title.width,
-            LINE_HEIGHT,
-            Color::Muted,
-        );
-    }
+    draft.clusters(&layout.clusters);
 
     let mut labels = Vec::new();
     for laid in &layout.edges {
@@ -223,73 +191,39 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
             id: node.id.clone(),
             bounds: shape.allocated.around_middle(),
         });
-        shape.draw(draft, node, Paint::of(node, model));
+        shape.draw(draft, node, paint(node, model));
     }
 
     // Over the nodes, as mermaid has them.
     for (at, text) in labels {
-        let behind = Rect {
-            x: at.x - at.width / 2.0 - 2.0,
-            y: at.y - at.height / 2.0,
-            width: at.width + 4.0,
-            height: at.height,
-        };
-        draft.rect(behind, 2.0, Some(Color::Background), None);
-        draft.label((at.x, at.y), text, at.width, LINE_HEIGHT, Color::Muted);
+        draft.edge_label(at, text, TEXT);
     }
 }
 
-/// The colors of one node: those of the theme, unless its classes or styles name others.
-struct Paint {
-    fill: Color,
-    border: Color,
-    ink: Color,
-}
-
-impl Paint {
-    fn of(node: &FlowNode, model: &FlowchartModel) -> Self {
-        let mut paint = Self {
-            fill: Color::Background,
-            border: Color::Primary,
-            ink: Color::Foreground,
-        };
-        let classes = std::iter::once("default").chain(node.classes.iter().map(String::as_str));
-        let styles = classes
-            .filter_map(|class| model.class_defs.get(class))
-            .flatten()
-            .chain(&node.styles);
-        for style in styles {
-            let Some((name, value)) = style.split_once(':') else {
-                continue;
-            };
-            let Some(color) = hex(value) else {
-                continue;
-            };
-            match name.trim() {
-                "fill" => paint.fill = color,
-                "stroke" => paint.border = color,
-                "color" => paint.ink = color,
-                _ => {}
-            }
+fn paint(node: &FlowNode, model: &FlowchartModel) -> Paint {
+    let role = match node.layout_shape.as_deref() {
+        Some("cylinder" | "cyl" | "db" | "database") => Role::Store,
+        Some("stadium" | "terminal" | "pill" | "round" | "rounded" | "roundedRect" | "event") => {
+            Role::Outside
         }
-        paint
-    }
-}
-
-/// `#rgb` or `#rrggbb`. Other ways to write a color are left to the theme.
-fn hex(value: &str) -> Option<Color> {
-    let digits = value.trim().strip_prefix('#')?;
-    let digits: String = match digits.len() {
-        3 => digits.chars().flat_map(|c| [c, c]).collect(),
-        6 => digits.to_string(),
-        _ => return None,
+        _ => Role::Plain,
     };
-    u32::from_str_radix(&digits, 16).ok().map(Color::Rgb)
+    let classes = node.classes.iter().map(String::as_str);
+    let styles = std::iter::once("default")
+        .chain(classes.clone())
+        .filter_map(|class| model.class_defs.get(class))
+        .flatten()
+        .chain(&node.styles);
+    Paint::of(role, classes, styles.map(String::as_str))
 }
 
 impl Shape {
     fn draw(&self, draft: &mut Draft, node: &FlowNode, paint: Paint) {
         let middle = (self.allocated.x, self.allocated.y);
+        let paint = match self.boundary {
+            Some(_) => paint,
+            None => paint.without_fill(),
+        };
         let border = stroke(paint.border, 1.5);
         if let Some(boundary) = &self.boundary {
             boundary.draw(draft, middle, Some(paint.fill), border);
@@ -319,7 +253,12 @@ impl Shape {
             );
             // A node without a label of its own shows its id.
             let text = node.label.as_deref().unwrap_or(&node.id);
-            draft.label(at, text, label.width, LINE_HEIGHT, paint.ink);
+            // The label of an icon or an image is outside the box that its fill covers.
+            let ink = match node.icon.is_some() || node.img.is_some() {
+                true => paint.without_fill().ink,
+                false => paint.ink,
+            };
+            draft.label(at, text, label.width, LINE_HEIGHT, ink);
         }
         decorate(draft, true);
     }
@@ -327,38 +266,13 @@ impl Shape {
     /// The point of the border on the way from the middle of the node to `toward`.
     fn border_toward(&self, toward: Point) -> Point {
         let middle = (self.allocated.x, self.allocated.y);
-        let (dx, dy) = (toward.0 - middle.0, toward.1 - middle.1);
-        // How far along (dx, dy) the border is.
-        let reach = match &self.boundary {
+        border_toward(middle, toward, |(dx, dy)| match &self.boundary {
             Some(Outline::Circle { radius, .. }) => radius / dx.hypot(dy),
             Some(Outline::Ellipse { rx, ry, .. }) => 1.0 / (dx / rx).hypot(dy / ry),
             Some(Outline::Polygon { points }) => reach((dx, dy), points),
-            _ => {
-                let (w, h) = (self.allocated.width / 2.0, self.allocated.height / 2.0);
-                reach((dx, dy), &[[-w, -h], [w, -h], [w, h], [-w, h]])
-            }
-        };
-        if reach.is_finite() {
-            (middle.0 + dx * reach, middle.1 + dy * reach)
-        } else {
-            toward
-        }
-    }
-}
-
-/// How far along a ray from the origin, in lengths of `ray`, it leaves the polygon of `corners`.
-fn reach((dx, dy): Point, corners: &[[f64; 2]]) -> f64 {
-    let sides = corners.iter().zip(corners.iter().cycle().skip(1));
-    sides
-        .filter_map(|([ax, ay], [bx, by])| {
-            let (ex, ey) = (bx - ax, by - ay);
-            let cross = dx * ey - dy * ex;
-            let along_ray = (ax * ey - ay * ex) / cross;
-            let along_side = (ax * dy - ay * dx) / cross;
-            (cross != 0.0 && along_ray >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&along_side))
-                .then_some(along_ray)
+            _ => self.allocated.around_middle().reach((dx, dy)),
         })
-        .fold(f64::NAN, f64::max)
+    }
 }
 
 impl Outline {
@@ -433,18 +347,4 @@ impl Outline {
             }
         }
     }
-}
-
-/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
-fn smooth(points: &[Point]) -> Vec<Command> {
-    let mut commands = vec![Command::Move(points[0])];
-    for pair in points[1..].windows(2) {
-        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
-        commands.push(Command::Quad {
-            control: pair[0],
-            to: middle,
-        });
-    }
-    commands.push(Command::Line(points[points.len() - 1]));
-    commands
 }

@@ -14,7 +14,9 @@ use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::language::tr;
+use crate::prompt::{Composed, Picture};
 use crate::question::{Answer, Question};
+use crate::queue::Queue;
 use crate::registry::{SessionId, SpaceId, Tab, Terminal, TerminalId};
 use crate::screen::{Place, ScreenUpdate, Size};
 use crate::shim::{Program, Start};
@@ -99,10 +101,29 @@ pub enum Request {
         terminal: TerminalId,
         size: Size,
     },
-    /// Comes back as [`Message::Unsent`] unless a turn starts with it.
+    /// Starts a turn, or waits in the queue of the Session while one is open. Comes back as
+    /// [`Message::Unsent`] when there is no Agent to take it, or when its images cannot be taken,
+    /// which a [`Message::Problem`] says first.
     Prompt {
         session: SessionId,
-        text: String,
+        prompt: Composed,
+    },
+    /// Takes the Queued Prompt of the id `prompt` out of the queue. To `edit` it, it comes
+    /// back to this window as [`Message::Unsent`]. Nothing when it was sent just before.
+    Unqueue {
+        session: SessionId,
+        prompt: u64,
+        edit: bool,
+    },
+    /// The bytes of the image `file` of a prompt of the Session. Answered with
+    /// [`Message::Image`].
+    Image {
+        session: SessionId,
+        file: String,
+    },
+    /// Sends on the Queued Prompts that are held. Where no Agent can take them, they stay so.
+    SendQueued {
+        session: SessionId,
     },
     Cancel {
         session: SessionId,
@@ -133,8 +154,8 @@ pub enum Request {
     Seen {
         session: SessionId,
     },
-    /// The Session that the window now has in front of the user, active or not, or that it has
-    /// none. A Child Session stays open while a window shows it.
+    /// The Session that now has the focus of the window, active or not, or that none has. A Child
+    /// Session stays open while it has the focus of a window.
     Showing {
         session: Option<SessionId>,
     },
@@ -288,6 +309,11 @@ pub enum Message {
         session: SessionId,
         event: Event,
     },
+    /// The Queued Prompts of the Session are now these.
+    Queue {
+        session: SessionId,
+        queue: Queue,
+    },
     /// A window is to hold the Session no longer.
     SessionClosed {
         session: SessionId,
@@ -338,10 +364,18 @@ pub enum Message {
     },
     /// What went wrong that belongs to no Session, for the user.
     Problem(String),
-    /// A [`Request::Prompt`] of this window that started no turn, with its text.
+    /// A prompt for the input of this window: a [`Request::Prompt`] of it that no Agent could
+    /// take, or the Queued Prompt that its [`Request::Unqueue`] is to edit.
     Unsent {
         session: SessionId,
-        text: String,
+        prompt: Composed,
+    },
+    /// What a [`Request::Image`] of this window asked for.
+    Image {
+        session: SessionId,
+        file: String,
+        /// `None` when it cannot be read.
+        picture: Option<Picture>,
     },
     /// The Session of the [`Request::Run`] of this client is closed.
     Ended,
@@ -525,6 +559,7 @@ pub struct SessionSnapshot {
     pub id: SessionId,
     pub agent: String,
     pub conversation: Conversation,
+    pub queue: Queue,
     /// Where its Agent works.
     pub directory: PathBuf,
     /// The Session whose Agent started it.

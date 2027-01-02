@@ -78,7 +78,7 @@ pub struct SpacesView {
     panes: Option<Panes>,
     /// The share of the width that the Panes take, in every tab.
     share: f32,
-    /// The Session that the Server was last told this window shows.
+    /// The Session that the Server was last told has the focus of this window.
     told_shown: Option<SessionId>,
     /// The tab of each Space that this window last had in front.
     front: HashMap<SpaceId, Tab>,
@@ -371,7 +371,7 @@ impl SpacesView {
         }
     }
 
-    /// Tells the Server which Session this window shows, when that is another than it last told.
+    /// Tells the Server which Session has the focus, when that is another than it last told.
     fn tell_shown(&mut self) {
         let shown = match self.focused() {
             Some(Tab::Session(id)) => Some(id),
@@ -522,10 +522,19 @@ impl SpacesView {
                     view.update(cx, |view, cx| view.listed(conversations, problem, cx));
                 }
             }
-            Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
-            Change::Unsent { session, text } => {
+            Change::Image {
+                session,
+                file,
+                picture,
+            } => {
                 if let Some(Shown { view, .. }) = self.views.get(&session) {
-                    view.update(cx, |view, cx| view.take_back(&text, window, cx));
+                    view.update(cx, |view, cx| view.image_came(file, picture, cx));
+                }
+            }
+            Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
+            Change::Unsent { session, prompt } => {
+                if let Some(Shown { view, .. }) = self.views.get(&session) {
+                    view.update(cx, |view, cx| view.take_back(prompt, window, cx));
                 }
             }
             Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),
