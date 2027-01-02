@@ -2,7 +2,7 @@
 Type=Application
 Name=ahi
 Comment=See the conversation with an AI coding agent and answer it in one place
-Exec=ahi
+Exec=ahi-app
 Icon=ahi
 Terminal=false
 Categories=Development;

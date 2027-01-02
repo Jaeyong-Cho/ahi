@@ -43,18 +43,25 @@ install_macos() {
 
 install_linux() {
   local asset=ahi-linux-x64.tar.gz
-  local bin=$HOME/.local/bin/ahi
+  local bin=$HOME/.local/bin
   local share=${XDG_DATA_HOME:-$HOME/.local/share}
 
   [[ $(uname -m) == x86_64 ]] || fail 'ahi for Linux needs an x86_64 computer.'
   download "$asset"
   tar -xzf "$work/$asset" -C "$work"
-  put 755 "$work/ahi" "$bin"
+  mkdir -p "$bin"
+  # Both are copied aside before either replaces anything, so that a failed copy leaves the old pair.
+  install -m 755 "$work/ahi-app" "$bin/ahi-app.new"
+  install -m 755 "$work/ahi-cli" "$bin/ahi-cli.new"
+  mv -f "$bin/ahi-app.new" "$bin/ahi-app"
+  mv -f "$bin/ahi-cli.new" "$bin/ahi-cli"
+  # The program of 0.5.0 and older, which would open a window of that version.
+  rm -f "$bin/ahi"
   put 644 "$work/icon.svg" "$share/icons/hicolor/scalable/apps/ahi.svg"
   # ~/.local/bin may be off the PATH of the desktop, so the entry names the binary in full.
-  sed "s|^Exec=.*|Exec=\"$bin\"|" "$work/ahi.desktop" >"$work/entry"
+  sed "s|^Exec=.*|Exec=\"$bin/ahi-app\"|" "$work/ahi.desktop" >"$work/entry"
   put 644 "$work/entry" "$share/applications/ahi.desktop"
-  echo "Installed $bin"
+  echo "Installed $bin/ahi-app and $bin/ahi-cli"
 }
 
 main() { # called on the last line, so a download that is cut off runs nothing

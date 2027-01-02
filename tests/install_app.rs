@@ -84,18 +84,34 @@ impl Computer {
         assert!(said.contains(reason), "{said}");
     }
 
-    /// Releases for Linux an app that holds `content`, packed as CI does.
+    /// Releases for Linux two programs that hold `content`, packed as CI does.
     fn release_for_linux(&self, content: &str) {
-        fs::write(self.path("ahi"), content).unwrap();
+        self.pack_for_linux(content, &["ahi-app", "ahi-cli"]);
+    }
+
+    fn pack_for_linux(&self, content: &str, programs: &[&str]) {
+        for program in programs {
+            fs::write(self.path(program), format!("{program} {content}")).unwrap();
+        }
         run(Command::new("tar")
             .arg("-czf")
             .arg(self.path("release/ahi-linux-x64.tar.gz"))
             .arg("-C")
             .arg(self.0.path())
-            .arg("ahi")
+            .args(programs)
             .arg("-C")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets"))
             .args(["ahi.desktop", "icon.svg"]));
+    }
+
+    /// The names of the files in `~/.local/bin`, in order.
+    fn installed(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.path("home/.local/bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     fn read(&self, name: &str) -> String {
@@ -114,18 +130,36 @@ fn installs_the_release_on_linux_and_replaces_it() {
     computer.release_for_linux("first");
     computer.assert_installs();
 
-    let program = "home/.local/bin/ahi";
-    assert_eq!(computer.read(program), "first");
+    assert_eq!(computer.read("home/.local/bin/ahi-app"), "ahi-app first");
+    assert_eq!(computer.read("home/.local/bin/ahi-cli"), "ahi-cli first");
     let entry = computer.read("home/.local/share/applications/ahi.desktop");
-    let exec = format!("Exec=\"{}\"", computer.path(program).display());
+    let app = computer.path("home/.local/bin/ahi-app");
+    let exec = format!("Exec=\"{}\"", app.display());
     assert!(entry.lines().any(|line| line == exec), "{entry}");
     let icon = "home/.local/share/icons/hicolor/scalable/apps/ahi.svg";
     assert!(computer.path(icon).is_file());
 
     computer.release_for_linux("second");
     computer.assert_installs();
-    assert_eq!(computer.read(program), "second");
-    run(Command::new("test").arg("-x").arg(computer.path(program)));
+    computer.assert_installs();
+    assert_eq!(computer.installed(), ["ahi-app", "ahi-cli"]);
+    for program in computer.installed() {
+        let path = computer.path("home/.local/bin").join(&program);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{program} second"));
+        run(Command::new("test").arg("-x").arg(path));
+    }
+}
+
+#[test]
+fn removes_the_old_program_on_linux() {
+    let computer = Computer::new(LINUX);
+    fs::create_dir_all(computer.path("home/.local/bin")).unwrap();
+    fs::write(computer.path("home/.local/bin/ahi"), "old").unwrap();
+    computer.release_for_linux("first");
+
+    computer.assert_installs();
+
+    assert_eq!(computer.installed(), ["ahi-app", "ahi-cli"]);
 }
 
 #[test]
@@ -137,7 +171,25 @@ fn a_failed_download_leaves_the_app_on_linux_as_it_was() {
 
     assert!(!computer.install().status.success());
 
-    assert_eq!(computer.read("home/.local/bin/ahi"), "first");
+    assert_eq!(computer.read("home/.local/bin/ahi-app"), "ahi-app first");
+    assert_eq!(computer.read("home/.local/bin/ahi-cli"), "ahi-cli first");
+}
+
+/// Both are copied aside before either replaces anything.
+#[test]
+fn a_program_that_cannot_be_copied_leaves_the_old_pair_on_linux() {
+    let computer = Computer::new(LINUX);
+    computer.release_for_linux("first");
+    computer.assert_installs();
+    fs::write(computer.path("home/.local/bin/ahi"), "old").unwrap();
+    fs::remove_file(computer.path("ahi-cli")).unwrap();
+    computer.pack_for_linux("second", &["ahi-app"]);
+
+    assert!(!computer.install().status.success());
+
+    assert_eq!(computer.read("home/.local/bin/ahi-app"), "ahi-app first");
+    assert_eq!(computer.read("home/.local/bin/ahi-cli"), "ahi-cli first");
+    assert_eq!(computer.read("home/.local/bin/ahi"), "old");
 }
 
 #[test]
