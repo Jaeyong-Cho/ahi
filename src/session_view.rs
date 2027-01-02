@@ -1130,9 +1130,7 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
                         .label(format!("{mark}{}", name(choice)))
                         .on_click(move |_, window, cx| {
                             view.update(cx, |this, cx| this.close_panel(window, cx));
-                            if choice != level {
-                                choose_thoughts(choice, cx);
-                            }
+                            choose_thoughts(choice, cx);
                         })
                 }))
         })
@@ -1140,7 +1138,11 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
 
 /// Has every Session show the Thoughts at `level`, from now on too.
 fn choose_thoughts(level: ThoughtLevel, cx: &mut App) {
-    cx.set_global(ChosenThoughtLevel(level));
+    // Setting it, even to what it was, would reset the opened Thoughts.
+    if cx.global::<ChosenThoughtLevel>().0 != level {
+        cx.set_global(ChosenThoughtLevel(level));
+    }
+    // Saved even then, so that it replaces a value that cannot be read.
     if let Some(file) = crate::config_file()
         && let Err(error) = config::save_thoughts(&file, level)
     {
