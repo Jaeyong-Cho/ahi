@@ -2,12 +2,14 @@
 //! connection. Independent of GPUI.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::block::unreadable_mockups;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
+use crate::language::tr;
 use crate::question::{Answer, Question};
 
 /// How every prompt starts that ahi itself writes to have a Mockup corrected. By it a replayed
@@ -226,6 +228,9 @@ pub struct Conversation {
     working: bool,
     /// Whether what is open is the reading of its history, which is no turn.
     loading: bool,
+    /// When the open turn started, by the clock of this process.
+    #[serde(default, with = "time_since")]
+    turn_started: Option<Instant>,
     /// How the latest turn ended. `None` while one is open, and before the first.
     pub turn_end: Option<TurnEnd>,
     /// Whether the user has yet to see how its latest turn went.
@@ -251,6 +256,7 @@ impl Conversation {
         self.ended(TurnEnd::Cancelled);
         self.loading = false;
         self.working = false;
+        self.turn_started = None;
         self.background = false;
         self.applying = 0;
         for item in &mut self.items {
@@ -343,6 +349,11 @@ impl Conversation {
         self.status().at_work()
     }
 
+    /// How long the open turn has been going, if there is one.
+    pub fn turn_elapsed(&self) -> Option<Duration> {
+        self.turn_started.map(|started| started.elapsed())
+    }
+
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
     /// no answer yet or its Reply has not ended. A turn that is over is done until it is seen.
     pub fn status(&self) -> Status {
@@ -412,6 +423,7 @@ impl Conversation {
             Event::Loading => {
                 self.items.clear();
                 self.working = true;
+                self.turn_started = None;
                 self.loading = true;
             }
             Event::Recalled(text) if text.starts_with(CORRECTION) => {
@@ -561,6 +573,7 @@ impl Conversation {
 
     fn start_turn(&mut self, prompt: Item) {
         self.working = true;
+        self.turn_started = Some(Instant::now());
         self.unseen = true;
         self.turn_end = None;
         self.items.push(prompt);
@@ -576,6 +589,7 @@ impl Conversation {
     /// Nothing waits for the user once the turn is over.
     fn end_turn(&mut self) {
         self.working = false;
+        self.turn_started = None;
         self.end_reply();
         self.cancel_asks();
     }
@@ -616,5 +630,41 @@ impl Conversation {
             Item::ToolCall(call) if call.id == id => Some(call),
             _ => None,
         })
+    }
+}
+
+/// The time a turn has taken, in whole seconds: `5s`, `1m 05s`, `1h 02m`.
+pub fn elapsed_text(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        tr(
+            format!("{hours}h {minutes:02}m"),
+            format!("{hours}시간 {minutes}분"),
+        )
+    } else if minutes > 0 {
+        tr(
+            format!("{minutes}m {seconds:02}s"),
+            format!("{minutes}분 {seconds}초"),
+        )
+    } else {
+        tr(format!("{seconds}s"), format!("{seconds}초"))
+    }
+}
+
+/// An [`Instant`] as the milliseconds since it, so that each process reads it by its own clock: the
+/// clocks of the Server and of a window on another Machine need not agree.
+mod time_since {
+    use std::time::{Duration, Instant};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(at: &Option<Instant>, to: S) -> Result<S::Ok, S::Error> {
+        at.map(|at| at.elapsed().as_millis() as u64).serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Instant>, D::Error> {
+        let since = Option::<u64>::deserialize(from)?;
+        Ok(since.and_then(|since| Instant::now().checked_sub(Duration::from_millis(since))))
     }
 }

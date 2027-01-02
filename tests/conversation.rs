@@ -1125,3 +1125,46 @@ fn only_a_turn_ends_as_completed_failed_or_cancelled() {
     conversation.close();
     assert_eq!(conversation.turn_end, Some(TurnEnd::Cancelled));
 }
+
+#[test]
+fn only_an_open_turn_has_a_time() {
+    for end in [
+        Event::TurnEnded,
+        Event::TurnCancelled,
+        Event::Failed("gone".into()),
+    ] {
+        let mut conversation = Conversation::default();
+        assert_eq!(conversation.turn_elapsed(), None);
+
+        conversation.apply(Event::Prompted("hi".into()));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(conversation.turn_elapsed() >= Some(Duration::from_millis(20)));
+
+        conversation.apply(end);
+        assert_eq!(conversation.turn_elapsed(), None);
+    }
+}
+
+#[test]
+fn a_closed_turn_and_a_loading_history_have_no_time() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.close();
+    assert_eq!(conversation.turn_elapsed(), None);
+
+    conversation.apply(Event::Loading);
+    assert_eq!(conversation.turn_elapsed(), None);
+}
+
+#[test]
+fn a_copy_of_a_conversation_goes_on_from_the_time_of_its_turn() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    std::thread::sleep(Duration::from_millis(50));
+
+    let sent = serde_json::to_string(&conversation).unwrap();
+    let copy: Conversation = serde_json::from_str(&sent).unwrap();
+
+    assert!(copy.turn_elapsed() >= Some(Duration::from_millis(50)));
+    assert!(copy.turn_elapsed() < Some(Duration::from_secs(20)));
+}
