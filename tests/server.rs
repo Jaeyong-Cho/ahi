@@ -5893,6 +5893,43 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
     }
 }
 
+#[cfg(windows)] // Only a batch file, as npm installs one on Windows, takes no newline.
+#[test]
+fn an_argument_with_a_newline_reaches_the_program_that_npm_installed() {
+    let home = home_with_commands(COMMANDS);
+    // The script that npm puts beside the batch file, which PowerShell runs outside ahi.
+    let script = r"$got = @($args | ForEach-Object { '[' + $_.Replace([string][char]10, '\n') + ']' })
+$piped = if ([Console]::IsInputRedirected) { [Console]::In.ReadToEnd().Trim() }
+Write-Output ('own claude ' + ($got -join ' ') + $piped)
+if ($args[0] -eq '--fail') { exit 7 }
+exit 0
+";
+    std::fs::write(home.0.path().join("own").join("claude.ps1"), script).unwrap();
+    let mut window = home.window();
+    let terminal = window.open_terminal_with_own(&home);
+
+    for (command, printed) in [
+        (
+            "claude --fail \"it's`n한글\"; echo code=$LASTEXITCODE",
+            ["own claude [--fail] [it's\\n한글]", "code=7"],
+        ),
+        (
+            "'piped' | claude -p \"a`nb\"; echo code=$LASTEXITCODE",
+            ["own claude [-p] [a\\nb]piped", "code=0"],
+        ),
+    ] {
+        window.type_in(terminal, &format!("{command}\r"));
+        window.until_screen(terminal, |screen| {
+            printed
+                .iter()
+                .all(|printed| screen.lines().any(|line| line == *printed))
+        });
+        window.type_in(terminal, "clear\r");
+        window.until_screen(terminal, |screen| !screen.contains("own claude"));
+    }
+    assert_eq!(window.sessions().count(), 0);
+}
+
 #[cfg(windows)] // Elsewhere the command becomes the program, with nothing between them.
 #[test]
 fn ctrl_c_reaches_the_program_of_the_user_and_not_the_command_that_runs_it() {
