@@ -101,6 +101,14 @@ How much of every **Thought** the window shows, in all **Sessions**: hidden, one
 A **Block** that shows a proposed screen, such as a sidebar or a dialog, as it would look. Its trees fold, and nothing else in it can be used.
 _Avoid_: Wireframe, prototype, preview
 
+**Layers**:
+A **Block** that shows a system as layers from top to bottom, each of which uses those below it.
+_Avoid_: Layered diagram, stack, tiers
+
+**Focus**:
+The one part of a diagram or of **Layers** that the **Reply** is about, which stands out from the rest.
+_Avoid_: Highlight, accent, tone
+
 **Tool Call**:
 One use of a tool by an **Agent** in a **Session**, such as running a command or reading a file.
 _Avoid_: Action, step

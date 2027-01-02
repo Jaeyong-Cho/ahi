@@ -7,7 +7,7 @@ Codex does not give its model the instructions of an MCP server that has no tool
 ## Considered Options
 
 - **A `show` tool for visuals**: the agent would have to choose between prose in the reply and visuals in a tool call.
-- **A JSON component tree, as in A2UI**: more tokens and more mistakes than Markdown. A Mockup, which Markdown and Mermaid cannot express, is the exception (ADR 0008).
+- **A JSON component tree, as in A2UI**: more tokens and more mistakes than Markdown. What Markdown and Mermaid cannot express is the exception: a Mockup (ADR 0008) and Layers (ADR 0010).
 - **Our own diagram syntax**: LLMs would have to learn it from the instructions alone.
 - **ACP permission requests or MCP elicitation for questions**: neither lets a question carry Markdown and blocks, and elicitation is drawn by the agent's own UI.
 - **An `ask` tool of that MCP server**: the server would need a way of its own to the app, while a command takes the socket that the other commands of ahi already use (ADR 0004) and works the same for every Agent that has a shell.

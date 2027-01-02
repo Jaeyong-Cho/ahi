@@ -1,6 +1,6 @@
 # A Mockup is written as nested JSON
 
-Agents showed a proposed screen as ASCII art, because none of the Blocks could hold one: Mermaid draws boxes and arrows, and loses rows, indentation and where the buttons are. So there is a Block for it, the Mockup: a `mockup` fence with a nested JSON tree, which the app draws with its own UI components. This is an exception to ADR 0002, which refused a JSON component tree for what Markdown and Mermaid can already say. Diagrams and charts stay in Mermaid.
+Agents showed a proposed screen as ASCII art, because none of the Blocks could hold one: Mermaid draws boxes and arrows, and loses rows, indentation and where the buttons are. So there is a Block for it, the Mockup: a `mockup` fence with a nested JSON tree, which the app draws with its own UI components. This is an exception to ADR 0002, which refused a JSON component tree for what Markdown and Mermaid can already say. Diagrams and charts stay in Mermaid, except for what it cannot lay out (ADR 0010).
 
 An Agent makes mistakes in any syntax. An unknown type draws only its children, but JSON that cannot be parsed draws nothing. So when a turn ends with such a Mockup, the Server sends the error to the Agent as a prompt, once, and the conversation shows that in one line. If the next one fails as well, the window shows the source with a warning. The Server does not send it when the user cancelled the turn or has a prompt waiting. `ahi ask` refuses a Question with such a Mockup before the user sees it, which takes no turn.
 
