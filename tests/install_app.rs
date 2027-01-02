@@ -208,7 +208,8 @@ fn refuses_a_computer_that_no_release_is_for() {
 mod macos {
     use super::*;
 
-    const PROGRAM: &str = "Applications/ahi.app/Contents/MacOS/ahi";
+    const CONTENTS: &str = "Applications/ahi.app/Contents";
+    const LINK: &str = "home/.local/bin/ahi-cli";
 
     fn mac() -> Computer {
         let computer = Computer::new("echo Darwin");
@@ -216,11 +217,27 @@ mod macos {
         computer
     }
 
-    /// Releases an app whose program is `content`, bundled as CI does.
+    /// Releases an app whose two programs hold `content`, bundled as CI does.
     fn release(computer: &Computer, content: &str) {
         fs::create_dir_all(computer.path("target/release")).unwrap();
-        fs::write(computer.path("target/release/ahi"), content).unwrap();
+        for program in ["ahi-app", "ahi-cli"] {
+            let path = computer.path("target/release").join(program);
+            fs::write(path, format!("{program} {content}")).unwrap();
+        }
         bundle(computer);
+    }
+
+    /// What the installed app and the link to its command hold.
+    fn installed(computer: &Computer) -> [String; 2] {
+        [
+            computer.read(&format!("{CONTENTS}/MacOS/ahi-app")),
+            computer.read(LINK),
+        ]
+    }
+
+    fn assert_links_into_the_app(computer: &Computer) {
+        let cli = computer.path(CONTENTS).join("MacOS/ahi-cli");
+        assert_eq!(fs::read_link(computer.path(LINK)).unwrap(), cli);
     }
 
     fn bundle(computer: &Computer) {
@@ -235,23 +252,59 @@ mod macos {
         let computer = mac();
         release(&computer, "first");
         computer.assert_installs();
-        assert_eq!(computer.read(PROGRAM), "first");
+        assert_eq!(installed(&computer), ["ahi-app first", "ahi-cli first"]);
+        assert_links_into_the_app(&computer);
+        let plist = computer.read(&format!("{CONTENTS}/Info.plist"));
+        let executable = "<key>CFBundleExecutable</key><string>ahi-app</string>";
+        assert!(plist.contains(executable), "{plist}");
 
         release(&computer, "second");
         computer.assert_installs();
-        assert_eq!(computer.read(PROGRAM), "second");
+        computer.assert_installs();
+        assert_eq!(installed(&computer), ["ahi-app second", "ahi-cli second"]);
+        assert_links_into_the_app(&computer);
         let left = fs::read_dir(computer.path("Applications")).unwrap().count();
         assert_eq!(left, 1, "only the app may be left");
+    }
+
+    #[test]
+    fn makes_the_link_anew_over_what_is_there() {
+        let computer = mac();
+        fs::create_dir_all(computer.path("home/.local/bin")).unwrap();
+        std::os::unix::fs::symlink("/nowhere", computer.path(LINK)).unwrap();
+        release(&computer, "first");
+
+        computer.assert_installs();
+
+        assert_links_into_the_app(&computer);
+    }
+
+    /// The app is installed by then, and the update button would report a failure.
+    #[test]
+    fn a_link_that_cannot_be_made_is_only_warned_about() {
+        let computer = mac();
+        fs::write(computer.path("home/.local"), "in the way").unwrap();
+        release(&computer, "first");
+
+        let output = computer.install();
+
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("ahi-cli was not linked"), "{said}");
+        let program = format!("{CONTENTS}/MacOS/ahi-app");
+        assert_eq!(computer.read(&program), "ahi-app first");
     }
 
     /// However the user copies it, the Finder included.
     #[test]
     fn the_image_holds_the_app_as_it_was_signed_and_a_link_to_the_folder_for_it() {
         let computer = mac();
-        // A real program, whose signature is in its file.
+        // Real programs, whose signatures are in their files.
         let program = std::env::current_exe().unwrap();
         fs::create_dir_all(computer.path("target/release")).unwrap();
-        fs::copy(program, computer.path("target/release/ahi")).unwrap();
+        for name in ["ahi-app", "ahi-cli"] {
+            fs::copy(&program, computer.path("target/release").join(name)).unwrap();
+        }
         bundle(&computer);
         let volume = computer.path("volume");
         run(Command::new("hdiutil")
@@ -265,12 +318,16 @@ mod macos {
             .arg(volume.join("ahi.app"))
             .output();
 
+        let programs = volume.join("ahi.app/Contents/MacOS");
+        let both = programs.join("ahi-app").is_file() && programs.join("ahi-cli").is_file();
+
         run(Command::new("hdiutil")
             .args(["detach", "-quiet"])
             .arg(&volume));
         assert_eq!(folder.unwrap(), Path::new("/Applications"));
         let verified = verified.unwrap();
         assert!(verified.status.success(), "{verified:?}");
+        assert!(both, "the app holds both programs");
     }
 
     #[test]
@@ -282,6 +339,6 @@ mod macos {
 
         assert!(!computer.install().status.success());
 
-        assert_eq!(computer.read(PROGRAM), "first");
+        assert_eq!(installed(&computer), ["ahi-app first", "ahi-cli first"]);
     }
 }

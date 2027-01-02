@@ -29,6 +29,7 @@ put() { # put <mode> <file> <destination>
 install_macos() {
   local asset=ahi-macos-arm64.dmg
   local app=/Applications/ahi.app
+  local link=$HOME/.local/bin/ahi-cli
 
   [[ $(sysctl -in hw.optional.arm64 2>/dev/null) == 1 ]] || fail 'ahi needs a Mac with Apple silicon.'
   download "$asset"
@@ -39,6 +40,12 @@ install_macos() {
   rm -rf "$app"
   mv "$app.new" "$app"
   echo "Installed $app"
+  # For a terminal. A failure only warns: the app is installed, and the update button would say not.
+  if mkdir -p "${link%/*}" && ln -sfn "$app/Contents/MacOS/ahi-cli" "$link"; then
+    echo "Linked $link"
+  else
+    echo "ahi-cli was not linked to $link. It is in $app/Contents/MacOS." >&2
+  fi
 }
 
 install_linux() {
