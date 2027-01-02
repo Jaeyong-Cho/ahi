@@ -1086,7 +1086,8 @@ fn working_row(spun: u8, elapsed: Option<Duration>, cx: &App) -> Div {
     h_flex()
         .gap_2()
         .text_color(cx.theme().muted_foreground)
-        .child(Icon::new(IconName::Loader).small().rotate(angle))
+        // Its one gap shows the turn: eight equal spokes look the same after each eighth.
+        .child(Icon::new(IconName::LoaderCircle).small().rotate(angle))
         .child(tr("Working…", "작업 중…"))
         .children(elapsed.map(elapsed_text))
 }
