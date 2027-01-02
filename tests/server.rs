@@ -905,6 +905,45 @@ fn queued_prompts_of_a_killed_server_are_restored_held_and_can_be_sent_on() {
 }
 
 #[test]
+fn a_held_command_goes_out_alone_before_the_restarted_agent_lists_it() {
+    let scenario = r#"[{"load_session": []}, {"commands": [["compact", "Compact"]]}, {"when": ["long", [{"wait": 60000}]]}, "prompt"]"#;
+    // Sent on by the button, or by a new prompt behind the held ones.
+    for (held, new, turns) in [
+        (&["one", "/compact"][..], None, &["one", "/compact"][..]),
+        (&["/compact", "after"], None, &["/compact", "after"]),
+        (&["one"], Some("/compact"), &["one", "/compact"]),
+        (&["/compact"], Some("after"), &["/compact", "after"]),
+    ] {
+        let home = Home::new(scenario);
+        let mut window = home.window();
+        let id = window.open_session(&home);
+        window.prompt(id, "long");
+        for text in held {
+            window.prompt(id, text);
+        }
+        window.until(id, |s| queued(s).eq(held.iter().copied()));
+        home.stop();
+        let mut window = home.window();
+        let id = window.registry.latest().unwrap();
+
+        match new {
+            Some(text) => window.prompt(id, text),
+            None => window.client.send(Request::SendQueued { session: id }),
+        }
+
+        let last = reply(turns[turns.len() - 1], true);
+        window.until(id, |s| s.conversation.items().contains(&last) && done(s));
+        let sent: Vec<&Item> = window
+            .items(id)
+            .iter()
+            .filter(|item| matches!(item, Item::User(text) if text != "long"))
+            .collect();
+        let expected: Vec<Item> = turns.iter().map(|turn| user(turn)).collect();
+        assert_eq!(sent, expected.iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn held_prompts_stay_held_when_no_agent_can_take_them_and_the_user_is_told_why() {
     let home = Home::new(r#"[{"load_session": []}, {"await_file": "never"}]"#);
     let mut window = home.window();
