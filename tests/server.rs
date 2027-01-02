@@ -816,6 +816,116 @@ fn a_prompt_that_no_agent_can_take_comes_back_and_leaves_the_queue_held() {
 }
 
 #[test]
+fn held_prompts_go_out_at_once_when_sent_on() {
+    let home = Home::new(r#"[{"when": ["cancel", [{"wait": 60000}]]}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "cancel");
+    window.prompt(id, "two");
+    window.client.send(Request::Cancel { session: id });
+    window.until(id, |s| s.queue.held && done(s));
+
+    window.client.send(Request::SendQueued { session: id });
+    // A second press before the windows hear of the first sends nothing twice.
+    window.client.send(Request::SendQueued { session: id });
+
+    window.until(id, |s| {
+        s.conversation.items().contains(&reply("two", true)) && done(s)
+    });
+    window.settled(&home);
+    let items = window.items(id);
+    let turns = [
+        user("cancel"),
+        reply("cancelled", true),
+        user("two"),
+        reply("two", true),
+    ];
+    assert_eq!(items, turns);
+    assert_eq!(window.queued(id), [""; 0]);
+}
+
+#[test]
+fn queued_prompts_are_held_after_a_server_stop_and_keep_their_own_ids() {
+    let home =
+        Home::new(r#"[{"load_session": []}, {"when": ["long", [{"wait": 60000}]]}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "long");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    home.stop();
+
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+
+    // One queued now, here in another Session, has an id of its own.
+    let other = window.open_session(&home);
+    window.prompt(other, "long");
+    window.prompt(other, "three");
+    window.until(other, |s| queued(s).eq(["three"]));
+    let first_id = |id| window.session(id).queue.prompts[0].id;
+    assert_ne!(first_id(other), first_id(id));
+}
+
+#[test]
+fn queued_prompts_of_a_killed_server_are_restored_held_and_can_be_sent_on() {
+    let home = Home::new(r#"[{"load_session": []}, {"wait": 60000}]"#);
+    let mut server = home.command(&["server"]).spawn().unwrap();
+    // So that the window attaches to this one and starts none.
+    while !home.directory().join(client::SOCKET).exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    // Longer than a change waits to be saved.
+    std::thread::sleep(Duration::from_secs(1));
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    home.play(r#"[{"load_session": []}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+
+    // The Agent is started again for it.
+    window.client.send(Request::SendQueued { session: id });
+
+    window.until(id, |s| {
+        s.conversation.items().contains(&reply("two", true)) && done(s)
+    });
+    assert_eq!(window.queued(id), [""; 0]);
+    home.stop();
+    assert_eq!(home.window().queued(id), [""; 0]);
+}
+
+#[test]
+fn held_prompts_stay_held_when_no_agent_can_take_them_and_the_user_is_told_why() {
+    let home = Home::new(r#"[{"load_session": []}, {"await_file": "never"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+
+    window.client.send(Request::SendQueued { session: id });
+
+    while !matches!(window.next(), Change::Problem(why) if why.contains("Fake")) {}
+    window.settled(&home);
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+}
+
+#[test]
 fn a_queued_prompt_is_deleted_or_returns_to_the_window_that_edits_it() {
     let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
     let mut window = home.window();

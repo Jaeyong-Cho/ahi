@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{Item, Status, TurnEnd};
+use crate::queue::Queue;
 use crate::registry::SpaceId;
 
 const SPACES: &str = "spaces.json";
@@ -80,6 +81,9 @@ pub struct Record {
     /// Whether the user ever prompted it, which keeps a Child open.
     #[serde(default)]
     pub prompted: bool,
+    /// The Queued Prompts. Restored, they are held.
+    #[serde(default)]
+    pub queue: Queue,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,
