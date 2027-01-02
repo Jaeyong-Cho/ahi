@@ -712,13 +712,7 @@ impl SessionView {
 
     /// The Tool Group of `items`, which are all tool calls.
     fn tool_group(&self, items: &[Item], cx: &Context<Self>) -> AnyElement {
-        let calls: Vec<&ToolCall> = items
-            .iter()
-            .filter_map(|item| match item {
-                Item::ToolCall(call) => Some(call),
-                _ => None,
-            })
-            .collect();
+        let calls: Vec<&ToolCall> = tool_group::calls(items).collect();
         let id = calls[0].id.clone();
         // A call that the user opened stays in view, until they fold the group.
         let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {

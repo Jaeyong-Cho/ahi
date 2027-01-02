@@ -38,16 +38,19 @@ pub struct Summary {
     pub stopped: Option<String>,
 }
 
+/// The Tool Calls among the items.
+pub fn calls(items: &[Item]) -> impl DoubleEndedIterator<Item = &ToolCall> {
+    items.iter().filter_map(|item| match item {
+        Item::ToolCall(call) => Some(call),
+        _ => None,
+    })
+}
+
 /// Sums up the items of a [`Row::Group`].
 pub fn summary(group: &[Item]) -> Summary {
     use ToolKind::*;
 
-    let calls = || {
-        group.iter().filter_map(|item| match item {
-            Item::ToolCall(call) => Some(call),
-            _ => None,
-        })
-    };
+    let calls = || calls(group);
     let count = |kinds: &[ToolKind]| calls().filter(|call| kinds.contains(&call.kind)).count();
     let ended = |status| calls().filter(|call| call.status == status).count();
     // In the order that the line names them. An edit is never in a group.
