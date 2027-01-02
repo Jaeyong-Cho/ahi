@@ -12,7 +12,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
+    AvailableCommand, BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
     ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, ImageContent,
     InitializeRequest, ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta,
     NewSessionRequest, PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
@@ -45,7 +45,7 @@ use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::search_path;
 use crate::store::{AcpSession, ModelDefaults};
-use crate::{cli, mcp};
+use crate::{cli, kiro, mcp};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -138,6 +138,41 @@ fn claude_settings(directory: &Path) -> Vec<PathBuf> {
             Path::new(managed).join("managed-settings.json"),
         ])
         .collect()
+}
+
+/// The `_meta` that has Kiro start the session with the agent of ahi.
+fn kiro_meta() -> Meta {
+    let mode = serde_json::json!({"modeId": kiro::AGENT});
+    Meta::from_iter([("kiro".into(), mode)])
+}
+
+/// The id of the setting of Kiro that says which custom agent runs.
+const MODE: &str = "mode";
+
+/// Why Kiro does not run the agent of `file` as `options` have it.
+fn kiro_refusal(file: &Path, directory: &Path, options: &[SessionConfigOption]) -> Option<String> {
+    let setting = options.iter().find(|o| &*o.id.0 == MODE);
+    let (current, offered) = match setting.map(|o| &o.kind) {
+        Some(SessionConfigKind::Select(select)) => (
+            select.current_value.to_string(),
+            select_values(select.options.clone()),
+        ),
+        _ => (String::new(), Vec::new()),
+    };
+    let agent = offered.iter().find(|v| &*v.value.0 == kiro::AGENT);
+    let origin = agent.map(|agent| {
+        let meta = agent.meta.as_ref();
+        meta.and_then(|meta| meta.get("kiro")?["resource"]["source"]["origin"].as_str())
+            .unwrap_or_default()
+    });
+    kiro::refusal(file, directory, &current, origin)
+}
+
+/// Whether `command` runs the agent of ahi, which the session runs already.
+fn runs_agent_of_ahi(command: &AvailableCommand) -> bool {
+    let kind = command.meta.as_ref();
+    command.name == kiro::AGENT
+        && kind.and_then(|meta| meta.get("kiro")?["type"].as_str()) == Some("custom-agent")
 }
 
 /// A message of Claude's SDK, which `claude-agent-acp` passes on for a client that asks.
@@ -1212,6 +1247,8 @@ async fn run(
         let _ = active.set(SessionId::new(id.clone()));
     }
     let offered = Offered::new(events.clone());
+    // Whether the Agent is Kiro, which it says in its answer to `initialize`.
+    let of_kiro = Arc::new(AtomicBool::new(false));
     Client
         .v1()
         .name("ahi")
@@ -1233,6 +1270,7 @@ async fn run(
                 let active = active.clone();
                 let offered = offered.clone();
                 let background = background.clone();
+                let of_kiro = of_kiro.clone();
                 async move |notification: SessionNotification, _| {
                     if active
                         .get()
@@ -1311,6 +1349,9 @@ async fn run(
                             let mut commands: Vec<Command> = update
                                 .available_commands
                                 .into_iter()
+                                .filter(|command| {
+                                    !(of_kiro.load(Ordering::Relaxed) && runs_agent_of_ahi(command))
+                                })
                                 .map(|command| Command {
                                     name: command.name,
                                     description: command.description,
@@ -1400,6 +1441,11 @@ async fn run(
                 )
                 .block_task()
                 .await?;
+            let kiro_here = initialized
+                .agent_capabilities
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key("kiro"));
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
             let _ = events.try_send(Event::TakesImages(takes_images));
             let loads = initialized.agent_capabilities.load_session;
@@ -1412,12 +1458,20 @@ async fn run(
             let system_prompt = (session_capabilities.system_prompt.is_some()
                 && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
+            of_kiro.store(kiro_here, Ordering::Relaxed);
+            // The file of the agent that Kiro is to run, which takes the place of the MCP server.
+            let agent_file = match kiro_here.then(kiro::write_agent).transpose() {
+                Ok(file) => file,
+                Err(why) => return Err(unfit(session_loads, why)),
+            };
+            let servers = if kiro_here { Vec::new() } else { servers };
             let meta = claude_code_meta(name, &directory);
             background.lock().codex = name == Some(CODEX);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
-            let (session, wanted, choices, role) = match startup {
+            let (session, options, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {
-                    let request = NewSessionRequest::new(directory)
+                    let meta = if kiro_here { Some(kiro_meta()) } else { meta };
+                    let request = NewSessionRequest::new(directory.clone())
                         .mcp_servers(servers)
                         .system_prompt(system_prompt)
                         .meta(meta);
@@ -1428,7 +1482,8 @@ async fn run(
                         }
                     })
                     .await?;
-                    (result.session_id, wanted, choices, None)
+                    let options = result.config_options.unwrap_or_default();
+                    (result.session_id, options, wanted, choices, None)
                 }
                 Startup::Resume {
                     session: id,
@@ -1441,24 +1496,42 @@ async fn run(
                     replaying.store(!recall, Ordering::Relaxed);
                     recalling.store(recall, Ordering::Relaxed);
                     let id = SessionId::new(id);
-                    let request = LoadSessionRequest::new(id.clone(), directory)
+                    let request = LoadSessionRequest::new(id.clone(), directory.clone())
                         .mcp_servers(servers)
                         .system_prompt(system_prompt)
                         .meta(meta);
-                    let offered = offered.clone();
-                    in_order(&connection, request, move |response| {
+                    let told = offered.clone();
+                    let loaded = in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
-                            offered.set(options.clone());
+                            told.set(options.clone());
                         }
                     })
                     .await?;
+                    let mut options = loaded.config_options.unwrap_or_default();
                     replaying.store(false, Ordering::Relaxed);
                     if recalling.swap(false, Ordering::Relaxed) {
                         let _ = events.try_send(Event::Loaded);
                     }
-                    (id, wanted, Choices::default(), role)
+                    // A session has the mode that it had last, which may not be that of ahi.
+                    if kiro_here {
+                        let value = SessionConfigOptionValue::value_id(kiro::AGENT);
+                        let request = SetSessionConfigOptionRequest::new(id.clone(), MODE, value);
+                        let told = offered.clone();
+                        let set = in_order(&connection, request, move |response| {
+                            told.set(response.config_options.clone());
+                        })
+                        .await?;
+                        options = set.config_options;
+                    }
+                    (id, options, wanted, Choices::default(), role)
                 }
             };
+            // Before any prompt, and before the model settings, which the mode can change.
+            if let Some(file) = &agent_file
+                && let Some(why) = kiro_refusal(file, &directory, &options)
+            {
+                return Err(unfit(session_loads, why));
+            }
             // With a Role, what the Agent says it holds need not be what runs.
             let has_role = role.is_some() || choices.role.is_some();
             let _ = active.set(session.clone());
@@ -1740,6 +1813,13 @@ fn mcp_servers(id: &str) -> Vec<McpServer> {
             )
         })
         .collect()
+}
+
+/// Why a session of Kiro cannot go on as it is. The Agent is installed, and the next prompt starts
+/// one anew, which is what it would not be after [`Need::Setup`] or with `session_loads` unset.
+fn unfit(session_loads: &mut Option<bool>, why: String) -> Error {
+    *session_loads = Some(true);
+    Error::internal_error().data(why)
 }
 
 fn need(error: &Error) -> Option<Need> {
