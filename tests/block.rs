@@ -577,6 +577,22 @@ fn a_state_diagram_has_its_states_and_transitions_in_place() {
 }
 
 #[test]
+fn a_self_transition_starts_and_ends_on_its_state() {
+    for source in [
+        "stateDiagram-v2\n  Draft --> Draft : edit\n  Draft --> c",
+        "stateDiagram-v2\n  direction LR\n  Draft --> Draft : edit\n  Draft --> c",
+        "stateDiagram-v2\n  direction LR\n  state Draft {\n    a --> b\n  }\n  Draft --> Draft",
+    ] {
+        let scene = scene(source);
+        let points = &edge(&scene, "Draft", "Draft").points;
+        let draft = node(&scene, "Draft");
+        for point in [points[0], points[points.len() - 1]] {
+            assert!(on_border(draft, point), "{points:?} {:?}", draft.bounds);
+        }
+    }
+}
+
+#[test]
 fn composite_states_hold_their_states_under_their_titles() {
     let scene =
         scene("stateDiagram-v2\n  state Outer {\n    state Inner {\n      a --> b\n    }\n  }");
@@ -598,6 +614,31 @@ fn composite_states_hold_their_states_under_their_titles() {
     // The outer box first, so that it covers nothing.
     let ids: Vec<_> = scene.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids[..2], ["Outer", "Inner"], "{ids:?}");
+}
+
+#[test]
+fn an_empty_composite_state_is_an_ordinary_state() {
+    for (body, name) in [
+        ("state C { }", "C"),
+        ("state C {\n  }", "C"),
+        ("state C {\n    %% later\n  }", "C"),
+        ("state \"Long { } name\" as C { }", "Long { } name"),
+        ("state Outer {\n    state C {\n    }\n  }", "C"),
+    ] {
+        let scene = scene(&format!(
+            "stateDiagram-v2\n  {body}\n  [*] --> C\n  C --> D : {{ }}"
+        ));
+        let c = node(&scene, "C");
+        assert!(c.bounds.height > 24.0, "{body}: {:?}", c.bounds);
+        let into = edge(&scene, "C", "D").points[0];
+        assert!(on_border(c, into), "{body}: {into:?} {:?}", c.bounds);
+        let texts = texts(&scene);
+        assert!(texts.contains(&name) && texts.contains(&"{ }"), "{texts:?}");
+    }
+    // A note keeps its braces.
+    let scene =
+        scene("stateDiagram-v2\n  a --> b\n  note right of a\n    state x {\n    }\n  end note");
+    assert!(texts(&scene).contains(&"state x {"), "{:?}", texts(&scene));
 }
 
 #[test]

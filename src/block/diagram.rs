@@ -7,6 +7,7 @@ mod sequence;
 mod state;
 mod xychart;
 
+use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
@@ -31,6 +32,18 @@ pub struct Rect {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+impl Rect {
+    fn middle(self) -> Point {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// How far along a ray from its middle, in lengths of `ray`, it ends.
+    fn reach(self, ray: Point) -> f64 {
+        let (w, h) = (self.width / 2.0, self.height / 2.0);
+        reach(ray, &[[-w, -h], [w, -h], [w, h], [-w, h]])
+    }
 }
 
 /// A node of a flowchart or a state diagram, or a participant of a sequence diagram.
@@ -151,10 +164,18 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     });
     // The layout holds coordinates only. Labels, values and arrow styles are in the semantic
     // model.
-    let model = SemanticParser::new()
-        .parse_diagram_sync(source)
-        .map_err(|error| error.to_string())?
-        .model;
+    let parse = |source: &str| {
+        SemanticParser::new()
+            .parse_diagram_sync(source)
+            .map(|parsed| parsed.model)
+            .map_err(|error| error.to_string())
+    };
+    let mut model = parse(source)?;
+    let mut source = Cow::Borrowed(source);
+    if let SemanticDiagramModel::State(_) = model {
+        source = Cow::Owned(state::without_empty_bodies(&source));
+        model = parse(&source)?;
+    }
     let empty = match &model {
         SemanticDiagramModel::Flowchart(model) => {
             model.nodes.is_empty() && model.subgraphs.is_empty()
@@ -171,7 +192,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     let output = Renderer::new()
         .with_presentation_engine(MermaidEngine::new().with_site_config(site))
         .render(RenderRequest::layout_json(
-            source,
+            &source,
             OperationControl::new(),
             SvgRequest::default().with_environment(environment),
         ))
@@ -570,6 +591,33 @@ fn through(points: &[Point]) -> Vec<Command> {
             _ => Command::Line(point),
         })
         .collect()
+}
+
+/// The point of a node's border on the way from its `middle` to `toward`. `reach` says how far
+/// along that way the border is.
+fn border_toward(middle: Point, toward: Point, reach: impl FnOnce(Point) -> f64) -> Point {
+    let (dx, dy) = (toward.0 - middle.0, toward.1 - middle.1);
+    let reach = reach((dx, dy));
+    if reach.is_finite() {
+        (middle.0 + dx * reach, middle.1 + dy * reach)
+    } else {
+        toward
+    }
+}
+
+/// How far along a ray from the origin, in lengths of `ray`, it leaves the polygon of `corners`.
+fn reach((dx, dy): Point, corners: &[[f64; 2]]) -> f64 {
+    let sides = corners.iter().zip(corners.iter().cycle().skip(1));
+    sides
+        .filter_map(|([ax, ay], [bx, by])| {
+            let (ex, ey) = (bx - ax, by - ay);
+            let cross = dx * ey - dy * ex;
+            let along_ray = (ax * ey - ay * ex) / cross;
+            let along_side = (ax * dy - ay * dx) / cross;
+            (cross != 0.0 && along_ray >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&along_side))
+                .then_some(along_ray)
+        })
+        .fold(f64::NAN, f64::max)
 }
 
 /// The layout's points are control points of mermaid's curve: smooth through their midpoints.

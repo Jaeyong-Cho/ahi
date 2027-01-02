@@ -5,7 +5,8 @@ use serde::Deserialize;
 
 use super::paint::{Paint, Role};
 use super::{
-    Color, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy, smooth, stroke,
+    Color, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy, border_toward,
+    smooth, stroke,
 };
 
 #[derive(Deserialize)]
@@ -37,6 +38,49 @@ struct Cluster {
     around: Placed,
     title: String,
     title_label: Placed,
+}
+
+/// merman lays out a composite state with nothing in it 1px high. `source` with such bodies gone
+/// makes it an ordinary state, under the same description.
+pub(super) fn without_empty_bodies(source: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = source;
+    let mut in_note = false;
+    while !rest.is_empty() {
+        let end = rest.find('\n').map_or(rest.len(), |at| at + 1);
+        let line = rest[..end].trim();
+        if in_note {
+            in_note = !line.eq_ignore_ascii_case("end note");
+        } else if line.starts_with("note ") {
+            // Without a text on its line, the note goes on until `end note`.
+            in_note = !line.replace(":::", "").contains([':', '"']);
+        } else if line.starts_with("state ") {
+            let mut quoted = false;
+            let brace = rest[..end].find(|c| {
+                quoted ^= c == '"';
+                c == '{' && !quoted
+            });
+            if let Some(brace) = brace
+                && let Some(after) = after_empty_body(&rest[brace + 1..])
+            {
+                kept.push_str(rest[..brace].trim_end());
+                rest = after;
+                continue;
+            }
+        }
+        kept.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    kept
+}
+
+/// What follows the closing brace, if only comments and a direction come before it.
+fn after_empty_body(body: &str) -> Option<&str> {
+    let mut body = body.trim_start();
+    while body.starts_with("%%") || body.starts_with("direction ") {
+        body = body.split_once('\n')?.1.trim_start();
+    }
+    body.strip_prefix('}')
 }
 
 pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &StateDiagramModel) {
@@ -90,7 +134,18 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &StateDiagramModel
         let Some(edge) = model.edges.iter().find(|e| e.id == laid.id) else {
             continue;
         };
-        let points: Vec<Point> = laid.points.iter().map(|p| (p.x, p.y)).collect();
+        let mut points: Vec<Point> = laid.points.iter().map(|p| (p.x, p.y)).collect();
+        // The layout can leave a loop beside its state. Bring its ends onto the border.
+        if edge.start == edge.end
+            && points.len() > 1
+            && let Some(state) = layout.nodes.iter().find(|n| n.id == edge.start)
+        {
+            let bounds = state.around.around_middle();
+            let last = points.len() - 1;
+            for (end, next) in [(0, 1), (last, last - 1)] {
+                points[end] = border_toward(bounds.middle(), points[next], |ray| bounds.reach(ray));
+            }
+        }
         draft.scene.edges.push(Edge {
             from: edge.start.clone(),
             to: edge.end.clone(),
