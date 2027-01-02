@@ -5,8 +5,8 @@ use serde::Deserialize;
 
 use super::paint::{Paint, Role};
 use super::{
-    Color, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy, border_toward,
-    smooth, stroke,
+    Color, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, TEXT, Xy,
+    border_toward, smooth, stroke,
 };
 
 #[derive(Deserialize)]
@@ -183,7 +183,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &StateDiagramModel
 
     // Over the nodes, as mermaid has them.
     for (at, text) in labels {
-        draft.edge_label(at, text);
+        draft.edge_label(at, text, TEXT);
     }
 }
 

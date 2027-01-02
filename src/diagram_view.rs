@@ -305,11 +305,25 @@ fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Ap
                 color,
                 align,
             } => {
-                let size = length(*size);
                 let run = run(text.len(), font(family.clone()), themed(*color, cx));
-                let line = window
-                    .text_system()
-                    .shape_line(text.clone().into(), size, &[run], None);
+                let shape = |size| {
+                    let runs = std::slice::from_ref(&run);
+                    window
+                        .text_system()
+                        .shape_line(text.clone().into(), size, runs, None)
+                };
+                // The layout measured at the size of the Scene, and the system font is relatively
+                // wider at small sizes: each shrink falls a little short, so it is repeated.
+                let most = shape(px(*size as f32)).width * scale as f32;
+                let mut size = length(*size);
+                let mut line = shape(size);
+                for _ in 0..3 {
+                    if line.width <= most {
+                        break;
+                    }
+                    size = size * (most / line.width);
+                    line = shape(size);
+                }
                 let line_height = size * 1.5;
                 let mut origin = place(*at);
                 origin.y -= line_height / 2.;
