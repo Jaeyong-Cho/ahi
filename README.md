@@ -211,6 +211,13 @@ choice in `config.toml`:
 language = "ko" # or "en"
 ```
 
+The same file keeps how much of the Thoughts of an Agent you see, which you choose in the status
+line:
+
+```toml
+thoughts = "line" # or "hidden" or "full"
+```
+
 ## Build from source
 
 Install [Rust](https://rustup.rs), which then fetches the version that
