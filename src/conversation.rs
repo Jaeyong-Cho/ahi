@@ -11,6 +11,7 @@ use crate::block::unreadable_mockups;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 use crate::language::tr;
+use crate::prompt::Prompt;
 use crate::question::{Answer, Question};
 
 /// How every prompt starts that ahi itself writes to have a Mockup corrected. By it a replayed
@@ -23,7 +24,7 @@ const CORRECTION: &str = "[ahi mockup correction]";
 #[serde(rename_all = "snake_case")]
 pub enum Item {
     /// What the user sent.
-    User(String),
+    User(Prompt),
     /// What ahi sent to have the Agent correct a Mockup that cannot be read.
     Correction(String),
     /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
@@ -455,16 +456,13 @@ impl Conversation {
                 self.turn_started = None;
                 self.loading = true;
             }
-            Event::Recalled(text) if text.starts_with(CORRECTION) => {
-                self.push(Item::Correction(text));
+            Event::Recalled(part) if part.text.starts_with(CORRECTION) => {
+                self.push(Item::Correction(part.text));
             }
-            Event::Recalled(text) => match self.items.last_mut() {
+            Event::Recalled(part) => match self.items.last_mut() {
                 // The blocks of one message.
-                Some(Item::User(sent)) => {
-                    sent.push('\n');
-                    sent.push_str(&text);
-                }
-                _ => self.push(Item::User(text)),
+                Some(Item::User(sent)) => sent.join(part, "\n"),
+                _ => self.push(Item::User(part)),
             },
             // What waits for the Agent that read it still does.
             Event::Loaded => {
@@ -472,7 +470,7 @@ impl Conversation {
                 self.close();
                 self.applying = applying;
             }
-            Event::Prompted(text) => self.start_turn(Item::User(text)),
+            Event::Prompted(prompt) => self.start_turn(Item::User(prompt)),
             Event::Corrected(text) => self.start_turn(Item::Correction(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),

@@ -38,6 +38,7 @@ use crate::conversation::{
 };
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
+use crate::prompt::Prompt;
 use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::search_path;
@@ -266,7 +267,7 @@ pub enum Event {
     /// The Agent has the session, new or loaded.
     Started(AcpSession),
     /// A prompt of the user is on its way.
-    Prompted(String),
+    Prompted(Prompt),
     /// A prompt that has the Agent correct a Mockup is on its way. From the Server.
     Corrected(String),
     ReplyChunk(String),
@@ -339,7 +340,7 @@ pub enum Event {
     /// The history of a session that ahi has not read is about to be replayed. From the Server.
     Loading,
     /// What the user sent, as a replayed history has it.
-    Recalled(String),
+    Recalled(Prompt),
     /// The history is all there.
     Loaded,
 }
@@ -1254,7 +1255,7 @@ async fn run(
                             if recalling.load(Ordering::Relaxed) =>
                         {
                             match chunk.content {
-                                ContentBlock::Text(text) => Some(Event::Recalled(text.text)),
+                                ContentBlock::Text(text) => Some(Event::Recalled(text.text.into())),
                                 _ => None,
                             }
                         }

@@ -13,6 +13,7 @@ pub mod machines;
 pub mod mcp;
 pub mod model_command;
 pub mod picks;
+pub mod prompt;
 pub mod protocol;
 pub mod question;
 pub mod queue;

@@ -6,6 +6,7 @@
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
 //!   they are the index and a damaged one costs only its Session.
 //! - `sessions/<key>/transcript.jsonl`: its items, one on a line.
+//! - `sessions/<key>/images/<file>`: the images of its prompts, which its items and queue name.
 //!
 //! A file is written beside itself and then renamed over itself, so that it is whole whenever the
 //! app dies.
@@ -14,11 +15,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{Item, Status, TurnEnd};
+use crate::prompt::{Image, ImageKind};
 use crate::registry::SpaceId;
 
 const SPACES: &str = "spaces.json";
@@ -26,6 +30,7 @@ const LAYOUT: &str = "layout.json";
 const AGENT_DEFAULTS: &str = "agent-model-defaults.json";
 const RECORD: &str = "session.json";
 const TRANSCRIPT: &str = "transcript.jsonl";
+const IMAGES: &str = "images";
 
 pub(crate) type ModelDefaults = Vec<(String, String)>;
 pub(crate) type AgentDefaults = BTreeMap<String, ModelDefaults>;
@@ -238,6 +243,39 @@ impl Store {
         // The record last: a Session is there once it has one.
         write(&directory.join(TRANSCRIPT), &transcript)?;
         write(&directory.join(RECORD), &serde_json::to_vec(record)?)
+    }
+
+    /// Writes an image of a prompt of the Session, under a name of its own.
+    pub fn save_image(&self, key: &str, mime: ImageKind, data: &[u8]) -> io::Result<Image> {
+        static SAVED: AtomicU64 = AtomicU64::new(0);
+        // The time tells the files of this process from those of the ones before it.
+        let time = SystemTime::now().duration_since(UNIX_EPOCH);
+        let time = time.unwrap_or_default().as_nanos();
+        let number = SAVED.fetch_add(1, Ordering::Relaxed);
+        let file = format!("{time:x}-{number}.{}", mime.extension());
+        write(&self.image(key, &file)?, data)?;
+        Ok(Image { file, mime })
+    }
+
+    pub fn read_image(&self, key: &str, file: &str) -> io::Result<Vec<u8>> {
+        fs::read(self.image(key, file)?)
+    }
+
+    pub fn remove_image(&self, key: &str, file: &str) {
+        if let Ok(path) = self.image(key, file) {
+            // One that is left behind costs only its space.
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Where the image `file` of the Session is. `file` is what a window or a record says, so it
+    /// is refused unless it is a bare name.
+    fn image(&self, key: &str, file: &str) -> io::Result<PathBuf> {
+        if Path::new(file).file_name() != Some(file.as_ref()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let session = self.directory.join("sessions").join(key);
+        Ok(session.join(IMAGES).join(file))
     }
 }
 

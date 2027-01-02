@@ -1811,7 +1811,7 @@ impl Server {
             return false;
         };
         connection.prompt(text.to_owned());
-        self.record(id, Event::Prompted(text.to_owned()));
+        self.record(id, Event::Prompted(text.into()));
         true
     }
 

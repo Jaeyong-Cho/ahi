@@ -220,7 +220,7 @@ impl Session {
                 .items()
                 .iter()
                 .find_map(|item| match item {
-                    Item::User(text) => text.trim().lines().next().map(str::trim_end),
+                    Item::User(prompt) => prompt.headline(),
                     _ => None,
                 })
         })

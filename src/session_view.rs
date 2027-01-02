@@ -893,14 +893,14 @@ impl SessionView {
                 question,
                 outcome,
             } => self.question(index, *id, question, outcome.as_ref(), cx),
-            Item::User(text) => div()
+            Item::User(prompt) => div()
                 .self_end()
                 .max_w_4_5()
                 .px_3()
                 .py_2()
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().muted)
-                .child(text.clone())
+                .child(prompt.text.clone())
                 .into_any_element(),
             Item::Correction(_) => div()
                 .text_sm()
