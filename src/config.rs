@@ -170,8 +170,8 @@ pub struct Config {
     pub sidebar_width: f32,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
-    /// Claude Code, Codex and Kiro when the file lists none. Empty only when it is there and cannot be
-    /// read, or lists none that can be.
+    /// Claude Code, Codex and Kiro when the file lists none. Empty only when it is there and cannot
+    /// be read, or lists none that can be.
     pub agents: Vec<Agent>,
     /// What in the file could not be read, for the user to fix.
     pub problems: Vec<String>,

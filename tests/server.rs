@@ -7297,7 +7297,7 @@ fn an_agent_file_that_ahi_wrote_is_brought_up_to_date() {
     let id = window.open_session(&home);
     turn(&mut window, id, "one");
     let written = std::fs::read_to_string(&file).unwrap();
-    let older = format!("{}older\n", written);
+    let older = format!("{written}older\n");
     std::fs::write(&file, older).unwrap();
 
     let second = window.open_session(&home);
