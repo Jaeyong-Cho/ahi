@@ -1311,14 +1311,8 @@ impl Render for SessionView {
         let working = session.status() == Status::Working;
         let elapsed = session.conversation.turn_elapsed();
         let level = cx.global::<Thoughts>().0;
-        let thought = match session.conversation.items().last() {
-            Some(Item::Thought { text, ended: false })
-                if working && level == ThoughtLevel::Line =>
-            {
-                Some(thought_line(text, false))
-            }
-            _ => None,
-        };
+        let thought = tool_group::working_thought(session.conversation.items(), working, level)
+            .map(|text| thought_line(text, false));
         if std::mem::replace(&mut self.loads, session.conversation.loads())
             != session.conversation.loads()
         {

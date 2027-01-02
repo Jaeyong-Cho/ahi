@@ -1,7 +1,7 @@
 use ahi::conversation::ThoughtLevel::{Full, Hidden, Line};
 use ahi::conversation::{Item, ToolCall, ToolContent, ToolKind, ToolStatus};
 use ahi::language::Language;
-use ahi::tool_group::{Row, Summary, row_of, rows, summary};
+use ahi::tool_group::{Row, Summary, row_of, rows, summary, working_thought};
 
 fn call(kind: ToolKind) -> Item {
     titled(kind, ToolStatus::Completed, "title")
@@ -128,6 +128,11 @@ fn a_running_thought_has_no_row_only_where_the_working_row_shows_it() {
     assert_eq!(rows(&items, true, Line), [Row::Group(0..2)]);
     assert_eq!(rows(&items, false, Line), [Row::Group(0..2), Row::Item(2)]);
     assert_eq!(row_of(&rows(&items, true, Line), 2), None);
+    assert_eq!(working_thought(&items, true, Line), Some("text"));
+    for (working, level) in [(false, Line), (true, Full), (true, Hidden)] {
+        assert_eq!(working_thought(&items, working, level), None);
+    }
+    assert_eq!(working_thought(&[thought(true)], true, Line), None);
     // An ended one has its row in a turn too.
     assert_eq!(rows(&[thought(true)], true, Line), [Row::Item(0)]);
 }
