@@ -186,7 +186,7 @@ fn laid_out(source: &str, measure: Measure) -> Result<Scene, String> {
             .map_err(|error| match error {
                 // A kind that ahi does not draw, so that its Agent can choose one that it does.
                 merman::Error::UnsupportedDiagram { .. } | merman::Error::DetectType(_) => {
-                    format!("{error}; {DRAWN}")
+                    format!("{error}; {}", drawn())
                 }
                 _ => error.to_string(),
             })
@@ -251,15 +251,22 @@ fn laid_out(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::XyChartDiagram(layout), SemanticDiagramModel::XyChart(model)) => {
             xychart::draw(&mut draft, layout, model)
         }
-        _ => return Err(DRAWN.into()),
+        _ => return Err(drawn().into()),
     }
     Ok(draft.finish())
 }
 
 const TEXT: f64 = 16.0;
-const DRAWN: &str = "only flowcharts, sequence diagrams, state diagrams, ER diagrams, pie charts and XY charts are \
-     drawn";
 const LINE_HEIGHT: f64 = TEXT * 1.5;
+
+/// The kinds that ahi draws, for who wrote another one.
+fn drawn() -> &'static str {
+    tr(
+        "only flowcharts, sequence diagrams, state diagrams, ER diagrams, pie charts and XY charts \
+         are drawn",
+        "flowchart, sequence diagram, state diagram, ER diagram, pie chart, XY chart만 그립니다",
+    )
+}
 
 #[derive(Deserialize)]
 struct Output {
