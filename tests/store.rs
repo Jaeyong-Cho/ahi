@@ -69,7 +69,7 @@ fn spaces_sessions_and_conversations_are_there_after_a_restart() {
     let (dir, space, empty) = temp();
     let agent = fake(
         dir.path(),
-        r#"[{"reply": "Hello"}, {"tool": {"toolCallId": "1", "title": "Edit", "kind": "edit",
+        r#"[{"thought": "Hm"}, {"reply": "Hello"}, {"tool": {"toolCallId": "1", "title": "Edit", "kind": "edit",
             "content": [{"type": "diff", "path": "/a.rs", "oldText": "a", "newText": "b"}]}}]"#,
     );
     let store = dir.path().join("store");
@@ -105,6 +105,7 @@ fn spaces_sessions_and_conversations_are_there_after_a_restart() {
         &items(&registry)[..],
         [
             Item::User(_),
+            Item::Thought { ended: true, .. },
             Item::Reply { ended: true, .. },
             Item::ToolCall(_)
         ]

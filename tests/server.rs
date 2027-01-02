@@ -4204,14 +4204,24 @@ fn a_conversation_made_outside_is_opened_with_its_history() {
     let mut window = home.window();
     let current = window.open_session(&home);
     home.play(
-        r#"[{"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}, {"said": "Thanks"}]},
+        r#"[{"load_session": [{"said": "Fix it"}, {"thought": "Where?"}, {"reply": "Fixed."},
+            {"said": "Thanks"}]},
             {"when": ["session", ["session"]]}]"#,
     );
 
     let resumed = resume_in_place(&mut window, current, "outside-1");
     window.until(resumed, |s| s.conversation.status() == Status::Idle);
 
-    let history = [user("Fix it"), reply("Fixed.", true), user("Thanks")];
+    let thought = Item::Thought {
+        text: "Where?".into(),
+        ended: true,
+    };
+    let history = [
+        user("Fix it"),
+        thought,
+        reply("Fixed.", true),
+        user("Thanks"),
+    ];
     assert_eq!(window.items(resumed), history);
     assert!(window.registry.session(current).is_none());
     assert_eq!(replied(&turn(&mut window, resumed, "session")), "outside-1");
@@ -4219,8 +4229,8 @@ fn a_conversation_made_outside_is_opened_with_its_history() {
     home.stop();
     let window = home.window();
     let resumed = window.registry.latest().unwrap();
-    assert_eq!(window.items(resumed).len(), 5);
-    assert_eq!(window.items(resumed)[..3], history);
+    assert_eq!(window.items(resumed).len(), 6);
+    assert_eq!(window.items(resumed)[..4], history);
 }
 
 #[test]

@@ -215,6 +215,7 @@ pub enum Event {
     /// A prompt that has the Agent correct a Mockup is on its way. From the Server.
     Corrected(String),
     ReplyChunk(String),
+    ThoughtChunk(String),
     ToolCalled(ToolCall),
     ToolCallUpdated(ToolCallUpdate),
     /// The commands the Agent has now, in place of any it had.
@@ -1236,6 +1237,10 @@ async fn run(
                         }
                         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
                             ContentBlock::Text(text) => Some(Event::ReplyChunk(text.text)),
+                            _ => None,
+                        },
+                        SessionUpdate::AgentThoughtChunk(chunk) => match chunk.content {
+                            ContentBlock::Text(text) => Some(Event::ThoughtChunk(text.text)),
                             _ => None,
                         },
                         SessionUpdate::AvailableCommandsUpdate(update) => {

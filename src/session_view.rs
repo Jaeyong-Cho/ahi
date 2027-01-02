@@ -793,6 +793,7 @@ impl SessionView {
                 .style(reply_style())
                 .markdown_extensions(self.blocks(index, *ended))
                 .into_any_element(),
+            Item::Thought { text, .. } => text.clone().into_any_element(),
             Item::Guidance(guidance) => v_flex()
                 .px_3()
                 .py_2()

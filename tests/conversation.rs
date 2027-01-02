@@ -122,6 +122,57 @@ fn the_reply_streams_and_the_turn_ends() {
     );
 }
 
+fn thought(text: &str, ended: bool) -> Item {
+    Item::Thought {
+        text: text.into(),
+        ended,
+    }
+}
+
+#[test]
+fn thought_chunks_make_one_thought_until_something_else_comes() {
+    let mut session = Session::start(
+        r#"[{"thought": "\n\n"}, {"thought": "Look"}, {"thought": "ing"}, {"thought": "\n\n"},
+            {"reply": "a"}, {"thought": "b"}, {"tool": {"toolCallId": "1", "title": "t"}},
+            {"thought": "c"}, {"wait": 200}, {"thought": "d"}]"#,
+    );
+
+    session.prompt("hi");
+
+    session.until(|c| c.items().last() == Some(&thought("c", false)));
+    session.until(|c| c.status() == Status::Done);
+    let items = session.conversation.items();
+    assert_eq!(
+        items[..4],
+        [
+            user("hi"),
+            thought("Looking\n\n", true),
+            reply("a", true),
+            thought("b", true),
+        ]
+    );
+    assert!(matches!(items[4], Item::ToolCall(_)));
+    assert_eq!(items[5..], [thought("cd", true)]);
+}
+
+#[test]
+fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
+    let mut conversation = Conversation::default();
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.apply(Event::ReplyChunk("yes".into()));
+    conversation.apply(Event::ThoughtChunk("```mockup\nnot json\n```".into()));
+
+    assert_eq!(conversation.latest_reply(), Some("yes"));
+    assert_eq!(conversation.correction_due(), None);
+
+    conversation.close();
+
+    assert_eq!(
+        conversation.items()[2],
+        thought("```mockup\nnot json\n```", true)
+    );
+}
+
 fn call(id: &str, title: &str, kind: ToolKind, status: ToolStatus) -> ToolCall {
     ToolCall {
         id: id.into(),

@@ -30,6 +30,8 @@ enum Step {
     ModelId(String),
     /// A chunk of the Reply.
     Reply(String),
+    /// A chunk of a Thought.
+    Thought(String),
     /// A call of a tool, as ACP writes its `tool_call`.
     Tool(ToolCall),
     /// A change of an earlier call, as ACP writes its `tool_call_update`.
@@ -424,6 +426,9 @@ fn main() -> Result<()> {
                                 Step::Reply(text) => {
                                     SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()))
                                 }
+                                Step::Thought(text) => {
+                                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(text.into()))
+                                }
                                 Step::Said(text) => {
                                     SessionUpdate::UserMessageChunk(ContentChunk::new(text.into()))
                                 }
@@ -575,6 +580,9 @@ fn main() -> Result<()> {
                                     )?;
                                 }
                                 Step::Reply(text) => reply(text)?,
+                                Step::Thought(text) => update(SessionUpdate::AgentThoughtChunk(
+                                    ContentChunk::new(text.into()),
+                                ))?,
                                 Step::Tool(call) => update(SessionUpdate::ToolCall(call))?,
                                 Step::ToolUpdate(change) => {
                                     update(SessionUpdate::ToolCallUpdate(change))?

@@ -30,6 +30,11 @@ pub enum Item {
         text: String,
         ended: bool,
     },
+    /// What the Agent showed of its reasoning, as Markdown. It grows until `ended`.
+    Thought {
+        text: String,
+        ended: bool,
+    },
     ToolCall(ToolCall),
     Permission(Permission),
     Question {
@@ -238,6 +243,10 @@ pub struct Conversation {
     /// Whether the Agent has work that goes on with no turn open, and the Reply that follows it.
     #[serde(default)]
     background: bool,
+    /// How many times the items were cleared for a history to be read: an index from before the
+    /// last time names another item, or none.
+    #[serde(default)]
+    loads: u32,
 }
 
 impl Conversation {
@@ -260,7 +269,7 @@ impl Conversation {
         self.background = false;
         self.applying = 0;
         for item in &mut self.items {
-            if let Item::Reply { ended, .. } = item {
+            if let Item::Reply { ended, .. } | Item::Thought { ended, .. } = item {
                 *ended = true;
             }
         }
@@ -271,6 +280,11 @@ impl Conversation {
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// Changes when items that had an index are gone.
+    pub fn loads(&self) -> u32 {
+        self.loads
     }
 
     /// Whether nothing has been said in it: none of it is there, or on its way.
@@ -416,19 +430,19 @@ impl Conversation {
                 self.background = there;
                 // No end of a turn ends the Reply that followed the work.
                 if !there && !self.working {
-                    self.end_reply();
+                    self.end_writing();
                 }
             }
             // All of it is about to be replayed, whatever an earlier try left.
             Event::Loading => {
                 self.items.clear();
+                self.loads += 1;
                 self.working = true;
                 self.turn_started = None;
                 self.loading = true;
             }
             Event::Recalled(text) if text.starts_with(CORRECTION) => {
-                self.end_reply();
-                self.items.push(Item::Correction(text));
+                self.push(Item::Correction(text));
             }
             Event::Recalled(text) => match self.items.last_mut() {
                 // The blocks of one message.
@@ -436,10 +450,7 @@ impl Conversation {
                     sent.push('\n');
                     sent.push_str(&text);
                 }
-                _ => {
-                    self.end_reply();
-                    self.items.push(Item::User(text));
-                }
+                _ => self.push(Item::User(text)),
             },
             // What waits for the Agent that read it still does.
             Event::Loaded => {
@@ -451,17 +462,23 @@ impl Conversation {
             Event::Corrected(text) => self.start_turn(Item::Correction(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),
-                _ => self.items.push(Item::Reply {
+                _ => self.push(Item::Reply {
+                    text: chunk,
+                    ended: false,
+                }),
+            },
+            Event::ThoughtChunk(chunk) => match self.items.last_mut() {
+                Some(Item::Thought { text, ended: false }) => text.push_str(&chunk),
+                // Nothing but space is no Thought.
+                _ if chunk.trim().is_empty() => {}
+                _ => self.push(Item::Thought {
                     text: chunk,
                     ended: false,
                 }),
             },
             Event::ToolCalled(call) => match self.tool_call(&call.id) {
                 Some(known) => *known = call,
-                None => {
-                    self.end_reply();
-                    self.items.push(Item::ToolCall(call));
-                }
+                None => self.push(Item::ToolCall(call)),
             },
             Event::ToolCallUpdated(update) => {
                 if let Some(call) = self.tool_call(&update.id) {
@@ -492,8 +509,7 @@ impl Conversation {
                         asked.content.unwrap_or_default(),
                     ),
                 };
-                self.end_reply();
-                self.items.push(Item::Permission(Permission {
+                self.push(Item::Permission(Permission {
                     id: request.id,
                     title,
                     content,
@@ -513,8 +529,7 @@ impl Conversation {
                 }
             }
             Event::QuestionAsked { id, question } => {
-                self.end_reply();
-                self.items.push(Item::Question {
+                self.push(Item::Question {
                     id,
                     question,
                     outcome: None,
@@ -559,13 +574,13 @@ impl Conversation {
                     .iter()
                     .rfind(|item| !matches!(item, Item::Guidance(_)));
                 if last != Some(&error) {
-                    self.items.push(error);
+                    self.push(error);
                 }
             }
             Event::Needs(guidance) => {
                 let guidance = Item::Guidance(guidance);
                 if self.items.last() != Some(&guidance) {
-                    self.items.push(guidance);
+                    self.push(guidance);
                 }
             }
         }
@@ -576,7 +591,7 @@ impl Conversation {
         self.turn_started = Some(Instant::now());
         self.unseen = true;
         self.turn_end = None;
-        self.items.push(prompt);
+        self.push(prompt);
     }
 
     /// Keeps how the open turn, if there is one, ends.
@@ -590,7 +605,7 @@ impl Conversation {
     fn end_turn(&mut self) {
         self.working = false;
         self.turn_started = None;
-        self.end_reply();
+        self.end_writing();
         self.cancel_asks();
     }
 
@@ -619,8 +634,15 @@ impl Conversation {
         }
     }
 
-    fn end_reply(&mut self) {
-        if let Some(Item::Reply { ended, .. }) = self.items.last_mut() {
+    fn push(&mut self, item: Item) {
+        self.end_writing();
+        self.items.push(item);
+    }
+
+    /// Ends the Reply or the Thought that is still being written, which is the last item.
+    fn end_writing(&mut self) {
+        if let Some(Item::Reply { ended, .. } | Item::Thought { ended, .. }) = self.items.last_mut()
+        {
             *ended = true;
         }
     }
