@@ -78,7 +78,7 @@ pub struct SpacesView {
     panes: Option<Panes>,
     /// The share of the width that the Panes take, in every tab.
     share: f32,
-    /// The Session that the Server was last told this window shows.
+    /// The Session that the Server was last told has the focus of this window.
     told_shown: Option<SessionId>,
     /// The tab of each Space that this window last had in front.
     front: HashMap<SpaceId, Tab>,
@@ -371,7 +371,7 @@ impl SpacesView {
         }
     }
 
-    /// Tells the Server which Session this window shows, when that is another than it last told.
+    /// Tells the Server which Session has the focus, when that is another than it last told.
     fn tell_shown(&mut self) {
         let shown = match self.focused() {
             Some(Tab::Session(id)) => Some(id),

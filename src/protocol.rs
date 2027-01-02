@@ -133,8 +133,8 @@ pub enum Request {
     Seen {
         session: SessionId,
     },
-    /// The Session that the window now has in front of the user, active or not, or that it has
-    /// none. A Child Session stays open while a window shows it.
+    /// The Session that now has the focus of the window, active or not, or that none has. A Child
+    /// Session stays open while it has the focus of a window.
     Showing {
         session: Option<SessionId>,
     },
