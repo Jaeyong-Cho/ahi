@@ -1209,10 +1209,154 @@ fn model_selection_and_usage_belong_to_one_session() {
     for _ in 0..2 {
         s.prompt_and_finish("hi");
     }
-    assert_eq!(s.conversation.context, Some((4200, 10000)));
+    assert_eq!(s.conversation.context, Some(42.));
     assert_eq!(s.conversation.tokens.unwrap().total, 200);
     assert_eq!(s.conversation.quota[0].percent, Some(61.));
     assert_eq!(s.conversation.cost.as_deref(), Some("0.03 USD"));
+}
+
+/// Usage as Kiro 3.14.0 tells of it.
+fn kiro_context(percent: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "context_usage", "usagePercentage": {percent},
+            "contextUsage": {{"usagePercentage": {percent}}}}}}}"#
+    )
+}
+
+fn kiro_credits(usage: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "session_usage",
+            "credits": [{{"usage": {usage}, "unit": "credit", "unitPlural": "credits"}}]}}}}"#
+    )
+}
+
+fn kiro_account(used: f64) -> String {
+    format!(
+        r#"{{"success": true, "message": "Plan: KIRO FREE | 1 usage breakdowns",
+            "data": {{"planName": "KIRO FREE", "billingCycleReset": "2027-02-01",
+            "usageBreakdowns": [{{"resourceType": "CREDIT", "displayName": "Credits",
+            "used": {used}, "limit": 50, "percentage": 1, "hasLimit": true}}]}}}}"#
+    )
+}
+
+fn credits_meter(s: &Session) -> (&str, Option<f64>, Option<&str>) {
+    let [meter] = &s.conversation.quota[..] else {
+        panic!("{:?}", s.conversation.quota);
+    };
+    (&meter.name, meter.percent, meter.reset.as_deref())
+}
+
+#[test]
+fn kiro_tells_context_and_session_credit_apart_and_both_stay() {
+    let turn = [
+        kiro_context(0.4768),
+        kiro_credits(0.03483676865671642),
+        r#"{"info": {"kind": "turn_completion", "status": "success"}}"#.into(),
+        kiro_context(0.48),
+        r#"{"when": ["more", [
+            {"info": {"kind": "session_usage", "credits": [
+                {"usage": 1.25, "unit": "credit", "unitPlural": "credits"}]}}]]}"#
+            .into(),
+        r#"{"when": ["less", [
+            {"info": {"kind": "context_usage"}},
+            {"info": {"kind": "session_usage"}},
+            {"info": {"kind": "something_new"}}]]}"#
+            .into(),
+    ];
+    let mut s = Session::start(&format!(r#"["kiro", {}]"#, turn.join(",")));
+
+    s.prompt_and_finish("hi");
+    assert_eq!(s.conversation.context, Some(0.48));
+    assert_eq!(s.conversation.cost.as_deref(), Some("0.03 credits"));
+
+    // The total of the session, which takes the place of the one before it.
+    s.prompt_and_finish("more");
+    assert_eq!(s.conversation.cost.as_deref(), Some("1.25 credits"));
+
+    // What lacks its value changes nothing.
+    s.prompt_and_finish("less");
+    assert_eq!(s.conversation.context, Some(0.48));
+    assert!(s.conversation.cost.is_some());
+}
+
+#[test]
+fn a_small_credit_of_kiro_does_not_read_as_none() {
+    let mut s = Session::start(&format!(r#"["kiro", {}]"#, kiro_credits(0.0004)));
+
+    s.prompt_and_finish("hi");
+
+    assert_eq!(s.conversation.cost.as_deref(), Some("<0.01 credits"));
+    assert_eq!(s.conversation.context, None);
+}
+
+#[test]
+fn a_loaded_session_of_kiro_has_the_usage_it_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = [kiro_context(0.5946), kiro_credits(0.02961137247097844)].join(",");
+    let scenario = format!(r#"["kiro", {{"load_session": [{history}]}}]"#);
+    let mut s = Session::resumed(fake(dir.path(), &scenario), dir);
+
+    s.until(|c| c.cost.is_some() && c.context.is_some());
+
+    assert_eq!(s.conversation.context, Some(0.5946));
+    assert_eq!(s.conversation.cost.as_deref(), Some("0.03 credits"));
+}
+
+#[test]
+fn the_account_of_kiro_is_asked_once_ready_and_after_each_turn() {
+    let answers = [kiro_account(0.69), kiro_account(20.)].join(",");
+    let scenario = format!(r#"["kiro", {{"account_usage": [{answers}]}}]"#);
+    let mut s = Session::start(&scenario);
+
+    s.until(|c| !c.quota.is_empty());
+    assert_eq!(
+        credits_meter(&s),
+        ("Credits", Some(1.38), Some("2027-02-01T00:00:00Z"))
+    );
+
+    s.prompt_and_finish("hi");
+    s.until(|c| c.quota[0].percent == Some(40.));
+}
+
+#[test]
+fn a_usage_of_the_account_that_kiro_cannot_tell_changes_nothing() {
+    let unknown = [
+        "null".into(),
+        r#"{"success": false, "message": "no"}"#.into(),
+        r#"{"success": true}"#.into(),
+        r#"{"success": true, "data": {"usageBreakdowns": [
+            {"displayName": "Credits", "hasLimit": false, "used": 3}, {"hasLimit": true}]}}"#
+            .to_owned(),
+    ];
+    let answers = [kiro_account(10.), unknown.join(","), kiro_account(30.)];
+    let scenario = format!(
+        r#"["kiro", {{"account_usage": [{}]}}, {{"reply": "ok"}}]"#,
+        answers.join(",")
+    );
+    let mut s = Session::start(&scenario);
+    s.until(|c| !c.quota.is_empty());
+
+    for _ in 0..4 {
+        s.prompt_and_finish("hi");
+        assert_eq!(credits_meter(&s).1, Some(20.));
+    }
+    s.prompt_and_finish("hi");
+    s.until(|c| {
+        c.quota
+            .first()
+            .is_some_and(|meter| meter.percent == Some(60.))
+    });
+}
+
+#[test]
+fn a_session_of_kiro_goes_on_when_it_cannot_tell_its_account() {
+    let mut s = Session::start(r#"["kiro", {"reply": "ok"}]"#);
+
+    s.prompt_and_finish("hi");
+    s.prompt_and_finish("again");
+
+    assert!(s.conversation.quota.is_empty());
+    assert_eq!(s.conversation.status(), Status::Done);
 }
 
 #[test]

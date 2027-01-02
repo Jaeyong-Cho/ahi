@@ -231,7 +231,8 @@ pub struct Conversation {
     /// Whether the Agent said that it takes images. `None` until it has.
     #[serde(default)]
     pub takes_images: Option<bool>,
-    pub context: Option<(u64, u64)>,
+    /// The Context Usage, in percent.
+    pub context: Option<f64>,
     pub tokens: Option<crate::connection::Tokens>,
     cumulative: bool,
     pub cost: Option<String>,
