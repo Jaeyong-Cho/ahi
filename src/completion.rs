@@ -1,7 +1,7 @@
 //! What `/` and `@` in the prompt complete to. Independent of GPUI.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
@@ -93,13 +93,42 @@ pub fn matches<'a>(query: &str, candidates: &[&'a str]) -> Vec<&'a str> {
 pub fn replacement(token: &Token, text: &str, choice: &str) -> String {
     let mut replacement = match token.kind {
         Kind::Command => format!("/{choice}"),
-        Kind::File if choice.contains(char::is_whitespace) => format!("@\"{choice}\""),
-        Kind::File => format!("@{choice}"),
+        Kind::File => mention(choice),
     };
     if !text[token.range.end..].starts_with(char::is_whitespace) {
         replacement.push(' ');
     }
     replacement
+}
+
+/// `@` and `path`, as the Agents read it.
+fn mention(path: &str) -> String {
+    if path.contains(char::is_whitespace) {
+        format!("@\"{path}\"")
+    } else {
+        format!("@{path}")
+    }
+}
+
+/// What to type between `before` and `after` to attach `paths`.
+pub fn attachment(before: &str, after: &str, paths: &[PathBuf]) -> String {
+    let mut written = String::new();
+    if paths.is_empty() {
+        return written;
+    }
+    // Else the first `@` would not start a word.
+    if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+        written.push(' ');
+    }
+    let mentions: Vec<String> = paths
+        .iter()
+        .map(|path| mention(&path.to_string_lossy()))
+        .collect();
+    written.push_str(&mentions.join(" "));
+    if !after.starts_with(char::is_whitespace) {
+        written.push(' ');
+    }
+    written
 }
 
 /// The files under `directory`, as paths from it with `/`, leaving out what git ignores.

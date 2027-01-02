@@ -1,5 +1,7 @@
 //! What `/` and `@` in the prompt complete to.
 
+use std::path::PathBuf;
+
 use ahi::completion::{self, Kind, Token};
 
 /// The prompt and the cursor, written as `|` in it.
@@ -92,6 +94,26 @@ fn a_choice_replaces_the_word() {
     assert_eq!(accept("read @ma|", "src/main.rs"), "read @src/main.rs ");
     assert_eq!(accept("@ma| now", "src/main.rs"), "@src/main.rs now");
     assert_eq!(accept("@my|", "my notes.md"), "@\"my notes.md\" ");
+}
+
+#[test]
+fn attached_paths_are_written_at_the_cursor_as_words_of_their_own() {
+    let attach = |prompt: &str, paths: &[&str]| {
+        let (mut text, cursor) = at(prompt);
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let written = completion::attachment(&text[..cursor], &text[cursor..], &paths);
+        text.insert_str(cursor, &written);
+        text
+    };
+
+    assert_eq!(attach("|", &["/tmp/a.rs"]), "@/tmp/a.rs ");
+    assert_eq!(
+        attach("read |", &["/tmp/my notes.md"]),
+        "read @\"/tmp/my notes.md\" "
+    );
+    assert_eq!(attach("see|", &["/a", "/b c"]), "see @/a @\"/b c\" ");
+    assert_eq!(attach("see\n| now", &["/a"]), "see\n@/a now");
+    assert_eq!(attach("see|", &[]), "see");
 }
 
 #[test]
