@@ -2,7 +2,7 @@
 
 mod common;
 
-use ahi::panes::Panes;
+use ahi::panes::{Panes, share_at};
 use ahi::protocol::Message;
 use ahi::registry::{Registry, SessionId, SpaceId, Tab, Terminal, TerminalId};
 use common::fake;
@@ -185,4 +185,17 @@ fn a_terminal_has_no_pane() {
     let panes = Panes::new(tab, &window.registry);
 
     assert_eq!(window.shown(&panes), (tab, vec![], tab));
+}
+
+#[test]
+fn a_dragged_border_gives_the_panes_what_is_right_of_the_pointer() {
+    assert_eq!(share_at(500., 1000.), 0.5);
+    assert_eq!(share_at(400., 1000.), 0.4);
+}
+
+#[test]
+fn a_border_dragged_past_either_limit_stops_there() {
+    // Past the right edge of the column, and past its left one.
+    assert_eq!(share_at(-50., 1000.), 0.25);
+    assert_eq!(share_at(1200., 1000.), 0.75);
 }
