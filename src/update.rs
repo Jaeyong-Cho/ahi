@@ -66,8 +66,7 @@ impl Repository {
     /// The latest release, if it is newer than the running app.
     pub fn check(&self) -> io::Result<Option<Version>> {
         let discard = if cfg!(windows) {
-            // What a previous update set aside, which could not be removed while it ran.
-            let _ = fs::remove_file(std::env::current_exe()?.with_extension("old"));
+            remove_set_aside();
             "NUL"
         } else {
             "/dev/null"
@@ -84,14 +83,14 @@ impl Repository {
     pub fn install(&self, version: Version) -> io::Result<PathBuf> {
         let script = format!("{}/v{version}/install", self.files);
         let (path, mut command) = if cfg!(windows) {
-            let data = dirs::data_local_dir().ok_or_else(|| {
+            let directory = windows_directory().ok_or_else(|| {
                 io::Error::other(tr(
                     "The local application data directory was not found.",
                     "로컬 애플리케이션 데이터 디렉터리를 찾을 수 없습니다.",
                 ))
             })?;
             (
-                data.join(r"Programs\ahi\ahi.exe"),
+                directory.join("ahi-app.exe"),
                 powershell(&format!(
                     "Invoke-RestMethod '{script}.ps1' | Invoke-Expression"
                 )),
@@ -115,6 +114,25 @@ impl Repository {
         };
         run(&mut command)?;
         Ok(path)
+    }
+}
+
+/// Where install.ps1 and the setup program put the app on Windows.
+fn windows_directory() -> Option<PathBuf> {
+    // The variable that the script goes by.
+    std::env::var_os("LOCALAPPDATA").map(|data| PathBuf::from(data).join(r"Programs\ahi"))
+}
+
+/// Removes what an install set aside, which could not be removed while it ran. Only where the app
+/// is installed: beside a program that is run from elsewhere, such files are the user's.
+fn remove_set_aside() {
+    let Some(Ok(files)) = windows_directory().map(fs::read_dir) else {
+        return;
+    };
+    for path in files.flatten().map(|file| file.path()) {
+        if path.extension().is_some_and(|extension| extension == "old") {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
