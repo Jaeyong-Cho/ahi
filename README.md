@@ -52,6 +52,9 @@ give it to the shell or the prompt.
 | | `s` | Lists the Spaces to pick from |
 | | `,` | Renames the tab |
 | | `d` | Closes the window; shells and Agents go on |
+| `=` or `+` | | Makes the text of the window bigger |
+| `-` | | Makes the text smaller |
+| `0` | | Brings the text back to its first size |
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
 
@@ -226,6 +229,12 @@ And the width of the sidebar, which you change by dragging the border beside it:
 
 ```toml
 sidebar_width = 240 # pixels, 180 to 480
+```
+
+And the size of the text, which you change with [the keys](#keys):
+
+```toml
+font_size = 16 # pixels, 10 to 28
 ```
 
 ## Build from source

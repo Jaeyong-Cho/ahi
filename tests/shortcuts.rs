@@ -97,6 +97,47 @@ fn control_shift_chords_run_elsewhere() {
 }
 
 #[test]
+fn command_resizes_the_text_on_macos() {
+    for (name, expected) in [
+        ("=", Command::BiggerText),
+        // Cmd++, which macOS names by what it types.
+        ("+", Command::BiggerText),
+        ("-", Command::SmallerText),
+        ("0", Command::FirstTextSize),
+    ] {
+        assert_eq!(direct(true, command(name)), Press::Run(expected), "{name}");
+    }
+    let plus = Key {
+        shift: true,
+        ..command("=")
+    };
+    assert_eq!(direct(true, plus), Press::Run(Command::BiggerText));
+    for name in ["_", ")"] {
+        assert_eq!(direct(true, command(name)), Press::Pass, "{name}");
+    }
+}
+
+#[test]
+fn control_shift_resizes_the_text_elsewhere() {
+    for (name, expected) in [
+        ("=", Command::BiggerText),
+        ("-", Command::SmallerText),
+        ("0", Command::FirstTextSize),
+    ] {
+        let press = direct(false, control_shift(name));
+        assert_eq!(press, Press::Run(expected), "{name}");
+    }
+    // Linux names a shifted key by what it types.
+    for (name, expected) in [
+        ("+", Command::BiggerText),
+        ("_", Command::SmallerText),
+        (")", Command::FirstTextSize),
+    ] {
+        assert_eq!(direct(false, control(name)), Press::Run(expected), "{name}");
+    }
+}
+
+#[test]
 fn other_keys_are_left_to_what_has_the_focus() {
     for (mac, key) in [
         (true, key("n")),
@@ -109,6 +150,8 @@ fn other_keys_are_left_to_what_has_the_focus() {
         (false, control("w")),
         (false, control_shift("c")),
         (false, control_shift("v")),
+        // The undo of shells.
+        (false, control("-")),
     ] {
         assert_eq!(direct(mac, key), Press::Pass);
     }

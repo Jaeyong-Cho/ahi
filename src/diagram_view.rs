@@ -188,8 +188,9 @@ fn picture(source: &str, scene: Arc<Scene>) -> impl IntoElement {
     let (width, height) = (scene.width as f32, scene.height as f32);
     let mut fitted = div()
         .w_full()
-        .max_w(px(width))
-        .min_w(px(width * SMALLEST))
+        // In rems, so that it grows with the text.
+        .max_w(rems(width / 16.))
+        .min_w(rems(width * SMALLEST / 16.))
         .mx_auto();
     fitted.style().aspect_ratio = Some(width / height);
     let mut scroll = div()
