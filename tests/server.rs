@@ -5217,12 +5217,12 @@ const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes
     {"when": ["model", ["model"]]},
     {"when": ["session", ["session"]]}]"#;
 
-/// A HOME with the Agents that `claude` and `codex` open, programs of those names that say how
+/// A HOME with the Agents that `claude`, `codex` and `kiro-cli` open, programs of those names that say how
 /// they were run, and shell files that put those first on `PATH`.
 fn home_with_commands(scenario: &str) -> Home {
     let home = Home::new(scenario);
     let agent = fake(&home.directory(), scenario);
-    let config: String = ["Claude Code", "Codex"]
+    let config: String = ["Claude Code", "Codex", "Kiro"]
         .map(|name| {
             format!(
                 "[[agents]]\nname = {name:?}\ncommand = {:?}\nargs = {:?}\n",
@@ -5233,7 +5233,7 @@ fn home_with_commands(scenario: &str) -> Home {
     std::fs::write(home.directory().join("config.toml"), config).unwrap();
     let own = home.0.path().join("own");
     std::fs::create_dir(&own).unwrap();
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "kiro-cli"] {
         let program = own.join(name);
         let script = format!("#!/bin/sh\nprintf 'own {name}'; printf ' [%s]' \"$@\"; echo\n");
         std::fs::write(&program, script).unwrap();
@@ -5355,6 +5355,9 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
         ("codex model", "Codex", "a"),
         ("codex -m b model", "Codex", "b"),
         ("codex --model=b model", "Codex", "b"),
+        ("kiro-cli chat model", "Kiro", "a"),
+        ("kiro-cli chat --model b model", "Kiro", "b"),
+        ("kiro-cli chat model --model=b", "Kiro", "b"),
     ] {
         let (_, session) = typed(&mut window, &home, command);
         assert_eq!(answered(&mut window, session, "model"), model, "{command}");
@@ -5363,9 +5366,17 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
     }
 
     // With nothing, it waits for its first prompt.
-    let (_, session) = typed(&mut window, &home, "claude");
-    assert_eq!(window.items(session), []);
-    assert!(!window.session(session).picks);
+    for command in ["claude", "kiro-cli", "kiro-cli chat"] {
+        let (_, session) = typed(&mut window, &home, command);
+        assert_eq!(window.items(session), [], "{command}");
+        assert!(!window.session(session).picks, "{command}");
+        window.close(session);
+    }
+
+    // After `chat`, the name of a command of Kiro is a prompt.
+    let (_, session) = typed(&mut window, &home, "kiro-cli chat update");
+    window.until(session, |s| !s.conversation.items().is_empty() && done(s));
+    assert_eq!(window.items(session)[0], user("update"));
 }
 
 #[test]
@@ -5425,6 +5436,36 @@ fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() 
 }
 
 #[test]
+fn kiro_cli_resumes_the_conversation_that_it_names_or_continues_the_last_one() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let (_, session) = typed(&mut window, &home, "kiro-cli chat session");
+    let acp = answered(&mut window, session, "session");
+    window.close(session);
+
+    for command in [
+        "kiro-cli -r".into(),
+        "kiro-cli --resume".into(),
+        "kiro-cli chat -r".into(),
+        format!("kiro-cli --resume-id {acp}"),
+        format!("kiro-cli chat --resume-id={acp}"),
+    ] {
+        let (_, session) = typed(&mut window, &home, &command);
+        assert_eq!(window.items(session)[0], user("session"), "{command}");
+        assert_eq!(window.session(session).agent, "Kiro", "{command}");
+        window.close(session);
+    }
+
+    let (_, session) = typed(
+        &mut window,
+        &home,
+        "kiro-cli chat --resume-id outside-1 session",
+    );
+    window.until(session, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.items(session)[0], user("Earlier"));
+}
+
+#[test]
 fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
@@ -5432,7 +5473,14 @@ fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     answered(&mut window, session, "session");
     window.close(session);
 
-    for command in ["claude --resume", "claude -r", "codex resume"] {
+    for command in [
+        "claude --resume",
+        "claude -r",
+        "codex resume",
+        "kiro-cli --resume-picker",
+        "kiro-cli --list",
+        "kiro-cli chat --resume-picker",
+    ] {
         let (_, session) = typed(&mut window, &home, command);
         assert!(window.session(session).picks, "{command}");
         assert_eq!(window.items(session), []);
@@ -5521,6 +5569,33 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
             ("claude ''", "own claude []"),
             ("codex exec hi", "own codex [exec] [hi]"),
             ("codex resume --all", "own codex [resume] [--all]"),
+            ("kiro-cli whoami", "own kiro-cli [whoami]"),
+            ("kiro-cli --version", "own kiro-cli [--version]"),
+            // Without `chat`, a word is no prompt.
+            ("kiro-cli hi", "own kiro-cli [hi]"),
+            ("kiro-cli --model b", "own kiro-cli [--model] [b]"),
+            ("kiro-cli -r chat", "own kiro-cli [-r] [chat]"),
+            ("kiro-cli chat one two", "own kiro-cli [chat] [one] [two]"),
+            ("kiro-cli chat chat hi", "own kiro-cli [chat] [chat] [hi]"),
+            ("kiro-cli chat --list", "own kiro-cli [chat] [--list]"),
+            (
+                "kiro-cli chat --agent x",
+                "own kiro-cli [chat] [--agent] [x]",
+            ),
+            (
+                "kiro-cli chat --resume=x",
+                "own kiro-cli [chat] [--resume=x]",
+            ),
+            (
+                "kiro-cli chat --resume-id",
+                "own kiro-cli [chat] [--resume-id]",
+            ),
+            (
+                "kiro-cli -r --resume-picker",
+                "own kiro-cli [-r] [--resume-picker]",
+            ),
+            ("kiro-cli chat -a hi", "own kiro-cli [chat] [-a] [hi]"),
+            ("echo x | kiro-cli chat hi", "own kiro-cli [chat] [hi]"),
             ("echo x | claude hi", "own claude [hi]"),
             ("claude hi | cat", "own claude [hi]"),
         ] {

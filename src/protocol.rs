@@ -65,8 +65,8 @@ pub enum Request {
         /// As of [`Request::OpenSession`].
         from: Option<Tab>,
     },
-    /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
-    /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
+    /// `claude`, `codex` or `kiro-cli`, typed in the Terminal that the Server named `terminal` to
+    /// it: a Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
     /// closed, which is also what the client going away does to it, with [`Message::Declined`]
     /// when the program of the user is to run instead, or with why neither.
     Run {
