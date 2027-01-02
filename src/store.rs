@@ -166,7 +166,8 @@ pub struct StoredSession {
     /// The name of its directory.
     pub key: String,
     pub record: Record,
-    pub items: Vec<Item>,
+    /// `None` for a closed one, whose items only [`Store::read_items`] reads.
+    pub items: Option<Vec<Item>>,
 }
 
 #[derive(Default)]
@@ -216,23 +217,41 @@ impl Store {
         };
         for entry in entries.flatten() {
             let directory = entry.path();
-            let Some(record) = read_json(&directory.join(RECORD), &mut stored.problems) else {
+            let record = read_json::<Record>(&directory.join(RECORD), &mut stored.problems);
+            let Some(record) = record else {
                 continue;
             };
-            let transcript = directory.join(TRANSCRIPT);
-            let Some(items) = read_transcript(&transcript, &mut stored.problems) else {
-                continue;
+            let key = entry.file_name().to_string_lossy().into_owned();
+            let items = record
+                .open
+                .then(|| self.read_items(&key, &mut stored.problems));
+            let items = match items.transpose() {
+                Ok(items) => items,
+                Err(why) => {
+                    stored.problems.push(why);
+                    continue;
+                }
             };
-            stored.sessions.push(StoredSession {
-                key: entry.file_name().to_string_lossy().into_owned(),
-                record,
-                items,
-            });
+            stored.sessions.push(StoredSession { key, record, items });
         }
         stored
             .sessions
             .sort_by(|a, b| (a.record.created, &a.key).cmp(&(b.record.created, &b.key)));
         stored
+    }
+
+    /// The items of the Session, with what of them could not be read added to `problems`. Fails
+    /// when the transcript is there and cannot be read: a Session shown without them would be
+    /// saved over them.
+    pub fn read_items(&self, key: &str, problems: &mut Vec<String>) -> Result<Vec<Item>, String> {
+        let file = self.directory.join("sessions").join(key).join(TRANSCRIPT);
+        read_transcript(&file, problems).map_err(|error| format!("{}: {error}", file.display()))
+    }
+
+    /// Whether the transcript of the Session has anything in it.
+    pub fn has_items(&self, key: &str) -> bool {
+        let file = self.directory.join("sessions").join(key).join(TRANSCRIPT);
+        fs::metadata(file).is_ok_and(|file| file.len() > 0)
     }
 
     pub fn save_spaces(&self, spaces: &[SpaceEntry]) -> io::Result<()> {
@@ -262,6 +281,12 @@ impl Store {
         // When it fails, it is as if nothing was saved, and the next save writes it whole.
         *saved = save_transcript(&directory.join(TRANSCRIPT), items, std::mem::take(saved))?;
         // The record last: a Session is there once it has one.
+        self.save_record(key, record)
+    }
+
+    /// Saves the Session but for its items, which stay as the transcript has them.
+    pub fn save_record(&self, key: &str, record: &Record) -> io::Result<()> {
+        let directory = self.directory.join("sessions").join(key);
         write(&directory.join(RECORD), &serde_json::to_vec(record)?)
     }
 
@@ -389,16 +414,12 @@ fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-/// The items of the lines that can be read. `None` when the file is there and cannot be: a Session
-/// shown without them would be saved over them.
-fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>> {
+/// The items of the lines that can be read. There are none without a file.
+fn read_transcript(file: &Path, problems: &mut Vec<String>) -> io::Result<Vec<Item>> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(error) => {
-            report(file, &error, problems);
-            return None;
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     let mut unread = 0;
     // With a place for an item that cannot be read, which a change after it counts.
@@ -422,7 +443,7 @@ fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>>
     if unread > 0 {
         keep_aside(file, format!("{unread} unreadable line(s)"), problems);
     }
-    Some(items.into_iter().flatten().collect())
+    Ok(items.into_iter().flatten().collect())
 }
 
 fn write(file: &Path, contents: &[u8]) -> io::Result<()> {

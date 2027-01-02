@@ -320,16 +320,24 @@ pub struct Conversation {
 impl Conversation {
     /// What a transcript held. Nothing of it grows any further.
     pub fn restored(items: Vec<Item>) -> Self {
-        let mut conversation = Self {
-            items: Items {
-                list: items,
-                // So the first save writes it whole, without what was damaged.
-                saved: Saved::default(),
-            },
-            ..Self::default()
-        };
-        conversation.close();
+        let mut conversation = Self::default();
+        conversation.restore(items);
         conversation
+    }
+
+    /// Takes back the items that a transcript held. Nothing of them grows any further.
+    pub(crate) fn restore(&mut self, items: Vec<Item>) {
+        self.items = Items {
+            list: items,
+            // So the first save writes it whole, without what was damaged.
+            saved: Saved::default(),
+        };
+        self.close();
+    }
+
+    /// Drops the items, which the transcript has.
+    pub(crate) fn release(&mut self) {
+        self.items.clear();
     }
 
     /// Ends the open turn when its Agent is gone and can tell no more.

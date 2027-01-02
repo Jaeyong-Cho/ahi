@@ -405,7 +405,7 @@ fn a_prompt_of_images_alone_has_words_for_its_title() {
     std::fs::create_dir_all(&session).unwrap();
     let record = serde_json::json!({
         "directory": space.path(), "agent": "Fake", "acp": null, "title": null,
-        "status": "Done", "created": 1, "changed": 1
+        "status": "Done", "created": 1, "changed": 1, "open": true
     });
     std::fs::write(session.join("session.json"), record.to_string()).unwrap();
     std::fs::write(
@@ -677,4 +677,123 @@ fn a_session_open_for_long_and_closed_just_now_is_kept() {
 
     assert_eq!(problems, Vec::<String>::new());
     assert!(session.is_dir());
+}
+
+/// A Session with a prompt and a Reply, closed and saved. Returns its directory too.
+fn closed(store: &Path, space: &Path) -> (Registry, SessionId, PathBuf) {
+    let agent = fake(store, r#"[{"load_session": []}, {"reply": "Hello"}]"#);
+    let mut registry = load(store);
+    let space = registry.find_or_add_space(space.into());
+    let (id, events) = registry.open_session(space, &agent);
+    prompt(&mut registry, id, "hi");
+    finish(&mut registry, id, &events);
+    registry.close(id);
+    assert_eq!(registry.save(), Vec::<String>::new());
+    let session = store.join("sessions").join(registry.key(id).unwrap());
+    (registry, id, session)
+}
+
+/// The title and the id of each conversation that `/resume` lists.
+fn listed(registry: &Registry, space: &Path) -> Vec<(Option<String>, String)> {
+    let found = registry.conversations("Fake", space, Vec::new());
+    found.into_iter().map(|c| (c.title, c.id)).collect()
+}
+
+fn reopen(registry: &mut Registry, directory: &Path, past: &str) -> Result<SessionId, String> {
+    let space = registry.spaces()[0].id;
+    registry.reopen("Fake", past, space, directory.into(), 0)
+}
+
+#[test]
+fn a_closed_session_leaves_its_items_to_the_store_until_it_is_opened_again() {
+    let (dir, space, _) = temp();
+    let (before, id, _) = closed(dir.path(), space.path());
+    let hello = [
+        Item::User("hi".into()),
+        Item::Reply {
+            text: "Hello".into(),
+            ended: true,
+        },
+    ];
+
+    // The one that closed it, and one that found it closed.
+    for (mut registry, id) in [(before, Some(id)), (load(dir.path()), None)] {
+        let id = id.unwrap_or_else(|| only(&registry));
+        assert_eq!(items(&registry), []);
+        assert_eq!(registry.session(id).unwrap().title(), Some("hi"));
+        let past = listed(&registry, space.path());
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].0.as_deref(), Some("hi"));
+
+        assert_eq!(reopen(&mut registry, space.path(), &past[0].1), Ok(id));
+
+        assert_eq!(items(&registry), hello);
+    }
+}
+
+#[test]
+fn saving_a_closed_session_again_keeps_its_transcript() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, session) = closed(dir.path(), space.path());
+    let transcript = std::fs::read(session.join("transcript.jsonl")).unwrap();
+
+    registry.direct(id, "/elsewhere".into(), None);
+    assert!(registry.unsaved());
+    assert_eq!(registry.save(), Vec::<String>::new());
+
+    assert_eq!(
+        std::fs::read(session.join("transcript.jsonl")).unwrap(),
+        transcript
+    );
+    let registry = load(dir.path());
+    let session = registry.session(only(&registry)).unwrap();
+    assert_eq!(session.directory, Path::new("/elsewhere"));
+    assert_eq!(session.title(), Some("hi"));
+}
+
+#[test]
+fn a_closed_session_with_nothing_in_it_is_not_listed() {
+    let (dir, space, _) = temp();
+    let (_, _, session) = closed(dir.path(), space.path());
+    std::fs::write(session.join("transcript.jsonl"), "").unwrap();
+
+    assert_eq!(listed(&load(dir.path()), space.path()), []);
+}
+
+#[test]
+fn a_closed_session_whose_transcript_cannot_be_read_stays_closed_and_untouched() {
+    let (dir, space, _) = temp();
+    let (mut registry, id, session) = closed(dir.path(), space.path());
+    let past = listed(&registry, space.path()).remove(0).1;
+    let transcript = session.join("transcript.jsonl");
+    std::fs::remove_file(&transcript).unwrap();
+    std::fs::create_dir(&transcript).unwrap();
+
+    let why = reopen(&mut registry, space.path(), &past).unwrap_err();
+
+    assert!(why.contains("transcript.jsonl"), "{why}");
+    assert!(!registry.session(id).unwrap().open);
+    assert_eq!(registry.save(), Vec::<String>::new());
+    assert!(transcript.is_dir());
+}
+
+#[test]
+fn a_damaged_line_of_a_closed_session_is_told_of_once_it_is_opened_again() {
+    let (dir, space, _) = temp();
+    let (_, _, session) = closed(dir.path(), space.path());
+    let transcript = session.join("transcript.jsonl");
+    let mut damaged = std::fs::read(&transcript).unwrap();
+    damaged.extend_from_slice(b"{\"user\":\"cut");
+    std::fs::write(&transcript, &damaged).unwrap();
+    let mut registry = load(dir.path());
+    let past = listed(&registry, space.path()).remove(0).1;
+
+    reopen(&mut registry, space.path(), &past).unwrap();
+
+    assert_eq!(items(&registry).len(), 2);
+    let problems = registry.save();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].ends_with("1 unreadable line(s)"));
+    let aside = std::fs::read(session.join("transcript.jsonl.bak")).unwrap();
+    assert_eq!(aside, damaged);
 }

@@ -803,14 +803,19 @@ impl Server {
             let session = open.id;
             return self.tell(client, Message::Resumed { session });
         }
+        let known = known.map(|session| session.id);
         // Before anything is closed for it.
         if self.agent(client, &name).is_none() {
             return;
+        }
+        if let Some(Err(why)) = known.map(|id| self.registry.recall(id)) {
+            return self.tell(client, Message::Problem(why));
         }
         let space = self.registry.space_of(current).expect("found above").id;
         self.replace(client, current, |server, model| {
             let registry = &mut server.registry;
             let id = registry.reopen(&name, conversation, space, directory.clone(), place);
+            let id = id.expect("recalled above");
             if model.is_some() {
                 registry.direct(id, directory, model);
             }
@@ -1135,6 +1140,10 @@ impl Server {
         let id = self
             .registry
             .reopen(name, conversation, space, directory.clone(), 0);
+        let id = match id {
+            Ok(id) => id,
+            Err(why) => return self.refuse_command(client, command.terminal, why),
+        };
         self.registry.take_over(id, command.terminal);
         self.registry.direct(id, directory, command.model);
         if self.registry.session(id).is_some_and(Session::unread) {
@@ -1476,7 +1485,9 @@ impl Server {
         let Some(agent) = agents.into_iter().find(|agent| agent.name == name) else {
             return self.tell(client, Message::Refused(no_agent(&name)));
         };
-        self.registry.reopen_child(id);
+        if let Err(why) = self.registry.reopen_child(id) {
+            return self.tell(client, Message::Refused(why));
+        }
         let Some(events) = self.registry.resume(id, &agent) else {
             self.registry.close(id);
             let why = tr(
@@ -1643,11 +1654,13 @@ impl Server {
     }
 
     fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
+        let mut problems = Vec::new();
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             // What an earlier turn came to is not what is waited for.
             let earlier = self.turn_to_come(session);
-            let reply = session.conversation.latest_reply().filter(|_| !earlier);
+            let reply = self.registry.latest_reply(session, &mut problems);
+            let reply = reply.filter(|_| !earlier);
             let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
             let (outcome, error) = match end {
                 Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
@@ -1664,6 +1677,7 @@ impl Server {
             })
         });
         let sessions = sessions.collect();
+        self.report(problems);
         self.tell(client, Message::Waited(Waited { reason, sessions }));
         for &id in &waiter.awaited {
             // Only its Parent, and only of a turn that is over.
