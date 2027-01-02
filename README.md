@@ -25,14 +25,16 @@ order and with their names, each terminal with a new shell in the directory that
 in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
 again. Where a directory is gone, a shell starts in your home directory.
 
-Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
-terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
-A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
-`resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
-typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
-bash and POSIX `sh` keep finding the two after your shell files change `PATH`; in another shell, in
-a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
-your own program can win. An alias to the path of a program always runs it.
+Type `claude`, `codex` or `kiro-cli` in a terminal, and a conversation with that Agent takes the
+place of the terminal, working in the directory of the shell. `/exit` or closing it returns to the
+same shell. A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`,
+`resume` and `resume --last` with `codex`. `kiro-cli` and `kiro-cli chat` take `--resume`,
+`--resume-picker` and `--resume-id`; a prompt and `--model` go only with `kiro-cli chat`. With any
+other argument, or in a pipe, your own program runs as you typed it. The same happens when
+`config.toml` lists no Agent named `Claude Code`, `Codex` or `Kiro`. zsh, bash and POSIX `sh` keep
+finding the three after your shell files change `PATH`; in another shell, in a shell started inside
+a Terminal, or with a prompt hook that puts its own directory first again, your own program can win.
+An alias to the path of a program always runs it.
 
 ## Keys
 
@@ -70,8 +72,8 @@ In a terminal it goes to the shell.
 
 Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
 that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
-Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
-by `/exit` or its close button, returns to its shell; closing its tab ends both.
+Space takes the Space off the list. Closing only a conversation that `claude`, `codex` or `kiro-cli`
+opened, by `/exit` or its close button, returns to its shell; closing its tab ends both.
 
 ## Agent
 

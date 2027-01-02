@@ -15,6 +15,6 @@ The sidebar listed every stored Session, and an Agent started from a button, awa
 - A Space is listed while it has a tab: closing the last one closes the Space.
 - Closing a Parent closes its Children, which have no Terminal of their own.
 - No shell survives a restart of the Server. The tabs come back with new shells in their last directories, and their Sessions as idle.
-- An Agent of `config.toml` other than Claude Code and Codex has no command yet, and starts from a menu beside the button for a new Terminal.
+- An Agent of `config.toml` other than Claude Code, Codex and Kiro has no command yet, and starts from a menu beside the button for a new Terminal.
 - The prefix `Ctrl+A` is taken from the shell and from the prompt. Pressed twice, it reaches them.
 - Terminals come to macOS and Linux first. Windows needs a Server that outlives the window before it gets them, with PowerShell, and attaches to other Machines.
