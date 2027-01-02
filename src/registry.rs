@@ -13,6 +13,7 @@ use crate::config::Agent;
 use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status, TurnEnd};
 use crate::language::tr;
+use crate::prompt::{Composed, Picture, Prompt};
 use crate::protocol::{
     Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
 };
@@ -279,7 +280,13 @@ pub enum Change {
     /// to edit.
     Unsent {
         session: SessionId,
-        text: String,
+        prompt: Composed,
+    },
+    /// An image that this window asked for.
+    Image {
+        session: SessionId,
+        file: String,
+        picture: Option<Picture>,
     },
 }
 
@@ -487,6 +494,7 @@ impl Registry {
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
+                    c.takes_images = record.takes_images;
                     c.set_unseen(record.status == Status::Done);
                     c.turn_end = record.turn_end.or(cut_off.then_some(TurnEnd::Cancelled));
                     c
@@ -719,7 +727,16 @@ impl Registry {
                 Change::Nothing
             }
             Message::Problem(problem) => Change::Problem(problem),
-            Message::Unsent { session, text } => Change::Unsent { session, text },
+            Message::Unsent { session, prompt } => Change::Unsent { session, prompt },
+            Message::Image {
+                session,
+                file,
+                picture,
+            } => Change::Image {
+                session,
+                file,
+                picture,
+            },
             Message::Conversations {
                 session,
                 conversations,
@@ -822,6 +839,7 @@ impl Registry {
                     turn_end: session.conversation.turn_end.clone(),
                     untold: session.untold,
                     prompted: session.prompted,
+                    takes_images: session.conversation.takes_images,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -910,6 +928,8 @@ impl Registry {
             }
         };
         session.connection = Some(connection);
+        // The Agent that starts says anew.
+        session.conversation.takes_images = None;
         Some(events)
     }
 
@@ -1376,9 +1396,16 @@ impl Registry {
     }
 
     /// Takes the prompts of the next turn of `id` out of its queue. See [`Queue::take_turn`].
-    pub(crate) fn take_queued_turn(&mut self, id: SessionId) -> Option<String> {
+    /// One with images waits for an Agent that said it takes them.
+    pub(crate) fn take_queued_turn(&mut self, id: SessionId) -> Option<Prompt> {
         let session = self.session_mut(id)?;
-        session.queue.take_turn(session.conversation.commands())
+        let commands = session.conversation.commands();
+        if session.conversation.takes_images != Some(true)
+            && session.queue.next_has_images(commands)
+        {
+            return None;
+        }
+        session.queue.take_turn(commands)
     }
 
     pub(crate) fn queue_mut(&mut self, id: SessionId) -> Option<&mut Queue> {
@@ -1424,6 +1451,12 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
+                if let Some(store) = &self.store {
+                    let queued = session.queue.prompts.iter();
+                    for image in queued.flat_map(|queued| &queued.prompt.images) {
+                        store.remove_image(&session.key, &image.file);
+                    }
+                }
                 session.queue = Queue::default();
                 let in_turn = session.conversation.turn_open();
                 session.conversation.close();
@@ -1475,10 +1508,15 @@ impl Registry {
                     session.unsaved = true;
                 }
             }
+            // Nor does what its Agent can do.
+            Event::TakesImages(takes) => {
+                session.unsaved |= session.conversation.takes_images != Some(*takes);
+            }
             // Seeing it does not change it.
             Event::Seen => session.unsaved = true,
             // Not stored.
             Event::Commands(_)
+            | Event::RecalledImage(_)
             | Event::ClearRequested { .. }
             | Event::Ready
             | Event::Applying

@@ -508,9 +508,9 @@ impl SpacesView {
                 }
             }
             Change::Resumed(id) => self.select(Tab::Session(id), window, cx),
-            Change::Unsent { session, text } => {
+            Change::Unsent { session, prompt } => {
                 if let Some(view) = self.views.get(&session) {
-                    view.update(cx, |view, cx| view.take_back(&text, window, cx));
+                    view.update(cx, |view, cx| view.take_back(&prompt.text, window, cx));
                 }
             }
             Change::NeedsYou(id) => notify_needs_you(self.registry.read(cx), id, cx),

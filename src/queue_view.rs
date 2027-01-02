@@ -43,7 +43,7 @@ pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement
                     .min_w_0()
                     .line_clamp(2)
                     .text_ellipsis()
-                    .child(queued.text.clone()),
+                    .child(queued.prompt.text.clone()),
             )
             .child(button(
                 "edit-queued",

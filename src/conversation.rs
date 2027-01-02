@@ -226,6 +226,9 @@ pub struct Conversation {
     pub defaults_feedback: Option<String>,
     #[serde(default)]
     pub default_failures: Vec<String>,
+    /// Whether the Agent said that it takes images. `None` until it has.
+    #[serde(default)]
+    pub takes_images: Option<bool>,
     pub context: Option<(u64, u64)>,
     pub tokens: Option<crate::connection::Tokens>,
     cumulative: bool,
@@ -438,8 +441,9 @@ impl Conversation {
             Event::CallTokens(_) => {}
             Event::Quota(q) => self.quota = q,
             Event::Commands(commands) => self.commands = commands,
-            // The Registry's to keep.
-            Event::Started(_) => {}
+            // The Registry's to keep, and an image the Server's, which records it as `Recalled`.
+            Event::Started(_) | Event::RecalledImage(_) => {}
+            Event::TakesImages(takes) => self.takes_images = Some(takes),
             Event::Seen => self.unseen = false,
             Event::BackgroundWork(there) => {
                 self.background = there;

@@ -85,6 +85,9 @@ pub struct Record {
     /// Whether the user ever prompted it, which keeps a Child open.
     #[serde(default)]
     pub prompted: bool,
+    /// Whether its Agent said that it takes images, for while none runs.
+    #[serde(default)]
+    pub takes_images: Option<bool>,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,

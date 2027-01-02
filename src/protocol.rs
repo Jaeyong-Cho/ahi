@@ -14,6 +14,7 @@ use crate::config::AgentIcon;
 use crate::connection::Event;
 use crate::conversation::{Conversation, Status};
 use crate::language::tr;
+use crate::prompt::{Composed, Picture};
 use crate::question::{Answer, Question};
 use crate::queue::Queue;
 use crate::registry::{SessionId, SpaceId, Tab, Terminal, TerminalId};
@@ -101,17 +102,24 @@ pub enum Request {
         size: Size,
     },
     /// Starts a turn, or waits in the queue of the Session while one is open. Comes back as
-    /// [`Message::Unsent`] when there is no Agent to take it.
+    /// [`Message::Unsent`] when there is no Agent to take it, or when its images cannot be taken,
+    /// which a [`Message::Problem`] says first.
     Prompt {
         session: SessionId,
-        text: String,
+        prompt: Composed,
     },
-    /// Takes the Queued Prompt of the id `prompt` out of the queue. To `edit` it, its text comes
+    /// Takes the Queued Prompt of the id `prompt` out of the queue. To `edit` it, it comes
     /// back to this window as [`Message::Unsent`]. Nothing when it was sent just before.
     Unqueue {
         session: SessionId,
         prompt: u64,
         edit: bool,
+    },
+    /// The bytes of the image `file` of a prompt of the Session. Answered with
+    /// [`Message::Image`].
+    Image {
+        session: SessionId,
+        file: String,
     },
     Cancel {
         session: SessionId,
@@ -356,7 +364,14 @@ pub enum Message {
     /// take, or the Queued Prompt that its [`Request::Unqueue`] is to edit.
     Unsent {
         session: SessionId,
-        text: String,
+        prompt: Composed,
+    },
+    /// What a [`Request::Image`] of this window asked for.
+    Image {
+        session: SessionId,
+        file: String,
+        /// `None` when it cannot be read.
+        picture: Option<Picture>,
     },
     /// The Session of the [`Request::Run`] of this client is closed.
     Ended,

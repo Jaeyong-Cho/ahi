@@ -350,7 +350,7 @@ impl SessionView {
             ModelCommand::Pass => {
                 let prompt = Request::Prompt {
                     session: self.id,
-                    text: text.to_string(),
+                    prompt: text.to_string().into(),
                 };
                 // It fails once the Server is gone, and the text stays.
                 if self.requests.try_send(prompt).is_err() {
