@@ -9,7 +9,9 @@
 - `src/terminal.rs` runs the shell of a Terminal and emulates it, for the Server alone. The window
   holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
   and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
-- Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
+- `src/prompt.rs` holds what a prompt is, its text and images, and the limits of those images.
+  `src/queue.rs` holds the Queued Prompts of a Session and which of them the next turn takes.
+- Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` and `Queue` hold.
 - `src/panes.rs` says what the main column shows and which part of it has the focus, which the
   window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its

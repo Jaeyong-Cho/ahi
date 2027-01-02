@@ -1,42 +1,110 @@
-//! Where the user writes the prompt, with what `/` and `@` in it complete to listed above it, and
-//! the past conversations that `/resume` picks from.
+//! The box where the user writes the prompt and attaches images to it, with what `/` and `@` in it
+//! complete to listed above it, and the past conversations that `/resume` picks from.
 
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ahi::completion::{self, CLEAR, EXIT, Kind, NEW, OWN, RESUME, Token};
 use ahi::connection::Command;
 use ahi::language::tr;
+use ahi::prompt::{self, Composed, ImageKind, MOST_BYTES, Picture, Refusal};
 use ahi::protocol::PastConversation;
 use chrono::{DateTime, Local};
+use gpui_kit::assets::IconName as Asset;
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
     v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::image_view;
 use crate::session_view::one_row;
 
 /// The most choices listed at once. The rest scroll into view as the selection moves.
 const LISTED: usize = 8;
 
-/// The most rows the input grows to before it scrolls.
-const ROWS: usize = 8;
+/// The fewest rows of the input, and the most it grows to before it scrolls.
+const LEFT_ROWS: (usize, usize) = (2, 12);
 /// In a Pane, which is low: as many as fit one of three in the smallest window that the screen
 /// checks use, and one while a list needs the room.
-const PANE_ROWS: usize = 3;
-const PANE_ROWS_BESIDE_LIST: usize = 1;
+const PANE_ROWS: (usize, usize) = (1, 3);
+const PANE_ROWS_BESIDE_LIST: (usize, usize) = (1, 1);
 
 pub enum ComposerEvent {
-    /// `Enter` on this text. It stays until [`Composer::clear`].
+    /// `Enter`, or the send or queue button, on this text. It stays until [`Composer::clear`].
     Submit(SharedString),
-    /// `Esc` with nothing else to close.
+    /// The stop button, or `Esc` with nothing else to close.
     Cancel,
     /// The user picked this of those given to [`Composer::listed`].
     Resume(PastConversation),
+    /// Why what the user just did was not done.
+    Refused(&'static str),
+}
+
+/// What a file that was pasted, dropped or chosen turned out to be.
+enum Attached {
+    /// With no more of one that is too large than it takes to tell.
+    Image(Vec<u8>),
+    /// Any other file, which the Agent reads by its path.
+    File(PathBuf),
+}
+
+impl Attached {
+    /// Reads the file no further than its first bytes unless they say that it is an image.
+    fn read(path: PathBuf) -> Self {
+        let read = || -> io::Result<Option<Vec<u8>>> {
+            let mut file = File::open(&path)?;
+            let mut data = Vec::new();
+            (&mut file).take(12).read_to_end(&mut data)?;
+            if ImageKind::of(&data).is_none() {
+                return Ok(None);
+            }
+            file.take(MOST_BYTES as u64).read_to_end(&mut data)?;
+            Ok(Some(data))
+        };
+        // One that cannot be read, such as a directory, is the Agent's to report.
+        match read() {
+            Ok(Some(data)) => Self::Image(data),
+            Ok(None) | Err(_) => Self::File(path),
+        }
+    }
+}
+
+/// What `Enter` does with the text of the input.
+#[derive(Clone, Copy)]
+pub enum OnEnter {
+    /// It is a prompt for the Agent, which waits while a turn is open.
+    Prompt,
+    /// It is done at once, whether or not a turn is open.
+    Act,
+    /// The text stays.
+    Keep,
+}
+
+/// What the button of the box does.
+enum ButtonAction {
+    /// `ready` when there is something that `Enter` takes.
+    Send {
+        ready: bool,
+    },
+    Queue,
+    Stop,
+}
+
+impl ButtonAction {
+    fn of(turn_open: bool, to_send: bool, on_enter: OnEnter) -> Self {
+        match (turn_open, to_send, on_enter) {
+            (true, false, _) => Self::Stop,
+            (_, false, _) | (_, _, OnEnter::Keep) => Self::Send { ready: false },
+            (true, true, OnEnter::Prompt) => Self::Queue,
+            _ => Self::Send { ready: true },
+        }
+    }
 }
 
 /// What `/resume` has to pick from.
@@ -65,10 +133,10 @@ struct Choice {
 
 pub struct Composer {
     prompt: Entity<TextareaState>,
-    /// Set in a Pane, which may be low: less space under the input, which grows less.
+    /// Set in a Pane, which may be low: the input starts smaller there and grows less.
     pub in_pane: bool,
-    /// The limit on the rows of the input, as it was last given.
-    rows: usize,
+    /// The rows of the input, as they were last given.
+    rows: (usize, usize),
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
@@ -85,6 +153,17 @@ pub struct Composer {
     dismissed: Option<usize>,
     /// Set while `/resume` picks: the input then filters what it lists.
     past: Option<Past>,
+    turn_open: bool,
+    /// Those attached to the prompt, in order.
+    images: Vec<(ImageKind, Arc<Image>)>,
+    /// As of the Conversation of the Session.
+    takes_images: Option<bool>,
+    /// The files of the drag over the window, until it is released or leaves.
+    dragged: Option<ExternalPaths>,
+    /// That of the text as last drawn.
+    on_enter: OnEnter,
+    /// What the owner puts in the row under the input, for the next frame.
+    controls: Option<AnyElement>,
     _subscription: Subscription,
 }
 
@@ -94,7 +173,7 @@ impl Composer {
     pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, ROWS)
+                .auto_grow(LEFT_ROWS.0, LEFT_ROWS.1)
                 .submit_on_enter(true)
         });
         let subscription = cx.subscribe(&prompt, |this, prompt, event, cx| match event {
@@ -107,7 +186,7 @@ impl Composer {
         Self {
             prompt,
             in_pane: false,
-            rows: ROWS,
+            rows: LEFT_ROWS,
             placeholder: SharedString::default(),
             commands: Vec::new(),
             directory,
@@ -117,6 +196,12 @@ impl Composer {
             scroll: ScrollHandle::new(),
             dismissed: None,
             past: None,
+            turn_open: false,
+            images: Vec::new(),
+            takes_images: None,
+            dragged: None,
+            on_enter: OnEnter::Prompt,
+            controls: None,
             _subscription: subscription,
         }
     }
@@ -128,7 +213,27 @@ impl Composer {
 
     pub fn is_empty(&self, cx: &App) -> bool {
         let prompt = self.prompt.read(cx);
-        prompt.value().is_empty() && !prompt.is_composing()
+        prompt.value().is_empty() && !prompt.is_composing() && self.images.is_empty()
+    }
+
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    /// The attached images, as a prompt takes them.
+    pub fn pictures(&self) -> Vec<Picture> {
+        let images = self.images.iter();
+        images
+            .map(|(mime, image)| Picture {
+                mime: *mime,
+                data: image.bytes.clone(),
+            })
+            .collect()
+    }
+
+    pub fn clear_images(&mut self, cx: &mut Context<Self>) {
+        self.images.clear();
+        cx.notify();
     }
 
     pub fn value(&self, cx: &App) -> SharedString {
@@ -147,6 +252,20 @@ impl Composer {
                 prompt.set_placeholder(placeholder, window, cx)
             });
         }
+    }
+
+    /// Fills the row under the input. Called on every frame: the render takes the element.
+    pub fn set_row(
+        &mut self,
+        controls: AnyElement,
+        turn_open: bool,
+        on_enter: OnEnter,
+        takes_images: Option<bool>,
+    ) {
+        self.takes_images = takes_images;
+        self.controls = Some(controls);
+        self.turn_open = turn_open;
+        self.on_enter = on_enter;
     }
 
     pub fn set_commands(&mut self, commands: &[Command], cx: &mut Context<Self>) {
@@ -186,12 +305,21 @@ impl Composer {
         }
     }
 
-    /// Has the input hold `text` again, ahead of what was typed since it was submitted.
-    pub fn put_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the input hold `back` again, ahead of what was typed and attached since it was
+    /// submitted.
+    pub fn put_back(&mut self, back: Composed, window: &mut Window, cx: &mut Context<Self>) {
+        let images = back.images.into_iter();
+        let images = images.map(|picture| (picture.mime, image_view::shown(picture)));
+        self.images.splice(0..0, images);
+        cx.notify();
+        let text = back.text;
+        if text.is_empty() {
+            return;
+        }
         self.prompt.update(cx, |prompt, cx| {
             let typed = prompt.value();
             let value = if typed.is_empty() {
-                text.to_owned()
+                text
             } else {
                 format!("{text}\n{typed}")
             };
@@ -386,21 +514,211 @@ impl Composer {
 
     fn enter(&mut self, enter: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         // `Shift+Enter` is a new line.
-        if enter.shift {
-            return;
-        }
-        // While it picks, `Enter` sends nothing.
-        if self.past.is_some() {
+        if !enter.shift && self.pick_on_enter(window, cx) {
             cx.stop_propagation();
         }
+    }
+
+    /// What `Enter` does to a list. `true` when it then sends nothing.
+    fn pick_on_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // While it picks, `Enter` sends nothing.
+        let picks = self.past.is_some();
         if let Some(menu) = self.menu(cx) {
             let value = &menu.choices[menu.selected].value;
             let typed = menu.token.as_ref();
             if !typed.is_some_and(|token| self.is_typed(token, value, cx)) {
                 self.choose_selected(menu, window, cx);
-                cx.stop_propagation();
+                return true;
             }
         }
+        picks
+    }
+
+    /// Attaches the files that were pasted, dropped or chosen: images as they are, and the others
+    /// as their `@` paths.
+    fn attach(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let paths = paths.to_vec();
+        // Off this thread: an image may be large, or on a slow disk.
+        let read = cx.background_executor().spawn(async move {
+            let paths = paths.into_iter();
+            paths.map(Attached::read).collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut files = Vec::new();
+                for attached in read {
+                    match attached {
+                        Attached::Image(data) => this.attach_image(data, cx),
+                        Attached::File(path) => files.push(path),
+                    }
+                }
+                this.mention(&files, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Whether `/resume` lists, when nothing is attached, as the input only filters the list.
+    /// Tells the user so.
+    fn refused_while_listing(&self, cx: &mut Context<Self>) -> bool {
+        let listing = self.past.is_some();
+        if listing {
+            cx.emit(ComposerEvent::Refused(tr(
+                "Nothing can be attached while /resume lists. Esc closes the list.",
+                "/resume 목록이 열려 있는 동안에는 첨부할 수 없습니다. Esc로 닫습니다.",
+            )));
+        }
+        listing
+    }
+
+    fn attach_image(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        if self.refused_while_listing(cx) {
+            return;
+        }
+        let kind = match self.takes_images {
+            Some(false) => Err(Refusal::AgentTakesNone),
+            _ => prompt::accept(&data, self.images.len()),
+        };
+        match kind {
+            Ok(mime) => {
+                let image = image_view::shown(Picture { mime, data });
+                self.images.push((mime, image));
+                cx.notify();
+            }
+            Err(refusal) => cx.emit(ComposerEvent::Refused(refusal.reason())),
+        }
+    }
+
+    /// Attaches the image that the clipboard holds, whatever it is there as.
+    fn paste_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(image.format, ImageFormat::Tiff | ImageFormat::Bmp) {
+            return self.attach_image(image.bytes, cx);
+        }
+        let converted = cx.background_executor().spawn(async move {
+            // What cannot be converted is then refused for what it is.
+            image_view::as_png(&image.bytes).unwrap_or(image.bytes)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let data = converted.await;
+            let _ = this.update(cx, |this, cx| this.attach_image(data, cx));
+        })
+        .detach();
+    }
+
+    /// Writes the `@` paths of `files` at the cursor. The Agent of a Session on another machine
+    /// could not read them.
+    fn mention(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if files.is_empty() || self.refused_while_listing(cx) {
+            return;
+        }
+        if self.directory.is_none() {
+            return cx.emit(ComposerEvent::Refused(tr(
+                "Only images can be attached to a Session on another Machine.",
+                "다른 Machine의 Session에는 이미지만 첨부할 수 있습니다.",
+            )));
+        }
+        self.prompt.update(cx, |prompt, cx| {
+            let value = prompt.value();
+            let selected = prompt.selected_range();
+            let (before, after) = (&value[..selected.start], &value[selected.end..]);
+            let written = completion::attachment(before, after, files);
+            prompt.replace(written, window, cx);
+            prompt.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The button took the focus.
+        self.focus(window, cx);
+        if self.refused_while_listing(cx) {
+            return;
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr("Attach", "첨부").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // Else it was cancelled, or there is no dialog to show.
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                let _ = this.update_in(cx, |this, window, cx| this.attach(&paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Attaches the files released on the composer. `on_drop` would not after a key: it asks for
+    /// hover, which gpui denies while the last input was the keyboard, and a file drag leaves it so.
+    fn drop_target(cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let left = this.clone();
+                window.on_mouse_event(move |event: &FileDropEvent, _, _, cx| {
+                    if matches!(event, FileDropEvent::Exited) {
+                        left.update(cx, |this, _| this.dragged = None);
+                    }
+                });
+                // Captured: a release anywhere ends the drag, whoever handles it.
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    this.update(cx, |this, cx| {
+                        if let Some(files) = this.dragged.take()
+                            && hitbox.is_hovered_at(event.position, window)
+                        {
+                            this.attach(files.paths(), window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn button(&self, cx: &mut Context<Self>) -> Button {
+        let typed = !self.value(cx).trim().is_empty() || self.has_images();
+        let (to_send, on_enter) = match self.past {
+            None => (typed, self.on_enter),
+            // The text only filters what `/resume` lists, and `Enter` picks the selected one.
+            Some(_) if self.menu(cx).is_some() => (true, OnEnter::Act),
+            Some(_) => (typed, OnEnter::Keep),
+        };
+        let send = |id: &'static str, icon: Icon, label: &'static str| {
+            Button::new(id)
+                .icon(icon)
+                .accessibility_label(label)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // The button took the focus.
+                    this.focus(window, cx);
+                    if !this.pick_on_enter(window, cx) {
+                        cx.emit(ComposerEvent::Submit(this.value(cx)));
+                    }
+                }))
+        };
+        match ButtonAction::of(self.turn_open, to_send, on_enter) {
+            ButtonAction::Send { ready } => {
+                send("send", IconName::ArrowUp.into(), tr("Send", "보내기")).disabled(!ready)
+            }
+            ButtonAction::Queue => send("queue", Asset::ListPlus.into(), tr("Queue", "대기")),
+            ButtonAction::Stop => Button::new("stop")
+                .icon(IconName::Square)
+                .accessibility_label(tr("Stop", "중단"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus(window, cx);
+                    cx.emit(ComposerEvent::Cancel);
+                })),
+        }
+        .primary()
+        .small()
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,6 +768,32 @@ impl Composer {
             .into(),
         };
         Some(heading)
+    }
+
+    /// The small ones of the attached images, each with a button that removes it.
+    fn attached(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let images = self.images.iter().enumerate().map(|(at, (_, image))| {
+            let number = at + 1;
+            let remove = Button::new(("remove-image", at))
+                .secondary()
+                .xsmall()
+                .icon(IconName::Close)
+                .accessibility_label(tr(
+                    format!("Remove image {number}"),
+                    format!("이미지 {number} 빼기"),
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.images.remove(at);
+                    // The button took the focus.
+                    this.focus(window, cx);
+                    cx.notify();
+                }));
+            div()
+                .relative()
+                .child(image_view::small(Some(image.clone()), cx))
+                .child(div().absolute().top_0().right_0().child(remove))
+        });
+        h_flex().flex_wrap().gap_2().p_1().children(images)
     }
 
     fn list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
@@ -504,17 +848,75 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.prompt.focus_handle(cx).is_focused(window);
+        let attach = Button::new("attach")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Plus)
+            .accessibility_label(tr("Attach files", "파일 첨부"))
+            .on_click(cx.listener(|this, _, window, cx| this.choose_files(window, cx)));
+        let row = h_flex()
+            .items_end()
+            .gap_2()
+            .child(attach)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(self.controls.take()),
+            )
+            .child(self.button(cx));
+        let boxed = v_flex()
+            .p_1()
+            .gap_1()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(if focused {
+                cx.theme().ring
+            } else {
+                cx.theme().input
+            })
+            .children(self.has_images().then(|| self.attached(cx)))
+            .child(Textarea::new(&self.prompt).appearance(false).on_paste({
+                let this = cx.entity();
+                // Copied files or a copied image. The input pastes text itself.
+                move |clipboard, window, cx| {
+                    let entries = clipboard.entries();
+                    let files = entries.iter().find_map(|entry| match entry {
+                        ClipboardEntry::ExternalPaths(files) => Some(files),
+                        _ => None,
+                    });
+                    if let Some(files) = files {
+                        this.update(cx, |this, cx| this.attach(files.paths(), window, cx));
+                        return true;
+                    }
+                    let image = entries.iter().find_map(|entry| match entry {
+                        ClipboardEntry::Image(image) => Some(image.clone()),
+                        _ => None,
+                    });
+                    let Some(image) = image else {
+                        return false;
+                    };
+                    this.update(cx, |this, cx| this.paste_image(image, window, cx));
+                    !entries
+                        .iter()
+                        .any(|entry| matches!(entry, ClipboardEntry::String(_)))
+                }
+            }))
+            .child(row);
         let menu = self.menu(cx);
         let rows = match (self.in_pane, menu.is_some() || self.past.is_some()) {
-            (false, _) => ROWS,
+            (false, _) => LEFT_ROWS,
             (true, false) => PANE_ROWS,
             (true, true) => PANE_ROWS_BESIDE_LIST,
         };
         if self.rows != rows {
             self.rows = rows;
             self.prompt
-                .update(cx, |prompt, cx| prompt.set_auto_grow(1, rows, cx));
+                .update(cx, |prompt, cx| prompt.set_auto_grow(rows.0, rows.1, cx));
         }
         let heading = self.past_heading(menu.is_some()).map(|heading| {
             div()
@@ -529,13 +931,7 @@ impl Render for Composer {
             // Else the input would be pushed out of a low Pane.
             .min_h_0()
             .px_4()
-            .map(|this| {
-                if self.in_pane {
-                    this.pb_2()
-                } else {
-                    this.pb_4()
-                }
-            })
+            .pb_2()
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.select(-1, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.select(1, cx)))
             .capture_action(cx.listener(Self::enter))
@@ -546,8 +942,15 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .on_drag_move(
+                cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.dragged = Some(drag.drag(cx).clone());
+                }),
+            )
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
-            .child(Textarea::new(&self.prompt))
+            .child(boxed)
+            // Last, so that nothing of the composer is in front of it.
+            .child(Self::drop_target(cx))
     }
 }

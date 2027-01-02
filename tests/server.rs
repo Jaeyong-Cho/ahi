@@ -16,12 +16,15 @@ use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
 use ahi::picks::Picks;
+use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
 use ahi::protocol::{
     Choices, Closing, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION,
 };
 use ahi::question::Answer;
 use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Size, Span};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use common::fake;
 
 /// A HOME whose `config.toml` lists the fake Agent, with a notifier that only writes down what it
@@ -238,8 +241,37 @@ impl Window {
     }
 
     fn prompt(&self, session: SessionId, text: &str) {
-        let text = text.into();
-        self.client.send(Request::Prompt { session, text });
+        let prompt = text.into();
+        self.client.send(Request::Prompt { session, prompt });
+    }
+
+    fn prompt_with(&self, session: SessionId, text: &str, images: &[Picture]) {
+        let prompt = composed(text, images);
+        self.client.send(Request::Prompt { session, prompt });
+    }
+
+    /// Until the Server gives back a prompt that it did not take, or that is to be edited. Returns
+    /// it with what the Server said was wrong before it.
+    fn given_back(&mut self) -> (Vec<String>, Composed) {
+        let mut problems = Vec::new();
+        loop {
+            match self.next() {
+                Change::Problem(problem) => problems.push(problem),
+                Change::Unsent { prompt, .. } => return (problems, prompt),
+                _ => {}
+            }
+        }
+    }
+
+    /// The image of the Session as the Server gives it to a window.
+    fn fetch(&mut self, session: SessionId, file: &str) -> Option<Picture> {
+        let file = file.to_owned();
+        self.client.send(Request::Image { session, file });
+        loop {
+            if let Change::Image { picture, .. } = self.next() {
+                return picture;
+            }
+        }
     }
 
     fn until(&mut self, id: SessionId, reached: impl Fn(&Session) -> bool) {
@@ -263,6 +295,30 @@ impl Window {
     fn status(&self, id: SessionId) -> Status {
         self.session(id).conversation.status()
     }
+
+    fn queued(&self, id: SessionId) -> Vec<String> {
+        queued(self.session(id)).map(str::to_owned).collect()
+    }
+
+    /// As [`Window::until`], from before it holds the Session.
+    fn until_queued(&mut self, id: SessionId, texts: &[&str]) {
+        while self
+            .registry
+            .session(id)
+            .is_none_or(|s| !queued(s).eq(texts.iter().copied()))
+        {
+            self.next();
+        }
+    }
+}
+
+/// The texts of the Queued Prompts.
+fn queued(session: &Session) -> impl Iterator<Item = &str> {
+    session
+        .queue
+        .prompts
+        .iter()
+        .map(|queued| queued.prompt.text.as_str())
 }
 
 fn user(text: &str) -> Item {
@@ -601,7 +657,7 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
 }
 
 #[test]
-fn every_window_sees_a_session_and_a_prompt_during_its_turn_starts_none() {
+fn every_window_sees_a_session_and_a_prompt_during_its_turn_waits_for_its_end() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 300}, {"reply": "lo"}]"#);
     let mut first = home.window();
     let mut second = home.window();
@@ -622,37 +678,375 @@ fn every_window_sees_a_session_and_a_prompt_during_its_turn_starts_none() {
     second.prompt(id, "two");
 
     for window in [&mut first, &mut second] {
-        window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+        window.until(id, |s| s.conversation.items().len() == 4 && done(s));
     }
-    let asked = first.items(id)[0].clone();
-    assert!([user("one"), user("two")].contains(&asked));
+    let items = first.items(id).to_vec();
+    // Whichever of the two the Server took first.
+    assert!([user("one"), user("two")].contains(&items[0]), "{items:?}");
+    assert!([user("one"), user("two")].contains(&items[2]), "{items:?}");
+    assert_ne!(items[0], items[2]);
     for window in [first, second] {
-        assert_eq!(
-            home.window().items(id),
-            [asked.clone(), reply("Hello", true)]
-        );
+        assert_eq!(home.window().items(id), items);
         window.client.close();
     }
 }
 
 #[test]
-fn a_prompt_during_a_turn_comes_back_to_the_window_that_sent_it() {
-    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 500}, {"reply": "lo"}]"#);
+fn a_prompt_during_a_turn_waits_in_every_window_and_goes_out_without_any() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
     let mut window = home.window();
+    let mut second = home.window();
     let id = window.open_session(&home);
     window.prompt(id, "one");
 
     window.prompt(id, "two");
 
-    let mut unsent = Vec::new();
-    while unsent.is_empty() || !window.items(id).contains(&reply("Hello", true)) {
-        if let change @ Change::Unsent { .. } = window.next() {
-            unsent.push(change);
+    window.until(id, |s| queued(s).eq(["two"]));
+    second.until_queued(id, &["two"]);
+    assert_eq!(home.window().queued(id), ["two"]);
+    assert_eq!(window.items(id), [user("one")]);
+    window.client.close();
+    second.client.close();
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    let mut window = home.window();
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(
+        window.items(id),
+        [
+            user("one"),
+            reply("one", true),
+            user("two"),
+            reply("two", true)
+        ]
+    );
+    assert_eq!(window.queued(id), [""; 0]);
+}
+
+#[test]
+fn queued_prompts_go_out_as_one_turn_and_a_command_alone() {
+    let home =
+        Home::new(r#"[{"commands": [["compact", "Compact"]]}, {"await_file": "shown"}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.until(id, |s| !s.conversation.commands().is_empty());
+    window.prompt(id, "one");
+
+    // "/nothing" names no Command of the Agent.
+    for text in ["a", "/nothing", "/compact now", "/compact", "b", "c"] {
+        window.prompt(id, text);
+    }
+    window.until(id, |s| queued(s).count() == 6);
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+    window.until(id, |s| s.conversation.items().len() == 10 && done(s));
+
+    let turns = ["one", "a\n\n/nothing", "/compact now", "/compact", "b\n\nc"];
+    let expected: Vec<Item> = turns
+        .into_iter()
+        .flat_map(|turn| [user(turn), reply(turn, true)])
+        .collect();
+    assert_eq!(window.items(id), expected);
+}
+
+#[test]
+fn a_cancelled_or_failed_turn_holds_the_queue_until_the_next_prompt() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["cancel", [{"wait": 60000}]]},
+            {"when": ["fail", [{"await_file": "shown"}, {"fail": "boom"}]]},
+            "prompt"]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    for turn in ["cancel", "fail"] {
+        let before = window.items(id).len();
+        window.prompt(id, turn);
+        window.prompt(id, "two");
+        window.until(id, |s| queued(s).eq(["two"]));
+        if turn == "cancel" {
+            window.client.send(Request::Cancel { session: id });
+        } else {
+            std::fs::write(home.0.path().join("shown"), "").unwrap();
+        }
+        window.until(id, |s| s.queue.held && done(s));
+        window.settled(&home);
+        assert!(!window.items(id)[before..].contains(&user("two")));
+        assert_eq!(window.queued(id), ["two"]);
+
+        window.prompt(id, "three");
+
+        let sent = reply("two\n\nthree", true);
+        window.until(id, |s| {
+            s.conversation.items()[before..].contains(&sent) && done(s)
+        });
+        let items = window.items(id);
+        assert_eq!(items[items.len() - 2..], [user("two\n\nthree"), sent]);
+        assert_eq!(window.queued(id), [""; 0]);
+        assert!(!window.session(id).queue.held);
+    }
+}
+
+#[test]
+fn a_prompt_sent_right_after_a_cancel_goes_out_once_the_cancelled_turn_is_over() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["cancel", ["await_cancel", {"await_file": "stopped"}]]},
+            "prompt"]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "cancel");
+    window.prompt(id, "two");
+
+    window.client.send(Request::Cancel { session: id });
+    window.prompt(id, "three");
+    window.until(id, |s| queued(s).eq(["two", "three"]) && !s.queue.held);
+    std::fs::write(home.0.path().join("stopped"), "").unwrap();
+
+    let sent = reply("two\n\nthree", true);
+    window.until(id, |s| s.conversation.items().contains(&sent) && done(s));
+    assert_eq!(window.queued(id), [""; 0]);
+}
+
+#[test]
+fn a_turn_that_its_agent_cancels_by_itself_holds_the_queue() {
+    let home = Home::new(r#"[{"load_session": []}, {"await_file": "shown"}, "cancelled"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until(id, |s| s.queue.held && done(s));
+    assert_eq!(window.queued(id), ["two"]);
+}
+
+#[test]
+fn a_prompt_that_no_agent_can_take_comes_back_and_leaves_the_queue_held() {
+    let home = Home::new(r#"[{"load_session": []}, {"await_file": "shown"}, {"exit": 3}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+    window.until(id, |s| s.queue.held);
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+
+    window.prompt(id, "three");
+
+    let unsent = Change::Unsent {
+        session: id,
+        prompt: "three".into(),
+    };
+    while window.next() != unsent {}
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+}
+
+#[test]
+fn held_prompts_go_out_at_once_when_sent_on() {
+    let home = Home::new(r#"[{"when": ["cancel", [{"wait": 60000}]]}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "cancel");
+    window.prompt(id, "two");
+    window.client.send(Request::Cancel { session: id });
+    window.until(id, |s| s.queue.held && done(s));
+
+    window.client.send(Request::SendQueued { session: id });
+    // A second press before the windows hear of the first sends nothing twice.
+    window.client.send(Request::SendQueued { session: id });
+
+    window.until(id, |s| {
+        s.conversation.items().contains(&reply("two", true)) && done(s)
+    });
+    window.settled(&home);
+    let items = window.items(id);
+    let turns = [
+        user("cancel"),
+        reply("cancelled", true),
+        user("two"),
+        reply("two", true),
+    ];
+    assert_eq!(items, turns);
+    assert_eq!(window.queued(id), [""; 0]);
+}
+
+#[test]
+fn queued_prompts_are_held_after_a_server_stop_and_keep_their_own_ids() {
+    let home =
+        Home::new(r#"[{"load_session": []}, {"when": ["long", [{"wait": 60000}]]}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "long");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    home.stop();
+
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+
+    // One queued now, here in another Session, has an id of its own.
+    let other = window.open_session(&home);
+    window.prompt(other, "long");
+    window.prompt(other, "three");
+    window.until(other, |s| queued(s).eq(["three"]));
+    let first_id = |id| window.session(id).queue.prompts[0].id;
+    assert_ne!(first_id(other), first_id(id));
+}
+
+#[test]
+fn queued_prompts_of_a_killed_server_are_restored_held_and_can_be_sent_on() {
+    let home = Home::new(r#"[{"load_session": []}, {"wait": 60000}]"#);
+    let mut server = home.command(&["server"]).spawn().unwrap();
+    // So that the window attaches to this one and starts none.
+    while !home.directory().join(client::SOCKET).exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    // Longer than a change waits to be saved.
+    std::thread::sleep(Duration::from_secs(1));
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    home.play(r#"[{"load_session": []}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+
+    // The Agent is started again for it.
+    window.client.send(Request::SendQueued { session: id });
+
+    window.until(id, |s| {
+        s.conversation.items().contains(&reply("two", true)) && done(s)
+    });
+    assert_eq!(window.queued(id), [""; 0]);
+    home.stop();
+    assert_eq!(home.window().queued(id), [""; 0]);
+}
+
+#[test]
+fn a_held_command_goes_out_alone_before_the_restarted_agent_lists_it() {
+    let scenario = r#"[{"load_session": []}, {"commands": [["compact", "Compact"]]}, {"when": ["long", [{"wait": 60000}]]}, "prompt"]"#;
+    // Sent on by the button, or by a new prompt behind the held ones.
+    for (held, new, turns) in [
+        (&["one", "/compact"][..], None, &["one", "/compact"][..]),
+        (&["/compact", "after"], None, &["/compact", "after"]),
+        (&["one"], Some("/compact"), &["one", "/compact"]),
+        (&["/compact"], Some("after"), &["/compact", "after"]),
+    ] {
+        let home = Home::new(scenario);
+        let mut window = home.window();
+        let id = window.open_session(&home);
+        window.prompt(id, "long");
+        for text in held {
+            window.prompt(id, text);
+        }
+        window.until(id, |s| queued(s).eq(held.iter().copied()));
+        home.stop();
+        let mut window = home.window();
+        let id = window.registry.latest().unwrap();
+
+        match new {
+            Some(text) => window.prompt(id, text),
+            None => window.client.send(Request::SendQueued { session: id }),
+        }
+
+        let last = reply(turns[turns.len() - 1], true);
+        window.until(id, |s| s.conversation.items().contains(&last) && done(s));
+        let sent: Vec<&Item> = window
+            .items(id)
+            .iter()
+            .filter(|item| matches!(item, Item::User(prompt) if prompt.text != "long"))
+            .collect();
+        let expected: Vec<Item> = turns.iter().map(|turn| user(turn)).collect();
+        assert_eq!(sent, expected.iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn held_prompts_stay_held_when_no_agent_can_take_them_and_the_user_is_told_why() {
+    let home = Home::new(r#"[{"load_session": []}, {"await_file": "never"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+
+    window.client.send(Request::SendQueued { session: id });
+
+    while !matches!(window.next(), Change::Problem(why) if why.contains("Fake")) {}
+    window.settled(&home);
+    assert_eq!(window.queued(id), ["two"]);
+    assert!(window.session(id).queue.held);
+}
+
+#[test]
+fn a_queued_prompt_is_deleted_or_returns_to_the_window_that_edits_it() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
+    let mut window = home.window();
+    let mut second = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    for text in ["two", "three", "four"] {
+        window.prompt(id, text);
+    }
+    window.until(id, |s| queued(s).count() == 3);
+    let ids: Vec<u64> = window
+        .session(id)
+        .queue
+        .prompts
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let unqueue = |window: &Window, prompt, edit| {
+        window.client.send(Request::Unqueue {
+            session: id,
+            prompt,
+            edit,
+        });
+    };
+
+    unqueue(&window, ids[0], true);
+    let unsent = Change::Unsent {
+        session: id,
+        prompt: "two".into(),
+    };
+    while window.next() != unsent {}
+    unqueue(&window, ids[1], false);
+
+    window.until(id, |s| queued(s).eq(["four"]));
+    second.until_queued(id, &["four"]);
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.items(id)[2], user("four"));
+
+    // One that was sent just before is not given back too.
+    unqueue(&window, ids[2], true);
+    window.client.send(Request::AddSpace {
+        directory: home.0.path().into(),
+    });
+    loop {
+        match window.next() {
+            Change::SpaceAdded { yours: true, .. } => break,
+            change => assert!(!matches!(change, Change::Unsent { .. }), "{change:?}"),
         }
     }
-    let text = "two".into();
-    assert_eq!(unsent, [Change::Unsent { session: id, text }]);
-    assert_eq!(window.items(id), [user("one"), reply("Hello", true)]);
 }
 
 #[test]
@@ -675,7 +1069,7 @@ fn a_prompt_for_an_agent_that_config_toml_lost_comes_back() {
 
     let unsent = Change::Unsent {
         session: id,
-        text: "on".into(),
+        prompt: "on".into(),
     };
     while window.next() != unsent {}
 }
@@ -1547,7 +1941,10 @@ fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2
     window.until(child, |s| !s.conversation.items().is_empty() && done(s));
     let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
     let child_key = printed["session"].as_str().unwrap().to_owned();
-    let Item::User(parent_key) = &window.items(child)[0] else {
+    let Item::User(Prompt {
+        text: parent_key, ..
+    }) = &window.items(child)[0]
+    else {
         panic!("{:?}", window.items(child))
     };
     [(parent, parent_key.clone()), (child, child_key)]
@@ -1998,8 +2395,14 @@ fn a_child_whose_user_only_answered_it_closes() {
         request: permission.unwrap().id,
         choice: "once".into(),
     });
-    // It starts no turn, and so is no prompt.
-    window.prompt(child, "refused");
+    // It is deleted before it is sent, and so is no prompt.
+    window.prompt(child, "deleted");
+    window.until(child, |s| queued(s).eq(["deleted"]));
+    window.client.send(Request::Unqueue {
+        session: child,
+        prompt: window.session(child).queue.prompts[0].id,
+        edit: false,
+    });
     let asking = home.asking(key.as_str().unwrap(), WHICH);
     window.until(child, |s| !questions_of(s).is_empty());
     let (question, _) = questions(&window, child)[0];
@@ -2011,6 +2414,68 @@ fn a_child_whose_user_only_answered_it_closes() {
     assert!(over(asking).status.success());
 
     window.until_closed(child);
+}
+
+/// A Child that the user never prompted, whose turn was cancelled with `waits` queued, and the
+/// id of its Parent.
+fn child_with_a_held_queue(window: &mut Window, home: &Home) -> (SessionId, String) {
+    let parent = window.open_session(home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child that "go" starts.
+    home.play(r#"[{"load_session": []}, {"wait": 60000}]"#);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    window.prompt(child, "waits");
+    window.until(child, |s| queued(s).eq(["waits"]));
+    window.client.send(Request::Cancel { session: child });
+    window.until(child, |s| s.queue.held && done(s));
+    // The task of the Child is the id of its Parent.
+    let Item::User(Prompt {
+        text: parent_key, ..
+    }) = &window.items(child)[0]
+    else {
+        panic!("{:?}", window.items(child))
+    };
+    (child, parent_key.clone())
+}
+
+const STARTS_A_CHILD: &str = r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}]"#;
+
+#[test]
+fn a_child_with_a_queued_prompt_stays_open_until_it_has_none() {
+    let home = Home::new(STARTS_A_CHILD);
+    let mut window = home.window();
+    let (child, _) = child_with_a_held_queue(&mut window, &home);
+    window.settled(&home);
+    assert!(window.registry.session(child).is_some());
+
+    window.client.send(Request::Unqueue {
+        session: child,
+        prompt: window.session(child).queue.prompts[0].id,
+        edit: false,
+    });
+
+    window.until_closed(child);
+}
+
+#[test]
+fn closing_a_session_empties_its_queue() {
+    let home = Home::new(STARTS_A_CHILD);
+    let mut window = home.window();
+    let (child, parent_key) = child_with_a_held_queue(&mut window, &home);
+    window.client.send(Request::Close { session: child });
+    window.until_closed(child);
+    let parent = window.sessions().next().unwrap().id;
+    window.until(parent, done);
+    // What `ahi-cli start` printed, as a window holds no ids of `ahi-cli`.
+    let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
+
+    home.send(&parent_key, printed["session"].as_str().unwrap(), "again");
+
+    assert_eq!(window.child(), child);
+    assert_eq!(window.queued(child), [""; 0]);
 }
 
 #[test]
@@ -2028,7 +2493,7 @@ fn a_child_with_a_message_waiting_takes_it_as_its_next_turn_before_it_closes() {
 
     window.until(child, |s| {
         let items = s.conversation.items();
-        matches!(items.last(), Some(Item::User(text)) if text.ends_with(">next</ahi>"))
+        matches!(items.last(), Some(Item::User(prompt)) if prompt.text.ends_with(">next</ahi>"))
     });
     window.until_closed(child);
 }
@@ -2066,7 +2531,7 @@ fn a_message_waiting_for_a_child_whose_agent_died_starts_the_agent_again() {
             let items = s.conversation.items();
             items
                 .iter()
-                .any(|item| matches!(item, Item::User(sent) if sent.ends_with(text)))
+                .any(|item| matches!(item, Item::User(sent) if sent.text.ends_with(text)))
         });
     }
     window.until_closed(child);
@@ -3382,7 +3847,7 @@ fn ahi_send_opens_a_closed_child_again_under_its_parent() {
         item => panic!("{item:?}"),
     };
     let to = printed["session"].as_str().unwrap().to_owned();
-    let Item::User(from) = &window.items(child)[0] else {
+    let Item::User(Prompt { text: from, .. }) = &window.items(child)[0] else {
         panic!("{:?}", window.items(child))
     };
     let from = from.clone();
@@ -3469,7 +3934,9 @@ fn what_is_sent_while_a_child_reopens_starts_its_turns_in_order() {
     let said: Vec<String> = window.items(child)[1..]
         .iter()
         .filter_map(|item| match item {
-            Item::User(text) => Some(text.split(['>', '<']).nth(2).unwrap().to_owned()),
+            Item::User(Prompt { text, .. }) => {
+                Some(text.split(['>', '<']).nth(2).unwrap().to_owned())
+            }
             _ => None,
         })
         .collect();
@@ -4231,6 +4698,25 @@ fn a_conversation_made_outside_is_opened_with_its_history() {
     let resumed = window.registry.latest().unwrap();
     assert_eq!(window.items(resumed).len(), 6);
     assert_eq!(window.items(resumed)[..4], history);
+}
+
+#[test]
+fn a_prompt_while_a_history_is_read_is_queued_and_sent_after_it() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    home.play(r#"[{"load_session": [{"said": "Fix it"}, {"wait": 1000}]}, "prompt"]"#);
+    let resumed = resume_in_place(&mut window, current, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Working);
+
+    window.prompt(resumed, "then this");
+
+    window.until(resumed, |s| queued(s).eq(["then this"]));
+    window.until(resumed, |s| s.conversation.items().len() == 3 && done(s));
+    assert_eq!(
+        window.items(resumed),
+        [user("Fix it"), user("then this"), reply("then this", true)]
+    );
 }
 
 #[test]
@@ -5920,28 +6406,57 @@ fn a_cancelled_turn_gets_no_correction() {
 }
 
 #[test]
-fn a_letter_that_waits_takes_the_place_of_the_correction() {
+fn the_correction_goes_ahead_of_a_queued_prompt_and_that_ahead_of_a_letter() {
     let home = Home::new(&format!(
-        r#"[{START}, {{"when": ["break", [{BROKEN}, {{"wait": 1000}}]]}}]"#
+        r#"[{START}, {{"when": ["break", [{BROKEN}, {{"wait": 1500}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, to), (child, from)] = parent_and_child(&mut window, &home);
+    let title = window.session(child).title().unwrap().to_owned();
+    let before = window.items(parent).len();
+    window.prompt(parent, "break");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    assert_eq!(home.send(&from, &to, "letter"), "{\"queued\":true}\n");
+    window.prompt(parent, "mine");
+    window.until(parent, |s| queued(s).eq(["mine"]));
+
+    let letter = user(&format!("<ahi from=\"{from} {title}\">letter</ahi>"));
+    window.until(parent, |s| {
+        s.conversation.items()[before..].contains(&letter) && done(s)
+    });
+
+    let said: Vec<&Item> = window.items(parent)[before..]
+        .iter()
+        .filter(|item| matches!(item, Item::User(_) | Item::Correction(_)))
+        .collect();
+    let corrected = Item::Correction(correction(&[UNCLOSED]));
+    assert_eq!(said, [&user("break"), &corrected, &user("mine"), &letter]);
+}
+
+#[test]
+fn a_letter_is_delivered_past_a_held_queue_and_leaves_it_held() {
+    let home = Home::new(&format!(
+        r#"[{START}, {{"when": ["busy", [{{"wait": 60000}}]]}}]"#
     ));
     let mut window = home.window();
     let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
     let before = window.items(parent).len();
-    window.prompt(parent, "break");
-    window.until(parent, |s| s.conversation.status() == Status::Working);
-    assert_eq!(home.send(&from, &to, "one"), "{\"queued\":true}\n");
-    window.until(parent, |s| {
-        s.conversation.items().len() == before + 3 && done(s)
-    });
-    // None for the older turn once the letter's is over, either.
-    window.prompt(parent, "more");
-    window.until(parent, |s| {
-        s.conversation.items().contains(&user("more")) && done(s)
-    });
+    window.prompt(parent, "busy");
+    window.prompt(parent, "mine");
+    window.until(parent, |s| queued(s).eq(["mine"]));
+    assert_eq!(home.send(&from, &to, "letter"), "{\"queued\":true}\n");
 
-    let sent = |item: &Item| matches!(item, Item::Correction(_));
-    let items = window.items(parent);
-    assert!(!items.iter().any(sent), "{items:?}");
+    window.client.send(Request::Cancel { session: parent });
+
+    window.until(parent, |s| {
+        let items = &s.conversation.items()[before..];
+        let letters = items.iter().filter(|item| matches!(item, Item::User(_)));
+        letters.count() == 2 && done(s)
+    });
+    window.settled(&home);
+    assert_eq!(window.queued(parent), ["mine"]);
+    assert!(window.session(parent).queue.held);
+    assert!(!window.items(parent).contains(&user("mine")));
 }
 
 #[test]
@@ -6012,4 +6527,668 @@ fn a_window_that_connects_during_a_turn_goes_on_from_its_time() {
     let elapsed = late.session(id).conversation.turn_elapsed();
     assert!(elapsed >= Some(Duration::from_millis(1100)), "{elapsed:?}");
     assert!(elapsed < Some(Duration::from_secs(20)), "{elapsed:?}");
+}
+
+/// Bytes that read as a PNG, told apart by `mark`.
+fn png(mark: u8) -> Picture {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.push(mark);
+    Picture {
+        mime: ImageKind::Png,
+        data,
+    }
+}
+
+fn composed(text: &str, images: &[Picture]) -> Composed {
+    Composed {
+        text: text.into(),
+        images: images.to_vec(),
+    }
+}
+
+/// The content blocks that an Agent with the step `blocks` got.
+fn blocks(item: &Item) -> serde_json::Value {
+    let Item::Reply { text, .. } = item else {
+        panic!("{item:?}");
+    };
+    serde_json::from_str(text).unwrap()
+}
+
+fn text_block(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "text", "text": text})
+}
+
+fn image_block(picture: &Picture) -> serde_json::Value {
+    serde_json::json!({
+        "type": "image",
+        "data": STANDARD.encode(&picture.data),
+        "mimeType": picture.mime.mime(),
+    })
+}
+
+/// The images of a prompt that the user sent.
+fn images_of(item: &Item) -> &[Image] {
+    let Item::User(Prompt { images, .. }) = item else {
+        panic!("{item:?}");
+    };
+    images
+}
+
+/// How many image files the Server keeps, of all its Sessions.
+fn kept(home: &Home) -> usize {
+    let sessions = std::fs::read_dir(home.directory().join("sessions"));
+    let sessions = sessions.into_iter().flatten().flatten();
+    sessions
+        .map(|session| std::fs::read_dir(session.path().join("images")))
+        .map(|images| images.map_or(0, Iterator::count))
+        .sum()
+}
+
+#[test]
+fn the_agent_gets_the_images_of_a_prompt_and_they_are_there_after_a_restart() {
+    let home = Home::new(r#"[{"load_session": []}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    window.prompt_with(id, "look", &[png(1), png(2)]);
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    window.prompt_with(id, "", &[png(3)]);
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+
+    let items = window.items(id).to_vec();
+    assert_eq!(
+        blocks(&items[1]),
+        serde_json::json!([
+            text_block("look"),
+            image_block(&png(1)),
+            image_block(&png(2))
+        ])
+    );
+    assert_eq!(blocks(&items[3]), serde_json::json!([image_block(&png(3))]));
+    assert_eq!(images_of(&items[0]).len(), 2);
+    assert_eq!(images_of(&items[2]).len(), 1);
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.items(id), items);
+    let file = images_of(&items[0])[1].file.clone();
+    assert_eq!(window.fetch(id, &file), Some(png(2)));
+    assert_eq!(window.fetch(id, "../session.json"), None);
+}
+
+#[test]
+fn images_that_a_prompt_cannot_take_come_back_with_it_and_why() {
+    let home = Home::new(r#"["blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let large = |bytes: usize| {
+        let mut picture = png(0);
+        picture.data.resize(bytes, 0);
+        picture
+    };
+    let not_one = Picture {
+        mime: ImageKind::Png,
+        data: b"%PDF-1.7".to_vec(),
+    };
+
+    for (images, why) in [
+        (vec![png(1); 11], "A prompt can have at most 10 images."),
+        (
+            vec![png(1), large(5 * 1024 * 1024 + 1)],
+            "An image can be at most 5 MB.",
+        ),
+        (
+            vec![not_one],
+            "Only PNG, JPEG, GIF and WebP images can be attached.",
+        ),
+    ] {
+        window.prompt_with(id, "look", &images);
+        let (problems, prompt) = window.given_back();
+        assert_eq!(problems, [why]);
+        assert_eq!(prompt, composed("look", &images));
+    }
+    assert_eq!(window.items(id), []);
+    assert_eq!(kept(&home), 0);
+    // Just within both.
+    let most = [large(5 * 1024 * 1024), png(1)];
+    let images: Vec<Picture> = most.into_iter().cycle().take(10).collect();
+    window.prompt_with(id, "", &images);
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    assert_eq!(images_of(&window.items(id)[0]).len(), 10);
+}
+
+#[test]
+fn a_queued_prompt_takes_its_images_along_back_to_the_window_or_away() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt_with(id, "edit", &[png(1)]);
+    window.prompt_with(id, "delete", &[png(2)]);
+    window.prompt_with(id, "two", &[png(3)]);
+    window.prompt_with(id, "", &[png(4)]);
+    window.prompt(id, "three");
+    window.until(id, |s| queued(s).count() == 5);
+    assert_eq!(kept(&home), 4);
+    let ids: Vec<u64> = window
+        .session(id)
+        .queue
+        .prompts
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let unqueue = |window: &Window, prompt, edit| {
+        window.client.send(Request::Unqueue {
+            session: id,
+            prompt,
+            edit,
+        });
+    };
+
+    unqueue(&window, ids[0], true);
+    let (_, prompt) = window.given_back();
+    unqueue(&window, ids[1], false);
+    window.until(id, |s| queued(s).eq(["two", "", "three"]));
+
+    assert_eq!(prompt, composed("edit", &[png(1)]));
+    assert_eq!(kept(&home), 2);
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(
+        blocks(&window.items(id)[3]),
+        serde_json::json!([
+            text_block("two\n\nthree"),
+            image_block(&png(3)),
+            image_block(&png(4))
+        ])
+    );
+}
+
+#[test]
+fn queued_prompts_go_out_before_a_turn_would_take_more_than_ten_images() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt_with(id, "six", &vec![png(1); 6]);
+    window.prompt_with(id, "four", &vec![png(2); 4]);
+    window.prompt_with(id, "more", &[png(3)]);
+    window.until(id, |s| queued(s).count() == 3);
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until(id, |s| s.conversation.items().len() == 6 && done(s));
+    let items = window.items(id);
+    let taken: Vec<usize> = [&items[2], &items[4]]
+        .map(|item| images_of(item).len())
+        .into();
+    assert_eq!(taken, [10, 1]);
+}
+
+#[test]
+fn closing_a_session_removes_the_images_of_its_queue() {
+    let home = Home::new(r#"[{"await_file": "shown"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    // Else both would wait for it, and go out as one.
+    window.until(id, |s| s.conversation.takes_images.is_some());
+    window.prompt_with(id, "one", &[png(1)]);
+    window.prompt_with(id, "two", &[png(2)]);
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    window.client.send(Request::Close { session: id });
+
+    while !matches!(window.next(), Change::TabClosed { .. }) {}
+    assert_eq!(kept(&home), 1);
+}
+
+#[test]
+fn an_agent_that_takes_no_images_gives_the_prompt_back_and_says_why() {
+    let home = Home::new(r#"["no_images", {"load_session": []}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.until(id, |s| s.conversation.takes_images == Some(false));
+
+    window.prompt_with(id, "look", &[png(1)]);
+
+    let (problems, prompt) = window.given_back();
+    assert_eq!(problems, ["This Agent does not take images."]);
+    assert_eq!(prompt, composed("look", &[png(1)]));
+    assert_eq!(window.items(id), []);
+    assert_eq!(kept(&home), 0);
+    // A window is told so of a restored Session too, which has no Agent running.
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    home.stop();
+    let window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.session(id).conversation.takes_images, Some(false));
+}
+
+#[test]
+fn a_prompt_with_images_waits_for_the_agent_to_say_whether_it_takes_them() {
+    let home = Home::new(r#"[{"slow_start": 500}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    window.prompt_with(id, "look", &[png(1)]);
+
+    window.until(id, |s| queued(s).eq(["look"]));
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    assert_eq!(window.queued(id), [""; 0]);
+
+    home.play(r#"[{"slow_start": 500}, "no_images", "prompt"]"#);
+    let id = window.open_session(&home);
+    window.prompt_with(id, "look", &[png(1)]);
+
+    window.until(id, |s| s.queue.held);
+    assert_eq!(window.queued(id), ["look"]);
+    assert_eq!(window.items(id), []);
+    let prompt = window.session(id).queue.prompts[0].id;
+    window.client.send(Request::Unqueue {
+        session: id,
+        prompt,
+        edit: true,
+    });
+    let (_, prompt) = window.given_back();
+    assert_eq!(prompt, composed("look", &[png(1)]));
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+}
+
+#[test]
+fn the_images_of_a_replayed_history_are_kept_and_shown() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    let data = STANDARD.encode(png(7).data);
+    home.play(&format!(
+        r#"[{{"load_session": [{{"said_image": ["image/png", "{data}"]}}, {{"said": "Fix it"}},
+            {{"reply": "Fixed."}}]}}]"#
+    ));
+
+    let resumed = resume_in_place(&mut window, current, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+
+    let items = window.items(resumed).to_vec();
+    let Item::User(prompt) = &items[0] else {
+        panic!("{items:?}");
+    };
+    assert_eq!((prompt.text.as_str(), prompt.images.len()), ("Fix it", 1));
+    assert_eq!(window.fetch(resumed, &prompt.images[0].file), Some(png(7)));
+}
+
+#[test]
+fn a_restored_session_takes_a_prompt_with_images_once_its_agent_runs_again() {
+    let home = Home::new(r#"[{"load_session": []}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+
+    window.prompt_with(id, "look", &[png(1)]);
+
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(
+        blocks(&window.items(id)[3]),
+        serde_json::json!([text_block("look"), image_block(&png(1))])
+    );
+}
+
+#[test]
+fn a_queued_prompt_keeps_its_images_over_a_restart_until_it_is_deleted_edited_or_sent_on() {
+    let home =
+        Home::new(r#"[{"load_session": []}, {"when": ["long", [{"wait": 60000}]]}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "long");
+    window.prompt_with(id, "delete", &[png(1)]);
+    window.prompt_with(id, "edit", &[png(2)]);
+    window.prompt_with(id, "send", &[png(3)]);
+    window.until(id, |s| queued(s).eq(["delete", "edit", "send"]));
+    home.stop();
+
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+    assert_eq!(window.queued(id), ["delete", "edit", "send"]);
+    assert!(window.session(id).queue.held);
+    assert_eq!(kept(&home), 3);
+    let ids: Vec<u64> = window
+        .session(id)
+        .queue
+        .prompts
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let unqueue = |window: &Window, prompt, edit| {
+        window.client.send(Request::Unqueue {
+            session: id,
+            prompt,
+            edit,
+        });
+    };
+
+    unqueue(&window, ids[0], false);
+    window.until(id, |s| queued(s).eq(["edit", "send"]));
+    window.settled(&home);
+    assert_eq!(kept(&home), 2);
+
+    unqueue(&window, ids[1], true);
+    let (problems, prompt) = window.given_back();
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(prompt, composed("edit", &[png(2)]));
+    window.settled(&home);
+    assert_eq!(kept(&home), 1);
+
+    window.client.send(Request::SendQueued { session: id });
+    window.until(id, |s| {
+        done(s) && matches!(s.conversation.items().last(), Some(Item::Reply { .. }))
+    });
+    let items = window.items(id);
+    assert_eq!(
+        blocks(&items[items.len() - 1]),
+        serde_json::json!([text_block("send"), image_block(&png(3))])
+    );
+    assert_eq!(images_of(&items[items.len() - 2]).len(), 1);
+    assert_eq!(window.queued(id), [""; 0]);
+    assert_eq!(kept(&home), 1);
+}
+
+#[test]
+fn a_prompt_held_for_an_agent_that_takes_no_images_stays_held_when_sent_on() {
+    const WHY: &str = "This Agent does not take images.";
+    let home = Home::new(r#"[{"load_session": []}, {"slow_start": 500}, "no_images", "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt_with(id, "look", &[png(1)]);
+    window.until(id, |s| s.queue.held);
+
+    window.client.send(Request::SendQueued { session: id });
+    window.client.send(Request::AddSpace {
+        directory: home.0.path().into(),
+    });
+    let mut problems = Vec::new();
+    loop {
+        match window.next() {
+            Change::Problem(problem) => problems.push(problem),
+            Change::SpaceAdded { yours: true, .. } => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(problems, [WHY]);
+    let other = home.window();
+    assert!(other.session(id).queue.held);
+    assert_eq!(other.queued(id), ["look"]);
+    assert_eq!(other.items(id), []);
+
+    // Also when its Agent has to be started again, and has yet to say so.
+    home.stop();
+    let mut window = home.window();
+    let id = window.registry.latest().unwrap();
+
+    window.client.send(Request::SendQueued { session: id });
+
+    while !matches!(window.next(), Change::Problem(why) if why == WHY) {}
+    window.until(id, |s| s.queue.held);
+    window.settled(&home);
+    assert_eq!(window.queued(id), ["look"]);
+    assert_eq!(window.items(id), []);
+    assert_eq!(kept(&home), 1);
+}
+
+#[test]
+fn a_queued_command_with_an_image_goes_alone_and_an_unlisted_name_does_not() {
+    let home =
+        Home::new(r#"[{"commands": [["compact", "Compact"]]}, {"await_file": "shown"}, "blocks"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt_with(id, "before", &[png(1)]);
+    window.prompt_with(id, "/compact", &[png(2)]);
+    window.prompt_with(id, "/nope", &[png(3)]);
+    window.prompt(id, "after");
+    window.until(id, |s| {
+        queued(s).count() == 4 && !s.conversation.commands().is_empty()
+    });
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until(id, |s| s.conversation.items().len() == 8 && done(s));
+    let items = window.items(id);
+    for (reply, text, mark) in [
+        (3, "before", 1),
+        (5, "/compact", 2),
+        (7, "/nope\n\nafter", 3),
+    ] {
+        assert_eq!(
+            blocks(&items[reply]),
+            serde_json::json!([text_block(text), image_block(&png(mark))])
+        );
+    }
+}
+
+/// What `ahi-cli` names the Session, which no window is told: that of the directory it is kept in.
+fn key_of(home: &Home, id: SessionId) -> String {
+    let suffix = format!("-{id}");
+    for _ in 0..1000 {
+        let kept = std::fs::read_dir(home.directory().join("sessions"));
+        let mut names = kept.into_iter().flatten().flatten();
+        let key = names.find_map(|entry| {
+            let name = entry.file_name().into_string().unwrap();
+            name.ends_with(&suffix).then_some(name)
+        });
+        if let Some(key) = key {
+            return key;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("Session {id} is not kept")
+}
+
+/// A Session with a Queued Prompt that has an image, and so waits for its Agent, which is as
+/// `configure` has it, to say whether it takes one. A letter is sent to it.
+fn sent_a_letter_as_its_agent_starts(
+    window: &mut Window,
+    home: &Home,
+    configure: impl Fn(&Home),
+) -> (SessionId, Item) {
+    let sender = window.open_session(home);
+    window.prompt(sender, "hello");
+    window.until(sender, |s| s.conversation.items().len() == 2 && done(s));
+    configure(home);
+    let id = window.open_session(home);
+    window.prompt_with(id, "look", &[png(1)]);
+    window.until(id, |s| queued(s).eq(["look"]));
+    let from = key_of(home, sender);
+    let title = window.session(sender).title().unwrap();
+    let letter = user(&format!("<ahi from=\"{from} {title}\">letter</ahi>"));
+
+    let printed = home.send(&from, &key_of(home, id), "letter");
+
+    assert_eq!(printed, "{\"queued\":true}\n");
+    (id, letter)
+}
+
+/// An Agent that takes a while to start, and then takes images.
+fn slow(home: &Home) {
+    home.play(r#"[{"slow_start": 2000}, "prompt"]"#);
+}
+
+/// What the Session was prompted with.
+fn said(items: &[Item]) -> Vec<&Item> {
+    let users = items.iter().filter(|item| matches!(item, Item::User(_)));
+    users.collect()
+}
+
+#[test]
+fn a_letter_waits_for_the_queued_prompts_that_wait_for_their_agent() {
+    let home = Home::new(r#"["prompt"]"#);
+    let mut window = home.window();
+    let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, slow);
+
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    let items = window.items(id);
+    assert_eq!(images_of(&items[0]).len(), 1);
+    assert_eq!(items[2], letter);
+}
+
+#[test]
+fn a_letter_is_delivered_past_queued_prompts_that_turn_out_to_be_held() {
+    let takes_none: fn(&Home) =
+        |home| home.play(r#"[{"slow_start": 2000}, "no_images", "prompt"]"#);
+    // It ends before it says anything, and that of the letter does not.
+    let does_not_start: fn(&Home) = |home| {
+        let config =
+            "[[agents]]\nname = \"Fake\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"sleep 2\"]\n";
+        std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    };
+    for configure in [takes_none, does_not_start] {
+        let home = Home::new(r#"["prompt"]"#);
+        let mut window = home.window();
+        let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, configure);
+        home.play(r#"["prompt"]"#);
+
+        window.until(id, |s| said(s.conversation.items()) == [&letter] && done(s));
+
+        assert_eq!(window.queued(id), ["look"]);
+        assert!(window.session(id).queue.held);
+    }
+}
+
+#[test]
+fn a_letter_is_delivered_once_the_queued_prompts_ahead_of_it_are_deleted() {
+    for left in [None, Some("text")] {
+        let home = Home::new(r#"["prompt"]"#);
+        let mut window = home.window();
+        let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, slow);
+        if let Some(text) = left {
+            window.prompt(id, text);
+            window.until(id, |s| queued(s).eq(["look", text]));
+        }
+        let prompt = window.session(id).queue.prompts[0].id;
+
+        window.client.send(Request::Unqueue {
+            session: id,
+            prompt,
+            edit: false,
+        });
+
+        let expected: Vec<Item> = left.map(user).into_iter().chain([letter]).collect();
+        window.until(id, |s| {
+            said(s.conversation.items()).into_iter().eq(&expected) && done(s)
+        });
+    }
+}
+
+/// A restored Child with an image prompt that waits for its Agent, which is as `configure` has
+/// it, to start. Its one earlier turn completed, and its Parent has a turn open, to wait in.
+fn restored_child_with_a_waiting_prompt(
+    configure: impl Fn(&Home),
+) -> (Home, Window, SessionId, String, String) {
+    let scenario = format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["long", [{{"reply": "on it"}}, {{"wait": 60000}}]]}}]"#
+    );
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let [(parent, from), (child, to)] = parent_and_child(&mut window, &home);
+    home.stop();
+    let mut window = home.window();
+    window.prompt(parent, "long");
+    // Only once its Agent has read the scenario, which `configure` writes over.
+    window.until(parent, |s| {
+        matches!(s.conversation.items().last(), Some(Item::Reply { text, .. }) if text == "on it")
+    });
+    configure(&home);
+    window.prompt_with(child, "look", &[png(1)]);
+    window.until(child, |s| queued(s).eq(["look"]));
+    (home, window, child, from, to)
+}
+
+/// `ahi-cli wait` for the Child `to`, left running.
+fn waiting_for(home: &Home, from: &str, to: &str, timeout: &str) -> std::process::Child {
+    let mut command = home.command(&["wait", to, "--timeout", timeout]);
+    command.env("AHI_SESSION", from).stdout(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// What it printed of the Child.
+fn waited_of(waiting: std::process::Child) -> serde_json::Value {
+    let output = waiting.wait_with_output().unwrap();
+    let printed = last_printed(&String::from_utf8(output.stdout).unwrap());
+    let child = &printed["sessions"][0];
+    serde_json::json!([
+        printed["reason"],
+        child["status"],
+        child["outcome"],
+        child["reply"]
+    ])
+}
+
+#[test]
+fn ahi_wait_waits_for_a_queued_prompt_that_waits_for_its_agent() {
+    for letter in [false, true] {
+        let slow =
+            |home: &Home| home.play(r#"[{"load_session": []}, {"slow_start": 2000}, "prompt"]"#);
+        let (home, _window, _, from, to) = restored_child_with_a_waiting_prompt(slow);
+        if letter {
+            assert_eq!(home.send(&from, &to, "letter"), "{\"queued\":true}\n");
+        }
+
+        // Nothing of the earlier turn is told while the new one is to come.
+        let early = waited_of(waiting_for(&home, &from, &to, "0"));
+        let expected = serde_json::json!(["timeout", "working", null, null]);
+        assert_eq!(early, expected, "letter: {letter}");
+
+        let over = waited_of(waiting_for(&home, &from, &to, "20"));
+        assert_eq!(over[0], "done", "letter: {letter}");
+        assert_eq!(over[2], "completed", "letter: {letter}");
+        let reply = over[3].as_str().expect("the reply of the new turn");
+        assert!(
+            reply.ends_with(if letter { "letter</ahi>" } else { "look" }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn ahi_wait_ends_when_the_waiting_prompt_is_held() {
+    let takes_none: fn(&Home) =
+        |home| home.play(r#"[{"load_session": []}, {"slow_start": 2000}, "no_images", "prompt"]"#);
+    let does_not_start: fn(&Home) = |home| {
+        let config =
+            "[[agents]]\nname = \"Fake\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"sleep 2\"]\n";
+        std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    };
+    for configure in [takes_none, does_not_start] {
+        let (home, mut window, child, from, to) = restored_child_with_a_waiting_prompt(configure);
+
+        let over = waited_of(waiting_for(&home, &from, &to, "20"));
+
+        assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
+        window.until(child, |s| s.queue.held);
+    }
+}
+
+#[test]
+fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
+    let slow =
+        |home: &Home| home.play(r#"[{"load_session": []}, {"slow_start": 60000}, "prompt"]"#);
+    let (home, mut window, child, from, to) = restored_child_with_a_waiting_prompt(slow);
+    let waiting = waiting_for(&home, &from, &to, "20");
+    // No one is told that the Server has taken it.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let prompt = window.session(child).queue.prompts[0].id;
+    window.client.send(Request::Unqueue {
+        session: child,
+        prompt,
+        edit: false,
+    });
+
+    let over = waited_of(waiting);
+    assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
 }

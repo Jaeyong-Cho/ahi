@@ -13,9 +13,11 @@ use crate::config::Agent;
 use crate::connection::{self, Connection, Event, Listed};
 use crate::conversation::{Conversation, Item, Status, TurnEnd};
 use crate::language::tr;
+use crate::prompt::{Composed, Picture, Prompt};
 use crate::protocol::{
     Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
 };
+use crate::queue::Queue;
 use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
     AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceEntry, SpaceLayout, Store,
@@ -68,6 +70,7 @@ pub struct Session {
     /// The name of the Agent in `config.toml`.
     pub agent: String,
     pub conversation: Conversation,
+    pub queue: Queue,
     /// Where its Agent works, which need not be the directory of its Space.
     pub directory: PathBuf,
     /// The Session whose Agent started it, which makes this its Child.
@@ -106,6 +109,8 @@ pub struct Session {
     changed: u64,
     /// Whether the Store is behind.
     unsaved: bool,
+    /// Whether the Store has a record of it.
+    recorded: bool,
     /// Why it takes no prompt, as the Server told the window. The Server itself does not set it.
     pub read_only: Option<ReadOnly>,
     /// Where its tab stands: its number, or that of the Session it was resumed in place of.
@@ -119,6 +124,7 @@ impl Session {
             id,
             agent,
             conversation: Conversation::default(),
+            queue: Queue::default(),
             directory,
             parent: None,
             open: true,
@@ -137,6 +143,7 @@ impl Session {
             created: 0,
             changed: 0,
             unsaved: false,
+            recorded: false,
             read_only: None,
             place: id.0,
         }
@@ -158,6 +165,11 @@ impl Session {
             self.untold = true;
             self.ended_since_start = true;
         }
+    }
+
+    /// Whether it holds anything to store, or has a record that is to follow it.
+    fn worth_saving(&self) -> bool {
+        self.recorded || !self.conversation.items().is_empty() || !self.queue.prompts.is_empty()
     }
 
     /// Whether it has no Agent running and one can be started to go on with it: to load its
@@ -197,6 +209,7 @@ impl Session {
             id: self.id,
             agent: self.agent.clone(),
             conversation: self.conversation.clone(),
+            queue: self.queue.clone(),
             directory: self.directory.clone(),
             parent: self.parent,
             name: self.name.clone(),
@@ -216,7 +229,7 @@ impl Session {
                 .items()
                 .iter()
                 .find_map(|item| match item {
-                    Item::User(text) => text.trim().lines().next().map(str::trim_end),
+                    Item::User(prompt) => prompt.headline(),
                     _ => None,
                 })
         })
@@ -271,10 +284,17 @@ pub enum Change {
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
-    /// A prompt of this window that the Server did not take.
+    /// A prompt for the input of this window: one that the Server did not take, or a Queued Prompt
+    /// to edit.
     Unsent {
         session: SessionId,
-        text: String,
+        prompt: Composed,
+    },
+    /// An image that this window asked for.
+    Image {
+        session: SessionId,
+        file: String,
+        picture: Option<Picture>,
     },
 }
 
@@ -478,10 +498,16 @@ impl Registry {
             let cut_off = record.status.at_work()
                 && record.turn_end.is_none()
                 && !record.acp.as_ref().is_some_and(|acp| acp.unread);
+            // Also that of a Server that was killed in a turn: nothing goes out by itself.
+            let mut queue = record.queue;
+            queue.hold();
             registry.spaces[space].sessions.push(Session {
+                queue,
+                recorded: true,
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
+                    c.takes_images = record.takes_images;
                     c.set_unseen(record.status == Status::Done);
                     c.turn_end = record.turn_end.or(cut_off.then_some(TurnEnd::Cancelled));
                     c
@@ -707,8 +733,23 @@ impl Registry {
                     Change::Nothing
                 }
             }
+            Message::Queue { session, queue } => {
+                if let Some(session) = self.session_mut(session) {
+                    session.queue = queue;
+                }
+                Change::Nothing
+            }
             Message::Problem(problem) => Change::Problem(problem),
-            Message::Unsent { session, text } => Change::Unsent { session, text },
+            Message::Unsent { session, prompt } => Change::Unsent { session, prompt },
+            Message::Image {
+                session,
+                file,
+                picture,
+            } => Change::Image {
+                session,
+                file,
+                picture,
+            },
             Message::Conversations {
                 session,
                 conversations,
@@ -760,6 +801,7 @@ impl Registry {
     fn insert(&mut self, space: usize, session: SessionSnapshot) {
         self.spaces[space].sessions.push(Session {
             conversation: session.conversation,
+            queue: session.queue,
             parent: session.parent,
             terminal: session.terminal,
             picks: session.picks,
@@ -790,7 +832,7 @@ impl Registry {
         }
         for space in &mut self.spaces {
             for session in &mut space.sessions {
-                if !session.unsaved || session.conversation.items().is_empty() {
+                if !session.unsaved || !session.worth_saving() {
                     continue;
                 }
                 let record = Record {
@@ -810,11 +852,16 @@ impl Registry {
                     turn_end: session.conversation.turn_end.clone(),
                     untold: session.untold,
                     prompted: session.prompted,
+                    takes_images: session.conversation.takes_images,
+                    queue: session.queue.clone(),
                     created: session.created,
                     changed: session.changed,
                 };
                 match store.save_session(&session.key, &record, session.conversation.items()) {
-                    Ok(()) => session.unsaved = false,
+                    Ok(()) => {
+                        session.unsaved = false;
+                        session.recorded = true;
+                    }
                     Err(error) => problems.push(error.to_string()),
                 }
             }
@@ -854,7 +901,7 @@ impl Registry {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         self.store.is_some()
             && (self.spaces_unsaved
-                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty())
+                || sessions.any(|s| s.unsaved && s.worth_saving())
                 || self.layout() != self.saved_layout)
     }
 
@@ -898,6 +945,8 @@ impl Registry {
             }
         };
         session.connection = Some(connection);
+        // The Agent that starts says anew.
+        session.conversation.takes_images = None;
         Some(events)
     }
 
@@ -1363,6 +1412,28 @@ impl Registry {
         self.sessions().find(|session| session.id == id)
     }
 
+    /// Takes the prompts of the next turn of `id` out of its queue. See [`Queue::take_turn`].
+    /// One with images waits for an Agent that said it takes them.
+    pub(crate) fn take_queued_turn(&mut self, id: SessionId) -> Option<Prompt> {
+        let session = self.session_mut(id)?;
+        let commands = session.conversation.commands();
+        if session.conversation.takes_images != Some(true)
+            && session.queue.next_has_images(commands)
+        {
+            return None;
+        }
+        let turn = session.queue.take_turn(commands);
+        session.unsaved |= turn.is_some();
+        turn
+    }
+
+    pub(crate) fn queue_mut(&mut self, id: SessionId) -> Option<&mut Queue> {
+        self.session_mut(id).map(|session| {
+            session.unsaved = true;
+            &mut session.queue
+        })
+    }
+
     fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         sessions.find(|session| session.id == id)
@@ -1402,6 +1473,12 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
+                if let Some(store) = &self.store {
+                    let queued = session.queue.prompts.iter();
+                    let images = queued.flat_map(|queued| &queued.prompt.images);
+                    store.remove_images(&session.key, images);
+                }
+                session.queue = Queue::default();
                 let in_turn = session.conversation.turn_open();
                 session.conversation.close();
                 session.note_end(in_turn);
@@ -1452,10 +1529,15 @@ impl Registry {
                     session.unsaved = true;
                 }
             }
+            // Nor does what its Agent can do.
+            Event::TakesImages(takes) => {
+                session.unsaved |= session.conversation.takes_images != Some(*takes);
+            }
             // Seeing it does not change it.
             Event::Seen => session.unsaved = true,
             // Not stored.
             Event::Commands(_)
+            | Event::RecalledImage(_)
             | Event::ClearRequested { .. }
             | Event::Ready
             | Event::Applying
