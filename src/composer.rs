@@ -92,6 +92,8 @@ pub struct Composer {
     /// Set while `/resume` picks: the input then filters what it lists.
     past: Option<Past>,
     turn_open: bool,
+    /// The files of the drag over the window, until it is released or leaves.
+    dragged: Option<ExternalPaths>,
     /// What the owner puts in the row under the input, for the next frame.
     controls: Option<AnyElement>,
     _subscription: Subscription,
@@ -124,6 +126,7 @@ impl Composer {
             dismissed: None,
             past: None,
             turn_open: false,
+            dragged: None,
             controls: None,
             _subscription: subscription,
         }
@@ -463,6 +466,40 @@ impl Composer {
         .detach();
     }
 
+    /// Attaches the files released on the composer. `on_drop` would not after a key: it asks for
+    /// hover, which gpui denies while the last input was the keyboard, and a file drag leaves it so.
+    fn drop_target(cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let left = this.clone();
+                window.on_mouse_event(move |event: &FileDropEvent, _, _, cx| {
+                    if matches!(event, FileDropEvent::Exited) {
+                        left.update(cx, |this, _| this.dragged = None);
+                    }
+                });
+                // Captured: a release anywhere ends the drag, whoever handles it.
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    this.update(cx, |this, cx| {
+                        if let Some(files) = this.dragged.take()
+                            && hitbox.is_hovered_at(event.position, window)
+                        {
+                            this.attach(files.paths(), window, cx);
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     fn button(&self, cx: &mut Context<Self>) -> Button {
         // The past conversation that is selected is something to send too.
         let to_send =
@@ -656,11 +693,15 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
-            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
-                this.attach(files.paths(), window, cx)
-            }))
+            .on_drag_move(
+                cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.dragged = Some(drag.drag(cx).clone());
+                }),
+            )
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
             .child(boxed)
+            // Last, so that nothing of the composer is in front of it.
+            .child(Self::drop_target(cx))
     }
 }
