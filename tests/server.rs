@@ -4875,7 +4875,7 @@ fn a_conversation_of_another_space_is_reopened_in_the_space_of_the_current_sessi
     // Added before the shell of another Space moves there, which would be the one to take.
     let space = window.space(&sub);
     let terminal = window.open_terminal(&home);
-    window.type_in(terminal, "cd sub && claude session\r");
+    window.type_in(terminal, "cd sub; claude session\r");
     let session = window.opened_by_command();
     let acp = answered(&mut window, session, "session");
     window.close(session);
@@ -5303,7 +5303,7 @@ fn conversations_stored_without_space_ids_stay_in_their_space_when_it_moves() {
     let space = &window.registry.spaces()[0];
     let (id, build) = (space.id, space.terminals[0].id);
     window.until_prompt(build);
-    window.type_in(build, "mkdir sub && cd sub && echo moved\r");
+    window.type_in(build, "mkdir sub; cd sub; echo moved\r");
     while window.registry.space(id).unwrap().directory.file_name() != sub.file_name() {
         window.next();
     }
@@ -5637,6 +5637,18 @@ impl Window {
         }
     }
 
+    /// The major version of the PowerShell of the Terminal, which is 5 without PowerShell 7.
+    fn powershell_version(&mut self, terminal: TerminalId) -> String {
+        let told = |screen: &str| {
+            let mut lines = screen.lines();
+            lines.find_map(|line| line.strip_prefix("major=").map(str::to_owned))
+        };
+        let asked = "echo \"major=$($PSVersionTable.PSVersion.Major)\"\r";
+        self.type_in(terminal, asked);
+        self.until_screen(terminal, |screen| told(screen).is_some());
+        told(&self.screen(terminal)).unwrap()
+    }
+
     /// Waits for a line that is `line`, then clears the screen.
     fn until_line(&mut self, terminal: TerminalId, line: &str) {
         self.until_screen(terminal, |screen| screen.lines().any(|l| l == line));
@@ -5661,10 +5673,7 @@ fn a_command_takes_the_tab_of_its_terminal_until_its_session_closes() {
         let terminal = window.open_terminal(&home);
         window.type_in(
             terminal,
-            &format!(
-                "mkdir sub && cd sub && claude cwd; echo back={}\r",
-                status()
-            ),
+            &format!("mkdir sub; cd sub; claude cwd; echo back={}\r", status()),
         );
 
         let session = window.opened_by_command();
@@ -5875,7 +5884,6 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
             ("claude one two", "own claude [one] [two]"),
             ("claude -c -r x", "own claude [-c] [-r] [x]"),
             ("claude --model", "own claude [--model]"),
-            ("claude ''", "own claude []"),
             ("codex exec hi", "own codex [exec] [hi]"),
             ("codex resume --all", "own codex [resume] [--all]"),
             ("echo x | claude hi", "own claude [hi]"),
@@ -5887,6 +5895,15 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
         ] {
             window.type_in(terminal, &format!("{command}\r"));
             window.until_line(terminal, printed);
+        }
+        // Windows PowerShell 5.1 drops an empty argument, so that its `claude ''` is `claude`.
+        if cfg!(windows) && window.powershell_version(terminal) == "5" {
+            window.type_in(terminal, "claude ''\r");
+            let session = window.opened_by_command();
+            window.close(session);
+        } else {
+            window.type_in(terminal, "claude ''\r");
+            window.until_line(terminal, "own claude []");
         }
         assert_eq!(window.sessions().count(), 0, "{shell}");
         home.stop();
@@ -6101,7 +6118,7 @@ fn a_restarted_server_has_its_terminals_in_their_order_with_their_names_and_dire
         let mut window = home.window();
         let first = window.open_terminal(&home);
         let second = window.open_terminal(&home);
-        window.type_in(first, "mkdir sub && cd sub && echo moved\r");
+        window.type_in(first, "mkdir sub; cd sub; echo moved\r");
         window.until_line(first, "moved");
         window.client.send(Request::Rename {
             tab: Tab::Terminal(second),
@@ -6135,7 +6152,7 @@ fn a_restored_session_has_its_place_among_the_tabs_and_closing_it_returns_to_tha
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let first = window.open_terminal(&home);
-    window.type_in(first, "mkdir sub && cd sub && claude cwd\r");
+    window.type_in(first, "mkdir sub; cd sub; claude cwd\r");
     let session = window.opened_by_command();
     answered(&mut window, session, "cwd");
     window.client.send(Request::Seen { session });
@@ -6337,7 +6354,7 @@ fn problem(window: &mut Window) -> String {
 fn cd(window: &mut Window, terminal: TerminalId, directory: &Path) {
     let directory = directory.display();
     let command = if cfg!(windows) {
-        format!("mkdir -Force '{directory}' && cd '{directory}' && echo moved\r")
+        format!("mkdir -Force '{directory}'; cd '{directory}'; echo moved\r")
     } else {
         format!("mkdir -p {directory} && cd {directory} && echo moved\r")
     };
@@ -6502,10 +6519,7 @@ fn a_cleared_session_of_a_command_returns_to_its_shell() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
     let terminal = window.open_terminal(&home);
-    window.type_in(
-        terminal,
-        "mkdir sub && cd sub && claude session; echo back\r",
-    );
+    window.type_in(terminal, "mkdir sub; cd sub; claude session; echo back\r");
     let current = window.opened_by_command();
     answered(&mut window, current, "session");
 

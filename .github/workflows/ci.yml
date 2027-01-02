@@ -92,6 +92,20 @@ jobs:
       # It installs for the user of the runner, which is thrown away.
       - if: runner.os == 'Windows'
         run: cargo test --release --locked --test install_app_windows -- --ignored
+      # Without PowerShell 7, a Terminal runs Windows PowerShell 5.1. The Server takes the `PATH`
+      # of a shell from the registry.
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          function Without($path) {
+            ($path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ pwsh.exe)) }) -join ';'
+          }
+          foreach ($scope in 'Machine', 'User') {
+            $path = Without ([Environment]::GetEnvironmentVariable('Path', $scope))
+            [Environment]::SetEnvironmentVariable('Path', $path, $scope)
+          }
+          $env:Path = Without $env:Path
+          cargo test --release --locked --test server
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
