@@ -7365,3 +7365,29 @@ fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
     let over = waited_of(waiting);
     assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
 }
+
+#[test]
+fn a_server_that_starts_removes_the_records_of_long_closed_sessions() {
+    let home = Home::new("[]");
+    let [old, recent] = [("old", 8), ("recent", 6)].map(|(key, days)| {
+        let session = home.directory().join("sessions").join(key);
+        std::fs::create_dir_all(&session).unwrap();
+        let record = serde_json::json!({
+            "space": 1, "directory": home.0.path(), "agent": "Fake", "acp": null,
+            "title": "hi", "status": "Done", "open": false, "created": 1, "changed": 1
+        });
+        let file = session.join("session.json");
+        std::fs::write(&file, record.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        let age = Duration::from_secs(days * 24 * 60 * 60);
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        session
+    });
+
+    // It has loaded and removed before it answers a window.
+    let _window = home.window();
+
+    assert!(!old.exists());
+    assert!(recent.is_dir());
+}

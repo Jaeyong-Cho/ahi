@@ -1,9 +1,10 @@
 //! The Spaces and the Sessions in each of them. Independent of GPUI.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
     AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceEntry, SpaceLayout, Store,
 };
+
+/// How long the record of a closed Session is kept.
+const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Tells a Session apart from every other one of a [`Registry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -879,6 +883,62 @@ impl Registry {
             match store.save_layout(&layout) {
                 Ok(()) => self.saved_layout = layout,
                 Err(error) => problems.push(error.to_string()),
+            }
+        }
+        problems
+    }
+
+    /// Removes, with its records, every tree of a Session and all below it in which each was
+    /// closed and last saved more than [`KEPT`] before `now`, and returns what went wrong. The
+    /// conversation that the Agent keeps is not touched.
+    pub fn remove_long_closed(&mut self, now: SystemTime) -> Vec<String> {
+        let mut problems = Vec::new();
+        let Some(store) = &self.store else {
+            return problems;
+        };
+        // Not by `changed`, which closing leaves as it was.
+        let long_closed = |session: &Session| {
+            let saved = store.saved_at(&session.key).ok();
+            let age = saved.and_then(|saved| now.duration_since(saved).ok());
+            !session.open && !session.unsaved && age.is_some_and(|age| age > KEPT)
+        };
+        // How many Parents the Session is under, and the topmost of them.
+        let above = |id| {
+            let held = self
+                .ancestors(id)
+                .take_while(|&id| self.session(id).is_some());
+            held.fold((0, id), |(depth, _), parent| (depth + 1, parent))
+        };
+        let mut kept: HashSet<SessionId> = self
+            .sessions()
+            .filter(|session| !long_closed(session))
+            .map(|session| above(session.id).1)
+            .collect();
+        let mut old: Vec<(usize, SessionId, SessionId, String)> = self
+            .sessions()
+            .map(|session| {
+                let (depth, top) = above(session.id);
+                (depth, top, session.id, session.key.clone())
+            })
+            .filter(|(_, top, ..)| !kept.contains(top))
+            .collect();
+        // Children before their Parent.
+        old.sort_by_key(|&(depth, ..)| Reverse(depth));
+        for (_, top, id, key) in old {
+            // One that stays keeps what is above it.
+            if kept.contains(&top) {
+                continue;
+            }
+            match store.remove_session(&key) {
+                Ok(()) => {
+                    for space in &mut self.spaces {
+                        space.sessions.retain(|session| session.id != id);
+                    }
+                }
+                Err(error) => {
+                    problems.push(error.to_string());
+                    kept.insert(top);
+                }
             }
         }
         problems

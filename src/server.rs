@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use smol::channel::{self, Receiver, Sender};
 
@@ -38,6 +38,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How long what a shell prints waits for more of it before the windows are told: one frame.
 const FRAME: Duration = Duration::from_millis(16);
 
+/// How often the records of long-closed Sessions are removed.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How many messages a window may have yet to take before its screens are held back.
 const BACKLOG: usize = 8;
 
@@ -57,6 +60,8 @@ enum Input {
     Flush(TerminalId),
     /// The shell of the Terminal is over.
     Exited(TerminalId),
+    /// A day has passed since the records of long-closed Sessions were last removed.
+    DayPassed,
     /// What an Agent listed, for the [`Request::Conversations`] of this client about the Session.
     Listed(ClientId, SessionId, Result<Vec<Listed>, String>),
     /// What an Agent listed, to continue the last conversation for the command of this client.
@@ -270,6 +275,15 @@ async fn serve(
         clients: HashMap::new(),
         inputs,
     };
+    server.remove_long_closed();
+    let inputs = server.inputs.clone();
+    // Ends when it is dropped, with the Server.
+    let _daily = smol::spawn(async move {
+        loop {
+            smol::Timer::after(DAY).await;
+            let _ = inputs.try_send(Input::DayPassed);
+        }
+    });
     server.restore_terminals();
     let mut save_at = None;
     loop {
@@ -367,6 +381,7 @@ impl Server {
                 self.flush(terminal);
             }
             Input::Exited(terminal) => self.close_terminal(terminal),
+            Input::DayPassed => self.remove_long_closed(),
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
                     self.waited(client, &waiter, Reason::Timeout);
@@ -2172,7 +2187,17 @@ impl Server {
     }
 
     fn save(&mut self) {
-        for problem in self.registry.save() {
+        let problems = self.registry.save();
+        self.report(problems);
+    }
+
+    fn remove_long_closed(&mut self) {
+        let problems = self.registry.remove_long_closed(SystemTime::now());
+        self.report(problems);
+    }
+
+    fn report(&mut self, problems: Vec<String>) {
+        for problem in problems {
             if !self.problems.contains(&problem) {
                 self.problems.push(problem.clone());
                 self.broadcast(|_| Message::Problem(problem.clone()));

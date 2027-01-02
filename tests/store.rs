@@ -2,8 +2,8 @@
 
 mod common;
 
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use ahi::config::Agent;
 use ahi::connection::Event;
@@ -605,4 +605,76 @@ fn a_damaged_line_does_not_move_a_change_to_another_item() {
         ended: true,
     };
     assert_eq!(items(&registry), [Item::User("hi".into()), reply]);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A record as it was last saved `age` ago, with a transcript and an image.
+fn record(store: &Path, key: &str, parent: Option<&str>, open: bool, age: Duration) -> PathBuf {
+    let session = store.join("sessions").join(key);
+    std::fs::create_dir_all(session.join("images")).unwrap();
+    std::fs::write(session.join("images/a.png"), "a").unwrap();
+    std::fs::write(session.join("transcript.jsonl"), "").unwrap();
+    let record = serde_json::json!({
+        "space": 1, "directory": store, "agent": "Fake", "acp": null, "title": "hi",
+        "parent": parent, "status": "Done", "open": open, "created": 1, "changed": 1
+    });
+    let file = session.join("session.json");
+    std::fs::write(&file, record.to_string()).unwrap();
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+    session
+}
+
+#[test]
+fn a_long_closed_parent_and_child_are_removed_for_good() {
+    let (dir, _, _) = temp();
+    let parent = record(dir.path(), "parent", None, false, 8 * DAY);
+    let child = record(dir.path(), "child", Some("parent"), false, 8 * DAY);
+    let mut registry = load(dir.path());
+
+    let problems = registry.remove_long_closed(SystemTime::now());
+
+    assert_eq!(problems, Vec::<String>::new());
+    assert!(!parent.exists() && !child.exists());
+    assert!(registry.spaces()[0].sessions.is_empty());
+    assert!(
+        load(dir.path())
+            .spaces()
+            .iter()
+            .all(|s| s.sessions.is_empty())
+    );
+}
+
+#[test]
+fn a_tree_with_a_recently_closed_or_open_session_stays_whole() {
+    let (dir, _, _) = temp();
+    let sessions = [
+        record(dir.path(), "a", None, false, 8 * DAY),
+        record(dir.path(), "a-old", Some("a"), false, 8 * DAY),
+        record(dir.path(), "a-recent", Some("a"), false, 6 * DAY),
+        record(dir.path(), "b", None, false, 8 * DAY),
+        record(dir.path(), "b-open", Some("b"), true, 8 * DAY),
+    ];
+    let mut registry = load(dir.path());
+
+    let problems = registry.remove_long_closed(SystemTime::now());
+
+    assert_eq!(problems, Vec::<String>::new());
+    assert!(sessions.iter().all(|session| session.is_dir()));
+    assert_eq!(registry.spaces()[0].sessions.len(), 5);
+}
+
+#[test]
+fn a_session_open_for_long_and_closed_just_now_is_kept() {
+    let (dir, _, _) = temp();
+    let session = record(dir.path(), "a", None, true, 8 * DAY);
+    let mut registry = load(dir.path());
+    registry.close(only(&registry));
+    assert_eq!(registry.save(), Vec::<String>::new());
+
+    let problems = registry.remove_long_closed(SystemTime::now());
+
+    assert_eq!(problems, Vec::<String>::new());
+    assert!(session.is_dir());
 }
