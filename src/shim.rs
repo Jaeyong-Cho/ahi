@@ -400,6 +400,9 @@ mod windows {
     /// The file that tells a directory of these programs from those of the user.
     const MARK: &str = "ahi-commands.txt";
 
+    /// Names the PowerShell of the Terminal.
+    const POWERSHELL: &str = "AHI_POWERSHELL";
+
     /// The wrapper of the prompt of the user, which runs after their profile: it puts the commands
     /// first on `PATH` again, and tells the Server by OSC 9;9 where the shell is, which the process
     /// of PowerShell does not follow. The sequence is part of the prompt, which PowerShell writes
@@ -487,13 +490,15 @@ function global:prompt {
         // Not `is_file`, which fails for the alias that the Store installs.
         let has_pwsh = std::env::split_paths(path)
             .any(|directory| directory.join("pwsh.exe").symlink_metadata().is_ok());
-        let mut command = CommandBuilder::new(if has_pwsh {
+        let powershell = if has_pwsh {
             "pwsh.exe"
         } else {
             "powershell.exe"
-        });
+        };
+        let mut command = CommandBuilder::new(powershell);
         command.args(["-NoLogo", "-NoExit", "-Command", PROMPT]);
         command.env(SHIM, ahi.join("shim"));
+        command.env(POWERSHELL, powershell);
         command.env(TERMINAL, terminal);
         command
     }
@@ -531,7 +536,21 @@ function global:prompt {
         }
         // SAFETY: the handler touches nothing.
         unsafe { SetConsoleCtrlHandler(Some(wait_on), 1) };
-        match Command::new(found).args(args).status() {
+        let status = Command::new(&found).args(args).status().or_else(|error| {
+            // A batch file takes no newline. The PowerShell script that npm installs beside it,
+            // which PowerShell itself runs, takes any argument.
+            let script = found.with_extension("ps1");
+            if error.kind() != io::ErrorKind::InvalidInput || !script.is_file() {
+                return Err(error);
+            }
+            let powershell = std::env::var_os(POWERSHELL);
+            Command::new(powershell.unwrap_or_else(|| "powershell.exe".into()))
+                .args(["-NoProfile", "-File"])
+                .arg(script)
+                .args(args)
+                .status()
+        });
+        match status {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(error) => {
                 eprintln!("{name}: {error}");
