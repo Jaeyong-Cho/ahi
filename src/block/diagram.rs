@@ -152,7 +152,13 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     // model.
     let model = SemanticParser::new()
         .parse_diagram_sync(source)
-        .map_err(|error| error.to_string())?
+        .map_err(|error| match error {
+            // A kind that ahi does not draw, so that its Agent can choose one that it does.
+            merman::Error::UnsupportedDiagram { .. } | merman::Error::DetectType(_) => {
+                format!("{error}; {DRAWN}")
+            }
+            _ => error.to_string(),
+        })?
         .model;
     let empty = match &model {
         SemanticDiagramModel::Flowchart(model) => {
@@ -200,16 +206,13 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::XyChartDiagram(layout), SemanticDiagramModel::XyChart(model)) => {
             xychart::draw(&mut draft, layout, model)
         }
-        _ => {
-            return Err(
-                "only flowcharts, sequence diagrams, pie charts and XY charts are drawn".into(),
-            );
-        }
+        _ => return Err(DRAWN.into()),
     }
     Ok(draft.finish())
 }
 
 const TEXT: f64 = 16.0;
+const DRAWN: &str = "only flowcharts, sequence diagrams, pie charts and XY charts are drawn";
 
 #[derive(Deserialize)]
 struct Output {

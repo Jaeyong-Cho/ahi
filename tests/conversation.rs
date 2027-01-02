@@ -188,6 +188,19 @@ fn a_thought_is_no_reply_and_a_closed_conversation_ends_it() {
 }
 
 #[test]
+fn a_replayed_correction_is_known_by_the_marker_of_this_ahi_and_of_an_earlier_one() {
+    for sent in [
+        "[ahi block correction]\nfix",
+        "[ahi mockup correction]\nfix",
+    ] {
+        let mut conversation = Conversation::default();
+        conversation.apply(Event::Recalled(sent.into()));
+
+        assert_eq!(conversation.items(), [Item::Correction(sent.into())]);
+    }
+}
+
+#[test]
 fn a_reply_that_only_thoughts_cut_is_one() {
     let mut conversation = Conversation::default();
     for event in [

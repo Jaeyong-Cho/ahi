@@ -107,6 +107,19 @@ fn a_question_with_a_mockup_that_cannot_be_read_says_where_in_each() {
 }
 
 #[test]
+fn a_question_with_a_diagram_or_layers_that_cannot_be_drawn_is_refused() {
+    let body = "```mermaid\nclassDiagram\n  class A\n```\n\n```layers\n{\"layers\": []}\n```";
+
+    let why = parse(json!({"body": body, "questions": [{"prompt": "Which?", "kind": "text"}]}))
+        .unwrap_err()
+        .to_string();
+
+    let (first, second) = why.split_once('\n').unwrap();
+    assert!(first.starts_with("Diagram 1: "), "{why}");
+    assert_eq!(second, "Layers 1: `layers` is empty");
+}
+
+#[test]
 fn a_question_with_a_mockup_that_can_be_read_is_accepted() {
     let body = "```mockup\n{\"type\": \"text\", \"text\": \"Hi\"}\n```";
 
