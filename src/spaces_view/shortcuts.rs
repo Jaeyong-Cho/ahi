@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use super::{FIRST_AGENT, SpacesView, TERMINALS, heading};
+use super::{SpacesView, heading};
 
 pub(super) struct Shortcuts {
     prefix: Prefix,
@@ -134,15 +134,11 @@ impl SpacesView {
             return;
         }
         match command {
-            Command::NewSpace => self.new_space(window, cx),
+            Command::NewSpace => self.new_space(),
             Command::NewTab => {
-                let Some(space) = self.current_space(cx) else {
-                    return;
-                };
-                if TERMINALS {
-                    return self.open_terminal(space);
+                if let Some(space) = self.current_space(cx) {
+                    self.open_terminal(space);
                 }
-                self.open_session(space, FIRST_AGENT);
             }
             Command::CloseTab => match self.focused() {
                 // A tab ends with its shell, also where a Session takes the place of that.

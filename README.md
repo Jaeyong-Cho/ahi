@@ -9,12 +9,14 @@ record.
 
 ## Terminals
 
-On macOS and Linux, Add Space opens a new Space with your shell in your home directory, without
-asking for a folder: `cd` to where you work. Running `ahi-app` in a directory opens the Space of
+Add Space opens a new Space with your shell in your home directory, without asking for a folder:
+`cd` to where you work. On Windows the shell is PowerShell: 7 where it is installed, else Windows
+PowerShell. Running `ahi-app` in a directory opens the Space of
 that directory. The `+` of a Space opens another terminal. The terminals and conversations of a
 Space are tabs. A new tab, also one of an Agent from the `+` menu, starts where the tab that you last
 had in front in that Space now is. A shell goes on while the window is closed, until it exits, which
-closes its tab, or the Server stops. Windows has no terminals yet.
+closes its tab, or the Server stops. PowerShell tells its directory at each prompt, so a new tab
+starts where its last prompt was.
 
 A Space is named after the directory that its first tab is in, and `~` at home: `cd` there and the
 name follows. Running `ahi-app` in a directory goes to the oldest open Space that is now in it, and adds
@@ -30,7 +32,8 @@ terminal, working in the directory of the shell. `/exit` or closing it returns t
 A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
 `resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
 typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
-bash and POSIX `sh` keep finding the two after your shell files change `PATH`; in another shell, in
+bash, POSIX `sh` and PowerShell keep finding the two after your shell files or profile change
+`PATH`; in another shell, in
 a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
 your own program can win. An alias to the path of a program always runs it.
 
@@ -42,8 +45,8 @@ give it to the shell or the prompt.
 
 | Chord | After `Ctrl+A` | What it does |
 | --- | --- | --- |
-| `N` | | Adds a Space: a shell in your home directory (on Windows, of a folder you pick) |
-| `T` | `c` | Opens a terminal in the Space (on Windows, a conversation) |
+| `N` | | Adds a Space: a shell in your home directory |
+| `T` | `c` | Opens a terminal in the Space |
 | `W` | `x` | Closes the tab, with its shell and conversation, or the Child Session shown |
 | | `&` | Closes the Space: all its terminals and conversations |
 | `1` to `9` | `1` to `9` | Goes to that tab |
@@ -76,8 +79,7 @@ by `/exit` or its close button, returns to its shell; closing its tab ends both.
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured, the menu beside the `+` of a Space offers two (on Windows the menu is the `+` itself,
-and a newly added Space starts with Claude Code):
+configured, the menu beside the `+` of a Space offers two:
 
 - Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
   It needs Node.js 22 or later and a signed-in Claude Code.
@@ -88,10 +90,8 @@ The first start of each downloads it and takes a while.
 
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
 `%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. `icon` is what
-the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left out.
-On Windows, with one Agent, `+` opens a conversation with it at once, and a newly added Space starts
-with the
-first:
+the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left
+out:
 
 ```toml
 [[agents]]

@@ -40,13 +40,6 @@ use crate::update_button::{UpdateButton, restart, warning};
 use panes::Shown;
 use shortcuts::Shortcuts;
 
-/// Whether the Server has Terminals: its shells need to outlive the window, which it does not yet
-/// where there is no socket to listen on.
-const TERMINALS: bool = cfg!(unix);
-
-/// Which of `agents` a Session starts with when the user is not asked.
-const FIRST_AGENT: usize = 0;
-
 /// The border beside the sidebar, while it is dragged. Nothing follows the pointer.
 struct SidebarBorder;
 
@@ -450,14 +443,12 @@ impl SpacesView {
         confirm_end(title, lost, ok, request, requests, window, cx);
     }
 
-    /// Shows the last tab of the Space, which is given a Terminal unless it has one. Where there
-    /// are no Terminals, that is a Session.
+    /// Shows the last tab of the Space, which is given a Terminal unless it has one.
     fn show_space(&mut self, space: SpaceId, window: &mut Window, cx: &mut Context<Self>) {
         let registry = self.registry.read(cx);
         match registry.space(space).and_then(|s| s.tabs().last().copied()) {
             Some(tab) => self.select(tab, window, cx),
-            None if TERMINALS => self.open_terminal(space),
-            None => self.open_session(space, FIRST_AGENT),
+            None => self.open_terminal(space),
         }
     }
 
@@ -570,41 +561,9 @@ impl SpacesView {
         }
     }
 
-    /// A new Space with a shell in the home directory of the Server. Where there are no Terminals,
-    /// the user picks its directory instead.
-    fn new_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if TERMINALS {
-            self.send(Request::NewSpace);
-        } else {
-            self.choose_space(window, cx);
-        }
-    }
-
-    fn choose_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(tr("Add Space", "Space 추가").into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let chosen = chosen.await;
-            // Fails only once the window is gone.
-            let _ = this.update_in(cx, |this, _, cx| match chosen {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(directory) = paths.into_iter().next() {
-                        this.send(Request::AddSpace { directory });
-                    }
-                }
-                Ok(Err(error)) => {
-                    this.problems.push(error.to_string());
-                    cx.notify();
-                }
-                // Cancelled.
-                Ok(Ok(None)) | Err(_) => {}
-            });
-        })
-        .detach();
+    /// A new Space with a shell in the home directory of the Server.
+    fn new_space(&mut self) {
+        self.send(Request::NewSpace);
     }
 
     /// Starts a Session of the Agent at `agent` of `agents`, in the Space.
@@ -758,9 +717,9 @@ impl SpacesView {
                                             .accessibility_label(tr("Add Space", "Space 추가"))
                                             .tooltip(tr("Add Space", "Space 추가"))
                                             .disabled(unattached)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.new_space(window, cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, _| this.new_space()),
+                                            ),
                                     ),
                             )
                             // Only the rows scroll, so that the heading stays in view.
@@ -922,7 +881,7 @@ impl SpacesView {
                         })),
                 ),
             )
-            .children(TERMINALS.then(|| self.new_terminal_button(index, space, cx)))
+            .child(self.new_terminal_button(index, space, cx))
             .children(self.agent_button(index, space.id, &name, cx))
             .into_any_element()
     }
@@ -1001,8 +960,7 @@ impl SpacesView {
             .on_click(cx.listener(move |this, _, _, _| this.open_terminal(space)))
     }
 
-    /// The menu of the Agents that start a Session in the Space at `index`, beside its `+`. Where
-    /// there are no Terminals it is the `+`, and asks which Agent only when there are several.
+    /// The menu of the Agents that start a Session in the Space at `index`, beside its `+`.
     fn agent_button(
         &self,
         index: usize,
@@ -1010,28 +968,18 @@ impl SpacesView {
         name: &str,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if TERMINALS && self.agents.is_empty() {
+        if self.agents.is_empty() {
             return None;
         }
         let button = Button::new(("new-session", index))
             .ghost()
             .xsmall()
-            .icon(if TERMINALS {
-                IconName::ChevronDown
-            } else {
-                IconName::Plus
-            })
-            .disabled(self.agents.is_empty())
+            .icon(IconName::ChevronDown)
             .accessibility_label(tr(
                 format!("New Session in {name}"),
                 format!("{name}에 새 Session"),
             ))
             .tooltip(tr("New Session", "새 Session"));
-        if !TERMINALS && self.agents.len() < 2 {
-            let button = button
-                .on_click(cx.listener(move |this, _, _, _| this.open_session(space, FIRST_AGENT)));
-            return Some(button.into_any_element());
-        }
         let (view, agents) = (cx.entity(), self.agents.clone());
         let menu = button.dropdown_menu(move |menu, window, _| {
             agents
@@ -1272,10 +1220,9 @@ impl Render for SpacesView {
         self.follow_focus(window, cx);
         let width = sidebar_at(self.sidebar_width, window.viewport_size().width.into());
         let view = self.panes.map(|panes| self.main_view(panes, cx));
-        let startable = TERMINALS || !self.agents.is_empty();
-        let hint = !self.connecting && startable;
-        let empty: SharedString = match (self.connecting, startable) {
-            (true, _) => match self.host() {
+        let hint = !self.connecting;
+        let empty: SharedString = match self.connecting {
+            true => match self.host() {
                 Some(host) => tr(
                     format!("Connecting to {host}…"),
                     format!("{host}에 연결하는 중…"),
@@ -1283,7 +1230,7 @@ impl Render for SpacesView {
                 .into(),
                 None => tr("Connecting…", "연결하는 중…").into(),
             },
-            (false, true) => {
+            false => {
                 let chord = if cfg!(target_os = "macos") {
                     "⌘N"
                 } else {
@@ -1295,7 +1242,6 @@ impl Render for SpacesView {
                 )
                 .into()
             }
-            (false, false) => tr("No Agent to start", "시작할 Agent가 없습니다").into(),
         };
         div()
             .relative()

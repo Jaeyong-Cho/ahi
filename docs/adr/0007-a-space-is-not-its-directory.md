@@ -16,4 +16,3 @@ A Space was a directory: the Store, the protocol and the window all found it by 
 - The first tab can be a Session, which has the Space be where its Agent works. When the first tab closes, the next one takes its part.
 - What the Store kept of Spaces by their directories has to be read still.
 - On another Machine, a new Space opens the home directory there, so no path needs to be typed.
-- Windows has no Terminals to `cd` in yet, and keeps the folder picker until it does.
