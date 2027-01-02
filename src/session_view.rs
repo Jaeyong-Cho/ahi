@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
+use ahi::config;
 use ahi::connection::Setting;
 use ahi::conversation::{
     Item, QuestionOutcome, Status, ThoughtLevel, ToolCall, elapsed_text, thought_line,
@@ -22,7 +23,7 @@ use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::assets::IconName as Asset;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
@@ -66,8 +67,14 @@ const SPIN_STEP: Duration = Duration::from_millis(250);
 /// What floats above the status line.
 enum Panel {
     Model(Picker),
+    Thoughts,
     Usage,
 }
+
+/// The level of the Thoughts, which every [`SessionView`] follows.
+pub struct Thoughts(pub ThoughtLevel);
+
+impl Global for Thoughts {}
 
 pub struct SessionView {
     /// Holds the Session: its conversation.
@@ -105,8 +112,9 @@ pub struct SessionView {
     chosen: HashMap<String, bool>,
     /// The same for Tool Groups, by the id of their first tool call.
     chosen_groups: HashMap<String, bool>,
-    /// The Thoughts that the user opened, by the index of their item.
-    opened_thoughts: HashSet<usize>,
+    /// The Thoughts that the user opened or folded, against what their level does by itself, by
+    /// the index of their item.
+    flipped_thoughts: HashSet<usize>,
     /// [`Conversation::loads`](ahi::conversation::Conversation::loads) as last drawn.
     loads: u32,
     /// The rows of the conversation, as last drawn: those that `scroll` counts.
@@ -125,7 +133,7 @@ pub struct SessionView {
     asked: Option<u64>,
     /// Set while the conversation keeps the top of that Question in view, until the user scrolls.
     pinned: bool,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl SessionView {
@@ -156,6 +164,10 @@ impl SessionView {
                 this.take_feedback(cx);
                 cx.notify();
             }),
+            cx.observe_global::<Thoughts>(|this, cx| {
+                this.flipped_thoughts.clear();
+                cx.notify();
+            }),
         ];
         let this = Self {
             registry,
@@ -178,7 +190,7 @@ impl SessionView {
             mockups: Mockups::default(),
             chosen: HashMap::new(),
             chosen_groups: HashMap::new(),
-            opened_thoughts: HashSet::new(),
+            flipped_thoughts: HashSet::new(),
             loads: 0,
             rows: Vec::new(),
             toggled: false,
@@ -746,8 +758,9 @@ impl SessionView {
         .into_any_element()
     }
 
-    /// The one line of the Thought at `index`, which a click opens to its text. `group` is as in
-    /// [`Self::tool_call`].
+    /// The Thought at `index`: its one line, and below it its text while it is open, which it is
+    /// by itself only at [`ThoughtLevel::Full`]. A click on the line opens or folds it. `group` is
+    /// as in [`Self::tool_call`].
     fn thought(
         &self,
         index: usize,
@@ -756,7 +769,8 @@ impl SessionView {
         group: Option<&str>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let open = self.opened_thoughts.contains(&index);
+        let full = cx.global::<Thoughts>().0 == ThoughtLevel::Full;
+        let open = full != self.flipped_thoughts.contains(&index);
         let group = group.map(str::to_owned);
         let muted = cx.theme().muted_foreground;
         let line = Button::new(("thought", index))
@@ -769,12 +783,11 @@ impl SessionView {
             } else {
                 IconName::ChevronRight
             })
-            .label(thought_line(text, ended))
+            // Above its text, the first line stays while the text grows.
+            .label(thought_line(text, ended || open))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if open {
-                    this.opened_thoughts.remove(&index);
-                } else {
-                    this.opened_thoughts.insert(index);
+                if !this.flipped_thoughts.remove(&index) {
+                    this.flipped_thoughts.insert(index);
                 }
                 // Or folding the one item that held its group open would fold the group.
                 if let Some(group) = &group {
@@ -814,6 +827,8 @@ impl SessionView {
     fn tool_group(&self, range: Range<usize>, items: &[Item], cx: &Context<Self>) -> AnyElement {
         let calls: Vec<&ToolCall> = tool_group::calls(&items[range.clone()]).collect();
         let id = calls[0].id.clone();
+        // A group holds hidden Thoughts without showing them.
+        let hidden = cx.global::<Thoughts>().0 == ThoughtLevel::Hidden;
         // What the user opened stays in view, until they fold the group.
         let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {
             calls
@@ -821,14 +836,15 @@ impl SessionView {
                 .any(|call| self.chosen.get(&call.id) == Some(&true))
                 || range
                     .clone()
-                    .any(|index| self.opened_thoughts.contains(&index))
+                    // A group has no Thought in full, so a flipped one here was opened.
+                    .any(|index| self.flipped_thoughts.contains(&index))
         });
         let views = open.then(|| {
             range
                 .clone()
                 .filter_map(|index| match &items[index] {
                     Item::ToolCall(call) => Some(self.tool_call(call, Some(&id), cx)),
-                    Item::Thought { text, ended } => {
+                    Item::Thought { text, ended } if !hidden => {
                         Some(self.thought(index, text, *ended, Some(&id), cx))
                     }
                     _ => None,
@@ -1011,12 +1027,14 @@ fn status_line(
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(h_flex().flex_wrap().gap_1().child(model).child(usage(
-            c,
-            matches!(panel, Some(Panel::Usage)),
-            bars,
-            cx,
-        )));
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .child(model)
+                .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
+                .child(usage(c, matches!(panel, Some(Panel::Usage)), bars, cx)),
+        );
     if c.applying() && c.turn_open() {
         line = line.child(tr(
             "Model settings apply from the next prompt.",
@@ -1047,6 +1065,66 @@ fn status_line(
             );
     }
     line
+}
+
+/// The level of the Thoughts in the status line, and the popover above it that chooses it.
+fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
+    use ThoughtLevel::*;
+
+    let name = |level| match level {
+        Hidden => tr("Hidden", "숨김"),
+        Line => tr("One line", "한 줄"),
+        Full => tr("Full", "전체"),
+    };
+    let level = cx.global::<Thoughts>().0;
+    let current = name(level);
+    let view = cx.entity();
+    Popover::new("thoughts-popover")
+        .anchor(Anchor::BottomLeft)
+        .open(open)
+        .on_open_change(cx.listener(|this, &open, window, cx| {
+            if open {
+                this.panel = Some(Panel::Thoughts);
+                cx.notify();
+            } else if matches!(this.panel, Some(Panel::Thoughts)) {
+                // Else another panel has taken its place.
+                this.close_panel(window, cx);
+            }
+        }))
+        .trigger(Button::new("thoughts").ghost().xsmall().label(tr(
+            format!("Thoughts: {current} ▾"),
+            format!("추론: {current} ▾"),
+        )))
+        .content(move |_, _, _| {
+            v_flex()
+                .gap_1()
+                .text_xs()
+                .children([Hidden, Line, Full].map(|choice| {
+                    let view = view.clone();
+                    let mark = if choice == level { "✓ " } else { "" };
+                    Button::new(choice.code())
+                        .ghost()
+                        .xsmall()
+                        .selected(choice == level)
+                        .label(format!("{mark}{}", name(choice)))
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.close_panel(window, cx));
+                            if choice != level {
+                                choose_thoughts(choice, cx);
+                            }
+                        })
+                }))
+        })
+}
+
+/// Has every Session show the Thoughts at `level`, from now on too.
+fn choose_thoughts(level: ThoughtLevel, cx: &mut App) {
+    cx.set_global(Thoughts(level));
+    if let Some(file) = crate::config_file()
+        && let Err(error) = config::save_thoughts(&file, level)
+    {
+        eprintln!("could not save {}: {error}", file.display());
+    }
 }
 
 /// The usage in the status line, and the popover above it with the details.
@@ -1163,7 +1241,7 @@ fn count(tokens: Option<u64>) -> String {
 }
 
 /// The end of the conversation while the Agent works: the line of its Thought, while one is
-/// written. Background work has no turn to time.
+/// written and shows as one line. Background work has no turn to time.
 fn working_row(spun: u8, thought: Option<String>, elapsed: Option<Duration>, cx: &App) -> Div {
     // It stands still for a user who asked for less motion.
     let eighths = if cx.reduce_motion() { 0 } else { spun };
@@ -1232,8 +1310,11 @@ impl Render for SessionView {
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.status() == Status::Working;
         let elapsed = session.conversation.turn_elapsed();
+        let level = cx.global::<Thoughts>().0;
         let thought = match session.conversation.items().last() {
-            Some(Item::Thought { text, ended: false }) if working => {
+            Some(Item::Thought { text, ended: false })
+                if working && level == ThoughtLevel::Line =>
+            {
                 Some(thought_line(text, false)).filter(|line| !line.is_empty())
             }
             _ => None,
@@ -1241,7 +1322,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.loads, session.conversation.loads())
             != session.conversation.loads()
         {
-            self.opened_thoughts.clear();
+            self.flipped_thoughts.clear();
         }
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
@@ -1255,7 +1336,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        self.rows = tool_group::rows(session.conversation.items(), working, ThoughtLevel::Line);
+        self.rows = tool_group::rows(session.conversation.items(), working, level);
         let pinned_row = waiting
             .first()
             .filter(|_| self.pinned)

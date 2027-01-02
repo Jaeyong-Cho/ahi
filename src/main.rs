@@ -30,6 +30,7 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::*;
+use session_view::Thoughts;
 use spaces_view::SpacesView;
 use update_button::UpdateButton;
 
@@ -202,6 +203,7 @@ fn main() -> ExitCode {
             // An empty path loads as a missing file does.
             let config = Config::load(&config_file().unwrap_or_default());
             select_language(config.language.unwrap_or_else(Language::system));
+            cx.set_global(Thoughts(config.thoughts));
             let options = WindowOptions {
                 // Ties the window to its desktop entry on Linux.
                 app_id: Some("ahi".into()),
