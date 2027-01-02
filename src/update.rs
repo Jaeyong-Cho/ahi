@@ -163,7 +163,7 @@ catch {{
 /// What the command printed, or the last thing it said when it failed.
 fn run(command: &mut Command) -> io::Result<String> {
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(command, crate::CREATE_NO_WINDOW);
+    crate::without_window(command);
     let output = command.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

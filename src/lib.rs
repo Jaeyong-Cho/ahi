@@ -36,3 +36,9 @@ pub mod usage;
 /// For a program that is run on Windows: no console flashes up.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Has `command` run with [`CREATE_NO_WINDOW`], as the window has no console.
+#[cfg(windows)]
+fn without_window(command: &mut std::process::Command) {
+    std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
+}

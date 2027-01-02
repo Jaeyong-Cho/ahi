@@ -145,7 +145,7 @@ impl SpacesView {
             return;
         }
         match command {
-            Command::NewSpace => self.new_space(),
+            Command::NewSpace => self.send(Request::NewSpace),
             Command::NewTab => {
                 if let Some(space) = self.current_space(cx) {
                     self.open_terminal(space);

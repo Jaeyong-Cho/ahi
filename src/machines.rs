@@ -98,7 +98,7 @@ fn read(file: &Path, home: &Path, depth: usize, found: &mut Vec<(String, bool)>)
     let Ok(text) = fs::read_to_string(file) else {
         return;
     };
-    // PowerShell 5 writes a byte order mark, which `ssh` reads past.
+    // PowerShell 5 writes a byte order mark, which the OpenSSH of macOS does not read past.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     // Where those that the current `Host` line names start and end.
     let mut block = 0..0;

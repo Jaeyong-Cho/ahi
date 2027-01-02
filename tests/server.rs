@@ -783,7 +783,10 @@ fn a_program_with_a_window_of_its_own_outlives_the_server() {
     let home = Home::new("[]");
     let mut window = home.window();
     let id = window.open_terminal(&home);
-    window.type_in(id, "$p = Start-Process notepad -PassThru; echo pid=$($p.Id)\r");
+    window.type_in(
+        id,
+        "$p = Start-Process notepad -PassThru; echo pid=$($p.Id)\r",
+    );
     let pid = printed_pid(&mut window, id);
     assert!(is_running(&pid));
 
@@ -2642,7 +2645,7 @@ fn a_child_whose_ahi_start_is_killed_before_it_started_is_removed() {
 
 #[test]
 fn closing_the_parent_of_a_child_that_has_yet_to_start_refuses_its_start() {
-    let (home, mut window, parent, key) = asker("");
+    let (home, window, parent, key) = asker("");
     home.play(r#"["status","model",{"slow_select":2000}]"#);
     let starting = home.starting(&key);
 
@@ -3763,7 +3766,8 @@ fn korean_reaches_ahi_ask_from_powershell_as_the_instructions_say() {
     let from = instructions
         .find("$OutputEncoding")
         .expect("no PowerShell in the instructions");
-    let to = from + instructions[from..].find("'@ | ahi-cli ask").unwrap() + "'@ | ahi-cli ask".len();
+    let to =
+        from + instructions[from..].find("'@ | ahi-cli ask").unwrap() + "'@ | ahi-cli ask".len();
     let typed = instructions[from..to].replace(
         "<JSON>",
         r#"{"body": "한글 본문", "questions": [{"prompt": "어느 것?", "kind": "text"}]}"#,
@@ -5740,21 +5744,29 @@ fn an_agent_installed_after_the_server_started_is_found() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
     };
+    // Not there yet, which the user is told, with what to do.
+    let id = window.open_session_as(&home, "Later");
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2 && done(s));
+
     // As an installer does.
     powershell(
         "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          [Environment]::SetEnvironmentVariable('Path', $old + ';' + $env:ADDED, 'User')",
     );
-
-    let id = window.open_session_as(&home, "Later");
-    window.prompt(id, "hi");
-    window.until(id, |s| s.conversation.items().len() >= 2 && done(s));
+    window.prompt(id, "again");
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
 
     powershell(
         "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          [Environment]::SetEnvironmentVariable('Path', $old.Replace(';' + $env:ADDED, ''), 'User')",
     );
-    assert_eq!(window.items(id)[1], reply("here", true));
+    assert_eq!(
+        window.items(id)[3],
+        reply("here", true),
+        "{:?}",
+        window.items(id)
+    );
 }
 
 #[test]
@@ -7111,13 +7123,21 @@ fn closing_asks_nothing_at_an_idle_prompt_of_powershell() {
     window.type_in(terminal, "echo after\r");
     until_prompt_after(&mut window, terminal, "after");
     window.type_in(terminal, "\u{3}");
-    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "Ctrl+C");
+    assert_eq!(
+        window.ask_close(Closing::Terminal(terminal)),
+        None,
+        "Ctrl+C"
+    );
 
     let (terminal, session) = typed(&mut window, &home, "claude session");
     answered(&mut window, session, "session");
     window.close(session);
     window.until_screen(terminal, |screen| prompts(screen) == 2);
-    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "claude");
+    assert_eq!(
+        window.ask_close(Closing::Terminal(terminal)),
+        None,
+        "claude"
+    );
 }
 
 #[test]
@@ -8524,7 +8544,7 @@ fn ahi_wait_ends_when_the_waiting_prompt_is_held() {
 fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
     let slow =
         |home: &Home| home.play(r#"[{"load_session": []}, {"slow_start": 60000}, "prompt"]"#);
-    let (home, mut window, child, from, to) = restored_child_with_a_waiting_prompt(slow);
+    let (home, window, child, from, to) = restored_child_with_a_waiting_prompt(slow);
     let waiting = waiting_for(&home, &from, &to, "20");
     // No one is told that the Server has taken it.
     std::thread::sleep(Duration::from_millis(500));

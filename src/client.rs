@@ -113,9 +113,9 @@ pub fn remote(machine: &Machine) -> io::Result<(Client, Snapshot)> {
 /// Attaches to the Server that `command` carries on its standard input and output, as `ahi-cli
 /// connect` does.
 pub fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
-    // The window has no console, and one would flash up for `ssh`.
+    // Else a console would flash up for `ssh`.
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::CREATE_NO_WINDOW);
+    crate::without_window(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

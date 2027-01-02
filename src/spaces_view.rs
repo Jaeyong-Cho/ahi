@@ -582,11 +582,6 @@ impl SpacesView {
         }
     }
 
-    /// A new Space with a shell in the home directory of the Server.
-    fn new_space(&mut self) {
-        self.send(Request::NewSpace);
-    }
-
     /// Starts a Session of the Agent at `agent` of `agents`, in the Space.
     fn open_session(&self, space: SpaceId, agent: usize) {
         let Some(agent) = self.agents.get(agent) else {
@@ -739,7 +734,10 @@ impl SpacesView {
                                             .tooltip(tr("Add Space", "Space 추가"))
                                             .disabled(unattached)
                                             .on_click(
-                                                cx.listener(|this, _, _, _| this.new_space()),
+                                                // With a shell in the home directory of the Server.
+                                                cx.listener(|this, _, _, _| {
+                                                    this.send(Request::NewSpace)
+                                                }),
                                             ),
                                     ),
                             )
@@ -1250,7 +1248,6 @@ impl Render for SpacesView {
         self.follow_focus(window, cx);
         let width = sidebar_at(self.sidebar_width, window.viewport_size().width.into());
         let view = self.panes.map(|panes| self.main_view(panes, cx));
-        let hint = !self.connecting;
         let empty: SharedString = match self.connecting {
             true => match self.host() {
                 Some(host) => tr(
@@ -1324,7 +1321,7 @@ impl Render for SpacesView {
                             div()
                                 .p_4()
                                 // The hint on what to do is in the middle of the empty screen.
-                                .when(hint, |this| {
+                                .when(!self.connecting, |this| {
                                     this.flex_1().flex().items_center().justify_center()
                                 })
                                 .text_color(cx.theme().muted_foreground)
