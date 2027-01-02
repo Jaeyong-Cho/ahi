@@ -279,8 +279,7 @@ impl SessionView {
         if text.trim().strip_prefix('/') == Some(RESUME) {
             // It fails once the Server is gone, and the text stays.
             let request = Request::Conversations { session: self.id };
-            if session.conversation.status().turn_open() || self.requests.try_send(request).is_err()
-            {
+            if session.conversation.turn_open() || self.requests.try_send(request).is_err() {
                 return;
             }
             self.composer.update(cx, |composer, cx| {
@@ -295,7 +294,7 @@ impl SessionView {
         let settings = conversation.offered_settings();
         match model_command::interpret(text, settings, conversation.applying()) {
             ModelCommand::Pass => {
-                if session.conversation.status().turn_open() {
+                if session.conversation.turn_open() {
                     return;
                 }
                 let prompt = Request::Prompt {
@@ -464,7 +463,7 @@ impl SessionView {
 
     fn cancel(&self, cx: &App) {
         if let Some(session) = self.registry.read(cx).session(self.id)
-            && session.conversation.status().turn_open()
+            && session.conversation.turn_open()
         {
             let session = self.id;
             let _ = self.requests.try_send(Request::Cancel { session });
@@ -482,7 +481,7 @@ impl SessionView {
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
-        let turn_open = session.conversation.status().turn_open();
+        let turn_open = session.conversation.turn_open();
         let prompt = session.read_only.is_none() && !self.composer.read(cx).is_empty(cx);
         let press = CtrlCContext {
             mac: cfg!(target_os = "macos"),
@@ -845,7 +844,7 @@ fn status_line(
             bars,
             cx,
         )));
-    if c.applying() && c.status().turn_open() {
+    if c.applying() && c.turn_open() {
         line = line.child(tr(
             "Model settings apply from the next prompt.",
             "모델 설정은 다음 프롬프트부터 적용됩니다.",
@@ -1038,7 +1037,7 @@ impl Render for SessionView {
         let name = &session.agent;
         let placeholder: SharedString =
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
-        let working = session.conversation.status() == Status::Working;
+        let working = session.status() == Status::Working;
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
         if std::mem::replace(&mut self.keyed, pending) != pending

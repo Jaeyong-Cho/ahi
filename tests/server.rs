@@ -321,6 +321,137 @@ fn prompted_pid(window: &mut Window, id: SessionId) -> String {
     }
 }
 
+/// The ids and outcomes of the Sessions that the last `ahi wait` of the last Reply printed.
+fn told(window: &Window, parent: SessionId) -> Vec<(String, serde_json::Value)> {
+    let printed = last_printed(window.reply_of(parent));
+    let sessions = printed["sessions"].as_array();
+    let sessions = sessions.unwrap_or_else(|| panic!("{printed}")).iter();
+    sessions
+        .map(|s| (s["id"].as_str().unwrap().to_owned(), s["outcome"].clone()))
+        .collect()
+}
+
+/// Prompts `id` and waits for the end of the turn that it starts.
+fn turn_of(window: &mut Window, id: SessionId, text: &str) {
+    let before = window.items(id).len();
+    window.prompt(id, text);
+    window.until(id, |s| s.conversation.items().len() > before + 1 && done(s));
+}
+
+#[test]
+fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(_, _), (child, to)] = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: child });
+    // Still untold after a restart.
+    home.stop();
+    home.play(&format!(
+        r#"[{{"load_session": []}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}},
+            {{"when": ["one", [{{"ahi": ["wait", "{to}"]}}]]}},
+            {{"when": ["more", [{{"ahi": ["start", "long"]}}, {{"ahi": ["wait", "--timeout", "1"]}}]]}},
+            {{"when": ["long", [{{"wait": 60000}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent_now = window.registry.latest().unwrap();
+    assert_eq!(window.items(parent_now)[0], user("go"));
+
+    turn_of(&mut window, parent_now, "all");
+    assert_eq!(
+        told(&window, parent_now),
+        [(to.clone(), "completed".into())]
+    );
+
+    // Told, so not again without ids, also after a restart.
+    home.stop();
+    let mut window = home.window();
+    let parent = window.registry.latest().unwrap();
+    turn_of(&mut window, parent, "all");
+    let said = window.reply_of(parent);
+    assert!(said.contains("no Child Session"), "{said}");
+
+    // By its id it is.
+    turn_of(&mut window, parent, "one");
+    assert_eq!(told(&window, parent), [(to.clone(), "completed".into())]);
+
+    // And one that goes on is waited for without it.
+    turn_of(&mut window, parent, "more");
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["reason"], "timeout", "{printed}");
+    assert_eq!(told(&window, parent).len(), 1, "{printed}");
+}
+
+#[test]
+fn a_wait_by_id_of_another_session_leaves_a_child_for_its_parent_to_be_told_of() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    home.play(&format!(r#"[{{"ahi": ["wait", "{to}"]}}]"#));
+    let other = window.open_session(&home);
+    turn_of(&mut window, other, "one");
+    assert_eq!(told(&window, other), [(to.clone(), "completed".into())]);
+    window.client.send(Request::Close { session: child });
+
+    turn_of(&mut window, parent, "all");
+    assert_eq!(told(&window, parent), [(to, "completed".into())]);
+}
+
+#[test]
+fn ahi_wait_tells_of_a_child_closed_in_its_turn_as_cancelled() {
+    let home = Home::new(&format!(
+        r#"[{START},
+            {{"when": ["long", [{{"wait": 60000}}]]}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    // Told of the turn that ended, and then of the one that the closing ends.
+    turn_of(&mut window, parent, "all");
+    window.prompt(child, "long");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    window.client.send(Request::Close { session: child });
+
+    turn_of(&mut window, parent, "all");
+    assert_eq!(told(&window, parent), [(to, "cancelled".into())]);
+}
+
+#[test]
+fn ahi_wait_tells_of_a_turn_cut_off_by_a_server_stop_as_cancelled() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START},
+            {{"when": ["long", [{{"wait": 60000}}]]}},
+            {{"when": ["all", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let [(parent, _), (child, to)] = parent_and_child(&mut window, &home);
+    // Told of the turn that ended, so that only the one cut off is yet to be told.
+    turn_of(&mut window, parent, "all");
+    window.prompt(child, "long");
+    window.until(child, |s| s.conversation.status() == Status::Working);
+    home.stop();
+
+    let mut window = home.window();
+    let child = window.sessions().find(|s| s.parent.is_some()).unwrap().id;
+    window.client.send(Request::Close { session: child });
+    window.until_closed(child);
+    let parent = window.registry.latest().unwrap();
+    turn_of(&mut window, parent, "all");
+
+    assert_eq!(told(&window, parent), [(to, "cancelled".into())]);
+}
+
 #[test]
 fn a_session_of_a_killed_server_is_restored_with_its_turn_closed() {
     let home = Home::new(
@@ -738,6 +869,17 @@ fn a_server_of_another_version_is_stopped() {
     assert_eq!(server.join().unwrap(), [r#""stop""#]);
 }
 
+/// The line that answers a hello.
+fn hello(home: &Home) -> String {
+    let mut stream = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
+    stream
+        .write_all(b"{\"hello\":{\"version\":\"0.0.0\"}}\n")
+        .unwrap();
+    let mut said = String::new();
+    BufReader::new(stream).read_line(&mut said).unwrap();
+    said
+}
+
 #[test]
 fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 60000}]"#);
@@ -748,12 +890,7 @@ fn the_hello_of_the_server_says_how_many_sessions_and_shells_would_end() {
     window.prompt(working, "hi");
     window.until(working, |s| s.conversation.items().len() == 2);
 
-    let mut stream = UnixStream::connect(home.directory().join(client::SOCKET)).unwrap();
-    stream
-        .write_all(b"{\"hello\":{\"version\":\"0.0.0\"}}\n")
-        .unwrap();
-    let mut said = String::new();
-    BufReader::new(stream).read_line(&mut said).unwrap();
+    let said = hello(&home);
 
     assert_eq!(
         said,
@@ -817,7 +954,7 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
     let home = Home::new(
         r#"[
             {"when": ["go", [{"ahi": ["start", "count\nthe files"]}]]},
-            {"when": ["count\nthe files", ["cwd"]]},
+            {"when": ["count\nthe files", [{"await_file": "shown"}, "cwd"]]},
             {"when": ["more", [{"reply": "yes"}]]}
         ]"#,
     );
@@ -831,6 +968,7 @@ fn ahi_start_opens_a_child_session_of_the_session_that_ran_it() {
     window.prompt(parent, "go");
 
     let child = window.child();
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
 
@@ -895,7 +1033,7 @@ fn children_of_children_are_restored_as_the_same_tree() {
             {"load_session": []},
             {"when": ["go", [{"ahi": ["start", "child", "--title", "Child", "--directory", "work"]}]]},
             {"when": ["child", ["cwd", {"ahi": ["start", "grandchild"]}]]},
-            {"when": ["grandchild", ["cwd"]]},
+            {"when": ["grandchild", [{"await_file": "shown"}, "cwd"]]},
             {"when": ["other", []]}
         ]"#,
     );
@@ -910,6 +1048,8 @@ fn children_of_children_are_restored_as_the_same_tree() {
     let child = window.child();
     window.prompt(other, "other");
     let grandchild = window.child();
+    // Which keeps the Child above it open too.
+    window.hold_open(&home, grandchild);
     window.until(grandchild, |s| s.conversation.items().len() == 2 && done(s));
 
     let shown = [(0, "go"), (1, "Child"), (2, "grandchild"), (0, "other")];
@@ -1014,7 +1154,7 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     let home = home_with_defaults(
         r#"["status",{"load_session":[]},
             {"when":["go",[{"ahi":["start","task","--model","b","--effort","High"]}]]},
-            "model_settings"]"#,
+            {"await_file": "shown"}, "model_settings"]"#,
         defaults,
     );
     let file = home.directory().join("agent-model-defaults.json");
@@ -1024,6 +1164,7 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     window.prompt(parent, "go");
 
     let child = window.child();
+    window.hold_open(&home, child);
     window.until(child, |s| done(s) && s.conversation.items().len() == 2);
 
     assert_eq!(window.reply_of(child), "b/High/128K");
@@ -1031,7 +1172,6 @@ fn ahi_start_chooses_the_model_and_effort_of_the_child_over_the_defaults() {
     assert_eq!(std::fs::read(&file).unwrap(), saved);
 
     // Reopened, it keeps them, even if its Agent forgot.
-    window.client.close();
     home.stop();
     forget(&home);
     let mut window = home.window();
@@ -1139,6 +1279,7 @@ fn child_started_with(home: &Home, window: &mut Window) -> SessionId {
     let parent = window.open_session(home);
     window.prompt(parent, "go");
     let child = window.child();
+    window.hold_open(home, child);
     window.until(child, |s| done(s) && s.conversation.items().len() == 2);
     window.until(parent, done);
     child
@@ -1160,7 +1301,7 @@ fn with_role(options: &str) -> String {
     format!(
         r#"["status","roles",{{"load_session":[]}},
             {{"when":["go",[{{"ahi":["start","task",{options}]}}]]}},
-            "role","model_settings"]"#
+            {{"await_file": "shown"}},"role","model_settings"]"#
     )
 }
 
@@ -1177,7 +1318,6 @@ fn ahi_start_gives_the_child_its_role_and_keeps_it_when_reopened() {
     window.until(child, |s| {
         s.conversation.settings.iter().any(|s| s.current == "b")
     });
-    window.client.close();
 
     // The Role's model stays, as no one chose another, and so does what the user chose since.
     let (_window, _, said) = reopened_child(&home);
@@ -1192,7 +1332,6 @@ fn ahi_start_chooses_the_model_over_that_of_the_role() {
     let mut window = home.window();
     let child = child_started_with(&home, &mut window);
     assert_eq!(window.reply_of(child), "reviewer/aa/Medium/32K");
-    window.client.close();
 
     let (_window, _, said) = reopened_child(&home);
 
@@ -1217,7 +1356,6 @@ fn a_role_that_is_gone_when_the_child_reopens_is_reported() {
     let home = Home::new(&with_role(r#""--role","reviewer""#));
     let mut window = home.window();
     child_started_with(&home, &mut window);
-    window.client.close();
     home.stop();
     home.play(r#"["status",{"load_session":[]},"model"]"#);
 
@@ -1249,7 +1387,6 @@ fn a_role_child_without_an_acp_session_reports_its_gone_role_and_takes_the_rest(
     let home = Home::new(&with_role(r#""--role","reviewer","--model","b""#));
     let mut window = home.window();
     child_started_with(&home, &mut window);
-    window.client.close();
     home.stop();
     // As a record whose Agent never made a session.
     for entry in std::fs::read_dir(home.directory().join("sessions")).unwrap() {
@@ -1396,11 +1533,12 @@ fn closing_the_parent_of_a_child_that_has_yet_to_start_refuses_its_start() {
 }
 
 /// Lets an Agent start a Child that is prompted with the id of its Parent, and returns both, each
-/// with its id as `ahi` knows it.
+/// with its id as `ahi` knows it. The window shows the Child, which so stays open.
 fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2] {
     let parent = window.open_session(home);
     window.prompt(parent, "go");
     let child = window.child();
+    window.hold_open(home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     window.until(child, |s| !s.conversation.items().is_empty() && done(s));
     let printed: serde_json::Value = serde_json::from_str(window.reply_of(parent)).unwrap();
@@ -1411,12 +1549,14 @@ fn parent_and_child(window: &mut Window, home: &Home) -> [(SessionId, String); 2
     [(parent, parent_key.clone()), (child, child_key)]
 }
 
-/// Starts the Child of [`parent_and_child`].
-const START: &str = r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}"#;
+/// Starts the Child of [`parent_and_child`], and keeps its turn from ending, and so the Child from
+/// closing, until [`Window::hold_open`].
+const START: &str =
+    r#"{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}, {"await_file": "shown"}"#;
 
 #[test]
 fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
-    let home = Home::new(&format!("[{START}]"));
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}]"#);
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "hello");
@@ -1498,7 +1638,7 @@ fn ahi_send_to_a_busy_session_is_queued_for_the_turns_after() {
 
 #[test]
 fn a_skill_sent_by_ahi_send_reaches_the_agent_by_its_own_name() {
-    let home = Home::new(&format!("[{START}]"));
+    let home = Home::new(r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION"]}]]}]"#);
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "hello");
@@ -1507,10 +1647,11 @@ fn a_skill_sent_by_ahi_send_reaches_the_agent_by_its_own_name() {
     home.play(
         r#"[{"commands": [["$commit", "Commit"]]},
             {"when": ["busy", [{"wait": 1000}]]},
-            "prompt"]"#,
+            {"await_file": "shown"}, "prompt"]"#,
     );
     window.prompt(parent, "go");
     let child = window.child();
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
     let printed: serde_json::Value = match &window.items(parent)[2] {
@@ -1567,7 +1708,7 @@ fn ahi_send_that_cannot_be_delivered_says_why_and_is_not_queued() {
 #[test]
 fn a_title_or_text_does_not_break_the_wrapper_of_what_is_sent() {
     let home = Home::new(
-        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}]"#,
+        r#"[{"when": ["go", [{"ahi": ["start", "$AHI_SESSION", "--title", "the \"a\" one"]}]]}, {"await_file": "shown"}]"#,
     );
     let mut window = home.window();
     let [(parent, to), (_, from)] = parent_and_child(&mut window, &home);
@@ -1607,13 +1748,13 @@ fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
         {"when": ["fast", [{"reply": "quick"}]]},
         {"when": ["slow", [{"wait": 60000}]]},
         {"when": ["later", [{"wait": 1000}, {"reply": "late"}]]}"#;
-    let session = |id: &str, status: &str, reply: serde_json::Value| serde_json::json!({"id": id, "status": status, "reply": reply});
+    let session = |id: &str, status: &str, reply: serde_json::Value, outcome: serde_json::Value| serde_json::json!({"id": id, "status": status, "reply": reply, "outcome": outcome});
 
     let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["start", "fast"]}, {"ahi": ["wait"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "done", "sessions": [
-        session(&ids[0], "working", None::<&str>.into()),
-        session(&ids[1], "done", "quick".into()),
+        session(&ids[0], "working", None::<&str>.into(), None::<&str>.into()),
+        session(&ids[1], "done", "quick".into(), "completed".into()),
     ]});
     assert_eq!(printed, expected);
 
@@ -1621,8 +1762,8 @@ fn ahi_wait_returns_once_any_child_is_done_or_all_of_them() {
         {"ahi": ["wait", "--all"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "done", "sessions": [
-        session(&ids[0], "done", "quick".into()),
-        session(&ids[1], "done", "late".into()),
+        session(&ids[0], "done", "quick".into(), "completed".into()),
+        session(&ids[1], "done", "late".into(), "completed".into()),
     ]});
     assert_eq!(printed, expected);
 }
@@ -1633,13 +1774,14 @@ fn ahi_wait_tells_no_reply_of_an_earlier_turn() {
         r#"[
             {"when": ["go", [{"ahi": ["start", "fast"]}, {"ahi": ["wait"]}]]},
             {"when": ["again", [{"ahi": ["wait"]}]]},
-            {"when": ["fast", [{"reply": "quick"}]]}
+            {"when": ["fast", [{"await_file": "shown"}, {"reply": "quick"}]]}
         ]"#,
     );
     let mut window = home.window();
     let parent = window.open_session(&home);
     window.prompt(parent, "go");
     let child = window.child();
+    window.hold_open(&home, child);
     window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
     // A turn that says nothing.
     window.prompt(child, "silent");
@@ -1672,9 +1814,51 @@ fn ahi_wait_returns_once_a_child_needs_the_user_or_the_time_is_over() {
     let steps = r#"{"ahi": ["start", "slow"]}, {"ahi": ["wait", "--timeout", "1"]}"#;
     let (printed, ids) = waited(steps, children);
     let expected = serde_json::json!({"reason": "timeout", "sessions": [
-        {"id": ids[0], "status": "working", "reply": null},
+        {"id": ids[0], "status": "working", "reply": null, "outcome": null},
     ]});
     assert_eq!(printed, expected);
+}
+
+#[test]
+fn ahi_wait_says_whether_the_turn_of_each_child_failed_or_was_cancelled() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "fine"]}, {"ahi": ["start", "broken"]},
+                {"ahi": ["start", "slow"]}]]},
+            {"when": ["again", [{"ahi": ["wait", "--all"]}]]},
+            {"when": ["fine", [{"reply": "quick"}]]},
+            {"when": ["broken", [{"fail": "boom"}]]},
+            {"when": ["slow", [{"wait": 60000}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let children = [window.child(), window.child(), window.child()];
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until_closed(children[0]);
+    window.until_closed(children[1]);
+    window.client.send(Request::Cancel {
+        session: children[2],
+    });
+    window.until_closed(children[2]);
+
+    window.prompt(parent, "again");
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    let told: Vec<_> = (0..3)
+        .map(|i| {
+            let session = &printed["sessions"][i];
+            (session["outcome"].clone(), session.get("error").cloned())
+        })
+        .collect();
+    let expected = [
+        ("completed".into(), None),
+        ("failed".into(), Some("boom".into())),
+        ("cancelled".into(), None),
+    ];
+    assert_eq!(told, expected, "{printed}");
 }
 
 #[test]
@@ -1707,6 +1891,497 @@ fn ahi_wait_returns_with_what_is_sent_to_the_caller_and_no_turn_starts_with_it()
     window.prompt(parent, "more");
     window.until(parent, |s| s.conversation.items().len() == 5 && done(s));
     assert_eq!(window.items(parent)[3], user("more"));
+}
+
+#[test]
+fn a_child_closes_once_its_turn_is_over_however_it_ends_and_can_be_resumed() {
+    let home = Home::new(
+        r#"[
+            {"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "fine"]}, {"ahi": ["start", "broken"]},
+                {"ahi": ["start", "slow"]}]]},
+            {"when": ["fine", [{"reply": "quick"}]]},
+            {"when": ["broken", [{"fail": "boom"}]]},
+            {"when": ["slow", [{"wait": 60000}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let fine = window.child();
+    let broken = window.child();
+    let slow = window.child();
+
+    window.until_closed(fine);
+    window.until_closed(broken);
+    window.until(slow, |s| s.conversation.status() == Status::Working);
+    window.client.send(Request::Cancel { session: slow });
+    window.until_closed(slow);
+
+    let listed = conversations(&mut window, parent);
+    let mut titles: Vec<_> = listed.iter().filter_map(|c| c.title.as_deref()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["broken", "fine", "slow"]);
+}
+
+#[test]
+fn a_child_that_any_window_shows_stays_open_until_none_does() {
+    let home =
+        Home::new(r#"[{"when": ["go", [{"ahi": ["start", "work"]}]]}, {"await_file": "shown"}]"#);
+    let mut window = home.window();
+    let mut second = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.hold_open(&home, child);
+    assert_eq!(second.child(), parent);
+    assert_eq!(second.child(), child);
+    second.show(Some(child));
+    second.settled(&home);
+
+    window.until(child, done);
+    window.show(None);
+    window.settled(&home);
+    assert!(window.registry.session(child).is_some());
+
+    second.client.close();
+    window.until_closed(child);
+}
+
+#[test]
+fn a_child_that_the_user_prompted_stays_open_also_after_a_restart() {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["more", [{{"reply": "yes"}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(_, from), (child, to)] = parent_and_child(&mut window, &home);
+    turn_of(&mut window, child, "more");
+    window.show(None);
+    window.settled(&home);
+    assert!(window.registry.session(child).is_some());
+
+    home.stop();
+    let mut window = home.window();
+    // A turn that is not of the user ends in the new Server, which closes any other Child.
+    let before = window.items(child).len();
+    home.send(&from, &to, "again");
+    window.until(child, |s| s.conversation.items().len() > before && done(s));
+    window.settled(&home);
+    assert!(window.registry.session(child).is_some());
+}
+
+#[test]
+fn a_child_whose_user_only_answered_it_closes() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "work"]}]]},
+            {"when": ["work", [{"permission": {"toolCall": {"toolCallId": "1", "title": "rm a"},
+                "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}]}},
+                {"wait": 3000}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    let key = last_printed(window.reply_of(parent))["session"].clone();
+    window.until(child, needs_you);
+    let permission = window.session(child).conversation.pending_permission();
+    window.client.send(Request::Answer {
+        session: child,
+        request: permission.unwrap().id,
+        choice: "once".into(),
+    });
+    // It starts no turn, and so is no prompt.
+    window.prompt(child, "refused");
+    let asking = home.asking(key.as_str().unwrap(), WHICH);
+    window.until(child, |s| !questions_of(s).is_empty());
+    let (question, _) = questions(&window, child)[0];
+    window.client.send(Request::Submit {
+        session: child,
+        question,
+        answers: vec![Answer::Text("a".into())],
+    });
+    assert!(over(asking).status.success());
+
+    window.until_closed(child);
+}
+
+#[test]
+fn a_child_with_a_message_waiting_takes_it_as_its_next_turn_before_it_closes() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "work"]}]]},
+            {"when": ["work", [{"ahi": ["send", "$AHI_SESSION", "next"]}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        let items = s.conversation.items();
+        matches!(items.last(), Some(Item::User(text)) if text.ends_with(">next</ahi>"))
+    });
+    window.until_closed(child);
+}
+
+/// A Child that is sent two messages in its turn, and whose Agent then dies.
+const DIES_WITH_LETTERS: &str = r#"[
+    {"load_session": []},
+    {"when": ["go", [{"ahi": ["start", "work"]}]]},
+    {"when": ["work", [{"ahi": ["send", "$AHI_SESSION", "next"]},
+        {"ahi": ["send", "$AHI_SESSION", "last"]}, {"await_file": "shown"}, {"exit": 3}]]}
+]"#;
+
+/// The Child of [`DIES_WITH_LETTERS`], once both are queued.
+fn child_with_letters(window: &mut Window, home: &Home) -> SessionId {
+    let parent = window.open_session(home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until(child, |s| {
+        matches!(s.conversation.items().last(),
+            Some(Item::Reply { text, .. }) if text.matches("true").count() == 2)
+    });
+    child
+}
+
+#[test]
+fn a_message_waiting_for_a_child_whose_agent_died_starts_the_agent_again() {
+    let home = Home::new(DIES_WITH_LETTERS);
+    let mut window = home.window();
+    let child = child_with_letters(&mut window, &home);
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    for text in [">next</ahi>", ">last</ahi>"] {
+        window.until(child, |s| {
+            let items = s.conversation.items();
+            items
+                .iter()
+                .any(|item| matches!(item, Item::User(sent) if sent.ends_with(text)))
+        });
+    }
+    window.until_closed(child);
+}
+
+#[test]
+fn a_child_closes_when_its_agent_cannot_start_again_for_a_message() {
+    let home = Home::new(DIES_WITH_LETTERS);
+    let mut window = home.window();
+    let child = child_with_letters(&mut window, &home);
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until_closed(child);
+}
+
+#[test]
+fn a_child_with_an_open_session_below_it_closes_after_that_one() {
+    let home = Home::new(
+        r#"[
+            {"when": ["go", [{"ahi": ["start", "middle"]}]]},
+            {"when": ["middle", [{"ahi": ["start", "leaf"]}]]},
+            {"when": ["leaf", [{"wait": 60000}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let middle = window.child();
+    let leaf = window.child();
+    window.until(middle, |s| {
+        s.conversation.items().len() == 2 && !s.conversation.turn_open()
+    });
+    window.settled(&home);
+    assert!(window.registry.session(middle).is_some());
+
+    window.client.send(Request::Cancel { session: leaf });
+    window.until_closed(leaf);
+    window.until_closed(middle);
+}
+
+#[test]
+fn a_child_that_ahi_send_opened_again_closes_after_that_turn_too() {
+    let home = Home::new(&format!(r#"[{{"load_session": []}}, {START}]"#));
+    let mut window = home.window();
+    let [(_, from), (child, to)] = parent_and_child(&mut window, &home);
+    window.show(None);
+    window.until_closed(child);
+
+    home.send(&from, &to, "more");
+
+    assert_eq!(window.child(), child);
+    window.until_closed(child);
+}
+
+#[test]
+fn a_restored_child_stays_open_until_a_new_turn_of_it_ends() {
+    let home = Home::new(&format!(r#"[{{"load_session": []}}, {START}]"#));
+    let mut window = home.window();
+    let [(_, from), (child, to)] = parent_and_child(&mut window, &home);
+    home.stop();
+    let mut window = home.window();
+
+    // Which the Server handles after it restored, and with no window showing the Child.
+    window.settled(&home);
+    assert!(window.registry.session(child).is_some());
+
+    home.send(&from, &to, "more");
+    window.until_closed(child);
+}
+
+#[test]
+fn a_session_with_no_parent_stays_open_once_its_turn_is_over() {
+    let home = home_with_commands("[]");
+    let mut window = home.window_running("/bin/sh");
+    // The prompt of a command is none that a window sent.
+    let (_, session) = typed(&mut window, &home, "claude hi");
+    window.until(session, done);
+    window.settled(&home);
+    assert!(window.registry.session(session).is_some());
+}
+
+/// A Claude Code that leaves a shell running for the task "work", and says of it what the adapter
+/// says: the live tasks, how one ended, and that it is idle again after the Reply that follows.
+/// Started by `START_WORK`.
+fn claude_with_a_shell_in_the_background(then: &str) -> String {
+    format!(
+        r#"[
+            {{"named": "@agentclientprotocol/claude-agent-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"sdk": {{"type": "system", "subtype": "background_tasks_changed",
+                    "tasks": [{{"task_id": "a"}}]}}}},
+                {{"reply": "started"}},
+                "end_turn",
+                {then}
+            ]]}},
+            {{"when": ["more", [{{"reply": "yes"}}]]}},
+            {{"when": ["delegate", [{{"ahi": ["start", "work"]}}, {{"ahi": ["wait"]}}]]}},
+            {{"when": ["glance", [{{"ahi": ["start", "work"]}},
+                {{"ahi": ["wait", "--timeout", "1"]}}]]}},
+            {{"when": ["again", [{{"ahi": ["wait"]}}]]}}
+        ]"#
+    )
+}
+
+const START_WORK: &str = r#"{"when": ["go", [{"ahi": ["start", "work"]}]]}"#;
+
+/// The shell ends, and then the Reply that follows it. Between the two no task is live.
+const SHELL_ENDS: &str = r#"
+    {"wait": 1000},
+    {"sdk": {"type": "system", "subtype": "task_notification", "status": "completed"}},
+    {"sdk": {"type": "system", "subtype": "background_tasks_changed", "tasks": []}},
+    {"wait": 500},
+    {"reply": "finished"},
+    {"sdk": {"type": "system", "subtype": "session_state_changed", "state": "idle"}}"#;
+
+#[test]
+fn a_child_with_a_shell_in_the_background_is_working_until_the_reply_after_it_ends() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        s.conversation.items().last() == Some(&reply("started", true))
+    });
+    window.settled(&home);
+    assert_eq!(window.session(child).status(), Status::Working);
+
+    window.until(child, |s| s.status() == Status::Done);
+    assert_eq!(
+        window.items(child),
+        [
+            user("work"),
+            reply("started", true),
+            reply("finished", true)
+        ]
+    );
+    window.until_closed(child);
+}
+
+#[test]
+fn ahi_wait_waits_for_the_shell_of_a_child_and_gives_the_reply_after_it() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    window.prompt(parent, "delegate");
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let mut printed = last_printed(window.reply_of(parent));
+    printed["sessions"][0]["id"].take();
+    let expected = serde_json::json!({"reason": "done", "sessions": [
+        {"id": null, "status": "done", "reply": "finished", "outcome": "completed"},
+    ]});
+    assert_eq!(printed, expected);
+}
+
+#[test]
+fn a_child_that_ahi_wait_saw_in_the_background_is_still_to_be_told_of() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(&format!(
+        r#"{{"wait": 2000}}, {SHELL_ENDS}"#
+    )));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "glance");
+    let child = window.child();
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["reason"], "timeout", "{printed}");
+    assert_eq!(printed["sessions"][0]["status"], "working", "{printed}");
+
+    window.until_closed(child);
+    window.prompt(parent, "again");
+    window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], "finished", "{printed}");
+}
+
+#[test]
+fn a_child_with_a_shell_in_the_background_takes_a_prompt_and_what_is_sent_at_once() {
+    // The shell never ends.
+    let home = Home::new(&claude_with_a_shell_in_the_background(r#"{"wait": 0}"#));
+    let mut window = home.window();
+    let [_, (child, key)] = parent_and_child(&mut window, &home);
+
+    window.prompt(child, "more");
+    window.until(child, |s| {
+        s.conversation.items().last() == Some(&reply("yes", true))
+    });
+    assert_eq!(window.session(child).status(), Status::Working);
+    assert_eq!(home.send(&key, &key, "more"), "{\"queued\":false}\n");
+}
+
+#[test]
+fn the_background_work_of_a_child_ends_with_its_agent() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(
+        r#"{"await_file": "shown"}, {"wait": 1000}, {"exit": 0}"#,
+    ));
+    let mut window = home.window();
+    let [_, (child, _)] = parent_and_child(&mut window, &home);
+
+    window.until(child, |s| s.status() == Status::Done);
+    assert!(matches!(window.items(child).last(), Some(Item::Error(_))));
+}
+
+#[test]
+fn ahi_wait_says_failed_for_a_child_whose_agent_died_during_background_work() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(
+        r#"{"wait": 1000}, {"exit": 3}"#,
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    window.prompt(parent, "delegate");
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+
+    let printed = last_printed(window.reply_of(parent));
+    let child = &printed["sessions"][0];
+    assert_eq!(child["outcome"], "failed", "{printed}");
+    assert_eq!(
+        child["error"], "Process exited with exit status: 3",
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_restored_child_that_had_background_work_is_not_cancelled() {
+    // The shell never ends.
+    let home = Home::new(&claude_with_a_shell_in_the_background(r#"{"wait": 0}"#));
+    let mut window = home.window();
+    let [(_, _), (_, to)] = parent_and_child(&mut window, &home);
+    home.stop();
+    home.play(&format!(r#"[{{"ahi": ["wait", "{to}"]}}]"#));
+    let mut window = home.window();
+    let other = window.open_session(&home);
+
+    turn_of(&mut window, other, "one");
+
+    assert_eq!(told(&window, other), [(to, "completed".into())]);
+}
+
+#[test]
+fn a_command_of_codex_that_goes_on_after_the_turn_keeps_the_child_working() {
+    let home = Home::new(&format!(
+        r#"[
+            {{"named": "@agentclientprotocol/codex-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"tool": {{"toolCallId": "1", "title": "sleep 9", "kind": "execute",
+                    "status": "in_progress"}}}},
+                "end_turn",
+                {{"wait": 1000}},
+                {{"tool_update": {{"toolCallId": "1", "status": "completed"}}}}
+            ]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        s.conversation.items().len() == 2 && !s.conversation.turn_open()
+    });
+    assert_eq!(window.session(child).status(), Status::Working);
+    window.until(child, |s| s.status() == Status::Done);
+    // The command is told first, so that nothing that follows the work finds it running.
+    let Item::ToolCall(call) = &window.items(child)[1] else {
+        panic!("{:?}", window.items(child))
+    };
+    assert_eq!(call.status, ToolStatus::Completed);
+    window.until_closed(child);
+}
+
+#[test]
+fn a_command_of_codex_that_goes_on_after_a_failed_turn_keeps_the_child_working() {
+    let home = Home::new(&format!(
+        r#"[
+            {{"named": "@agentclientprotocol/codex-acp"}},
+            {START_WORK},
+            {{"when": ["work", [
+                {{"tool": {{"toolCallId": "1", "title": "sleep 9", "kind": "execute",
+                    "status": "in_progress"}}}},
+                {{"fail": "boom"}}
+            ]]}}
+        ]"#
+    ));
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+
+    window.until(child, |s| {
+        matches!(s.conversation.items().last(), Some(Item::Error(_)))
+    });
+    window.settled(&home);
+    assert_eq!(window.session(child).status(), Status::Working);
+}
+
+#[test]
+fn a_session_with_no_parent_is_done_while_its_shell_runs() {
+    let home = Home::new(&claude_with_a_shell_in_the_background(SHELL_ENDS));
+    let mut window = home.window();
+    let session = window.open_session(&home);
+
+    window.prompt(session, "work");
+    window.until(session, |s| {
+        !s.conversation.items().is_empty() && !s.conversation.turn_open()
+    });
+    assert_eq!(window.session(session).status(), Status::Done);
+    // And the Reply after the shell is no turn of its own.
+    window.until(session, |s| {
+        s.conversation.items().last() == Some(&reply("finished", true))
+    });
+    assert_eq!(window.session(session).status(), Status::Done);
 }
 
 impl Home {
@@ -1836,7 +2511,11 @@ fn asker(scenario: &str) -> (Home, Window, SessionId, String) {
 
 /// The id, and the outcome, of each Question of the Session.
 fn questions(window: &Window, id: SessionId) -> Vec<(u64, Option<QuestionOutcome>)> {
-    let items = window.items(id).iter();
+    questions_of(window.session(id))
+}
+
+fn questions_of(session: &Session) -> Vec<(u64, Option<QuestionOutcome>)> {
+    let items = session.conversation.items().iter();
     items
         .filter_map(|item| match item {
             Item::Question { id, outcome, .. } => Some((*id, outcome.clone())),
@@ -2674,6 +3353,279 @@ fn a_closed_child_answers_its_waiting_parent_and_takes_nothing_more() {
 }
 
 #[test]
+fn ahi_send_opens_a_closed_child_again_under_its_parent() {
+    let home =
+        Home::new(r#"[{"when":["go",[{"ahi":["start","$AHI_SESSION","--role","reviewer"]}]]}]"#);
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "hello");
+    window.until(parent, |s| s.conversation.items().len() == 1 && done(s));
+    // Of the Agents that start from now on: the Child.
+    home.play(
+        r#"["status","roles",{"load_session":[]},{"await_file": "shown"},"role","model_settings"]"#,
+    );
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.hold_open(&home, child);
+    window.until(parent, |s| s.conversation.items().len() == 3 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    let printed: serde_json::Value = match &window.items(parent)[2] {
+        Item::Reply { text, .. } => serde_json::from_str(text).unwrap(),
+        item => panic!("{item:?}"),
+    };
+    let to = printed["session"].as_str().unwrap().to_owned();
+    let Item::User(from) = &window.items(child)[0] else {
+        panic!("{:?}", window.items(child))
+    };
+    let from = from.clone();
+    let mut second = home.window();
+    let before = window.items(child).to_vec();
+    window.client.send(Request::Close { session: child });
+    for window in [&mut window, &mut second] {
+        while window.sessions().count() > 1 {
+            window.next();
+        }
+    }
+
+    assert_eq!(home.send(&from, &to, "more"), "{\"queued\":false}\n");
+
+    for window in [&mut window, &mut second] {
+        let reopened = window.child();
+        assert_eq!(reopened, child);
+        window.until(child, |s| done(s) && s.conversation.items().len() == 4);
+        assert_eq!(window.session(child).parent, Some(parent));
+        assert_eq!(window.items(child)[..2], before);
+        let title = window.session(parent).title().unwrap();
+        assert_eq!(
+            window.items(child)[2],
+            user(&format!("<ahi from=\"{from} {title}\">more</ahi>"))
+        );
+        // The Agent goes on with its session, which had the Role.
+        assert_eq!(window.reply_of(child), "reviewer/ba/Medium/32K");
+    }
+}
+
+/// A Parent with a Child that the user closed, each as [`parent_and_child`] gives it. The Agents
+/// can load what they had.
+fn closed_child() -> (Home, Window, [(SessionId, String); 2]) {
+    let home = Home::new(&format!(r#"[{{"load_session": []}}, {START}]"#));
+    let mut window = home.window();
+    let both = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: both[1].0 });
+    while window.sessions().count() > 1 {
+        window.next();
+    }
+    (home, window, both)
+}
+
+/// An Agent that takes a while to load a session, and then replies with each prompt.
+const SLOW_LOAD: &str = r#"[{"load_session": [{"wait": 2000}]}, "prompt"]"#;
+
+impl Home {
+    /// `ahi send` as the Session `from` runs it, left running.
+    fn sending(&self, from: &str, to: &str, text: &str) -> std::process::Child {
+        let mut command = self.command(&["send", to, text]);
+        command.env("AHI_SESSION", from);
+        let child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        // No one is told that the Server has taken it.
+        std::thread::sleep(Duration::from_millis(500));
+        child.unwrap()
+    }
+}
+
+#[test]
+fn what_is_sent_while_a_child_reopens_starts_its_turns_in_order() {
+    let (home, mut window, [(parent, from), (child, to)]) = closed_child();
+    assert_eq!(conversations(&mut window, parent).len(), 1);
+    home.play(SLOW_LOAD);
+
+    let mut one = home.sending(&from, &to, "one");
+    // Its sender is gone, and what it sent is not.
+    one.kill().unwrap();
+    one.wait().unwrap();
+    let two = home.sending(&from, &to, "two");
+    let three = home.sending(&from, &to, "three");
+
+    // Nothing of it is there until its Agent is.
+    assert_eq!(home.window().sessions().count(), 1);
+    assert!(hello(&home).contains("\"sessions\":1,"));
+    assert_eq!(conversations(&mut window, parent), []);
+    for sent in [two, three] {
+        assert_eq!(over(sent).stdout, b"{\"queued\":true}\n");
+    }
+    assert_eq!(window.child(), child);
+    window.until(child, |s| done(s) && s.conversation.items().len() == 7);
+    let said: Vec<String> = window.items(child)[1..]
+        .iter()
+        .filter_map(|item| match item {
+            Item::User(text) => Some(text.split(['>', '<']).nth(2).unwrap().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["one", "two", "three"]);
+}
+
+/// A Parent in a long turn, as `ahi wait` needs, whose Child the user closed and whose `ahi send`
+/// another Session is about to run.
+fn waiting_parent_of_a_closed_child() -> (Home, Window, [(SessionId, String); 2]) {
+    let home = Home::new(&format!(
+        r#"[{{"load_session": []}}, {START}, {{"when": ["long", [{{"wait": 60000}}]]}}]"#
+    ));
+    let mut window = home.window();
+    let [(parent, from), (child, to)] = parent_and_child(&mut window, &home);
+    window.client.send(Request::Close { session: child });
+    window.until_closed(child);
+    window.prompt(parent, "long");
+    window.until(parent, |s| s.conversation.status() == Status::Working);
+    (home, window, [(parent, from), (child, to)])
+}
+
+#[test]
+fn ahi_wait_waits_for_the_new_turn_of_a_child_that_is_reopening() {
+    let (home, _window, [(_, from), (_, to)]) = waiting_parent_of_a_closed_child();
+    home.play(SLOW_LOAD);
+    let sent = home.sending(&to, &to, "more");
+
+    let without = home.waiting(&from);
+    let by_id = home
+        .command(&["wait", &to])
+        .env("AHI_SESSION", &from)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for waiting in [without, by_id] {
+        let printed = String::from_utf8(over(waiting).stdout).unwrap();
+        let printed = last_printed(&printed);
+        let child = &printed["sessions"][0];
+        assert_eq!(child["status"], "done", "{printed}");
+        let reply = child["reply"].as_str().unwrap();
+        assert!(reply.ends_with(">more</ahi>"), "{printed}");
+    }
+    assert!(over(sent).status.success());
+}
+
+#[test]
+fn ahi_wait_is_settled_when_a_child_cannot_reopen() {
+    let (home, _window, [(_, from), (_, to)]) = waiting_parent_of_a_closed_child();
+    home.play(r#"[{"load_session": [{"wait": 2000}, {"fail": "boom"}]}]"#);
+    let sent = home.sending(&to, &to, "more");
+
+    let waiting = home.waiting(&from);
+
+    let printed = String::from_utf8(over(waiting).stdout).unwrap();
+    let printed = last_printed(&printed);
+    assert_eq!(printed["reason"], "done", "{printed}");
+    assert_eq!(printed["sessions"][0]["outcome"], "completed", "{printed}");
+    assert!(refused(sent).contains("boom"));
+}
+
+#[test]
+fn ahi_send_to_a_closed_session_without_an_open_parent_is_refused() {
+    let (home, mut window, [(parent, from), (_, to)]) = closed_child();
+    window.client.send(Request::Close { session: parent });
+    while window.sessions().count() > 0 {
+        window.next();
+    }
+
+    for (from, to) in [(&from, &to), (&to, &from)] {
+        let said = home.send(from, to, "more");
+        assert!(said.contains("is closed"), "{said}");
+    }
+
+    assert_eq!(home.window().sessions().count(), 0);
+}
+
+#[test]
+fn a_child_whose_agent_cannot_start_again_stays_closed_and_ahi_send_says_why() {
+    let (home, mut window, [(_, from), (child, to)]) = closed_child();
+
+    home.play(r#"[{"load_session": [{"fail": "boom"}]}]"#);
+    let said = home.send(&from, &to, "lost");
+    assert!(said.contains("boom"), "{said}");
+    std::fs::write(home.directory().join("config.toml"), "agents = []\n").unwrap();
+    let said = home.send(&from, &to, "lost");
+    assert!(said.contains("no Agent named Fake"), "{said}");
+    assert_eq!(home.window().sessions().count(), 1);
+
+    // Nothing of either is in what it had.
+    home.play(r#"[{"load_session": []}, "prompt"]"#);
+    assert_eq!(home.send(&from, &to, "again"), "{\"queued\":false}\n");
+    assert_eq!(window.child(), child);
+    window.until(child, |s| done(s) && s.conversation.items().len() >= 3);
+    assert_eq!(window.items(child).len(), 3, "{:?}", window.items(child));
+}
+
+#[test]
+fn closing_the_parent_of_a_child_that_is_reopening_refuses_what_was_sent() {
+    let (home, window, [(parent, from), (_, to)]) = closed_child();
+    home.play(SLOW_LOAD);
+    let sent = home.sending(&from, &to, "more");
+
+    window.client.send(Request::Close { session: parent });
+
+    let said = refused(sent);
+    assert!(said.contains("closed before it started"), "{said}");
+    home.stop();
+    assert_eq!(home.window().sessions().count(), 0);
+}
+
+#[test]
+fn ahi_send_to_the_closed_child_of_a_child_that_is_only_reopening_is_refused() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "child"]}]]},
+            {"when": ["child", [{"ahi": ["start", "grand"]}]]},
+            {"await_file": "shown"}]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    let grand = window.child();
+    // Which keeps the Child above it open too.
+    window.hold_open(&home, grand);
+    window.until(parent, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(child, |s| s.conversation.items().len() == 2 && done(s));
+    window.until(grand, |s| !s.conversation.items().is_empty() && done(s));
+    let started = |window: &Window, by| -> String {
+        let printed: serde_json::Value = serde_json::from_str(window.reply_of(by)).unwrap();
+        printed["session"].as_str().unwrap().to_owned()
+    };
+    let (of_child, of_grand) = (started(&window, parent), started(&window, child));
+    // Closing the Child closes what is below it.
+    window.client.send(Request::Close { session: child });
+    while window.sessions().count() > 1 {
+        window.next();
+    }
+    home.play(r#"[{"load_session": [{"wait": 2000}, {"fail": "boom"}]}]"#);
+    let one = home.sending(&of_child, &of_child, "one");
+
+    home.play(SLOW_LOAD);
+    let two = home.sending(&of_child, &of_grand, "two");
+
+    let said = refused(two);
+    assert!(said.contains("is closed"), "{said}");
+    assert!(refused(one).contains("boom"));
+    assert!(hello(&home).contains("\"sessions\":1,"));
+}
+
+#[test]
+fn a_child_that_was_reopening_as_the_server_stopped_stays_closed() {
+    let (home, _window, [(_, from), (_, to)]) = closed_child();
+    home.play(SLOW_LOAD);
+    let sent = home.sending(&from, &to, "more");
+
+    home.stop();
+
+    assert!(!over(sent).status.success());
+    assert_eq!(home.window().sessions().count(), 1);
+}
+
+#[test]
 fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
     let home = Home::new("[]");
     let mut window = home.window();
@@ -3014,6 +3966,33 @@ fn conversations(window: &mut Window, session: SessionId) -> Vec<PastConversatio
         {
             assert_eq!((of, problem), (session, None));
             return conversations;
+        }
+    }
+}
+
+impl Window {
+    /// Says that the window has the Session in front of the user, or none.
+    fn show(&self, session: Option<SessionId>) {
+        self.client.send(Request::Showing { session });
+    }
+
+    /// Waits until the Server has handled what this window sent, and the window has what came of
+    /// what was handled before.
+    fn settled(&mut self, home: &Home) {
+        self.space(home.0.path());
+    }
+
+    /// Shows the Child, which so stays open, and then lets its turn, which awaits the file `shown`, go on.
+    fn hold_open(&mut self, home: &Home, child: SessionId) {
+        self.show(Some(child));
+        self.settled(home);
+        std::fs::write(home.0.path().join("shown"), "").unwrap();
+    }
+
+    /// Waits until the Session is closed, as a window no longer holds it then.
+    fn until_closed(&mut self, id: SessionId) {
+        while self.registry.session(id).is_some() {
+            self.next();
         }
     }
 }

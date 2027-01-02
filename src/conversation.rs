@@ -177,10 +177,20 @@ pub enum Status {
 }
 
 impl Status {
-    /// Whether the Agent has a turn open, waiting for the user or not.
-    pub fn turn_open(self) -> bool {
+    /// Whether the Agent is at work, waiting for the user or not: in a turn, or, for the Status of
+    /// a Session, on work in the background.
+    pub fn at_work(self) -> bool {
         matches!(self, Status::Working | Status::NeedsYou)
     }
+}
+
+/// How a turn ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnEnd {
+    Completed,
+    Cancelled,
+    /// With why.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -207,8 +217,15 @@ pub struct Conversation {
     pub quota: Vec<crate::connection::Meter>,
     /// A turn is open from its prompt until its end or failure.
     working: bool,
+    /// Whether what is open is the reading of its history, which is no turn.
+    loading: bool,
+    /// How the latest turn ended. `None` while one is open, and before the first.
+    pub turn_end: Option<TurnEnd>,
     /// Whether the user has yet to see how its latest turn went.
     unseen: bool,
+    /// Whether the Agent has work that goes on with no turn open, and the Reply that follows it.
+    #[serde(default)]
+    background: bool,
 }
 
 impl Conversation {
@@ -224,7 +241,10 @@ impl Conversation {
 
     /// Ends the open turn when its Agent is gone and can tell no more.
     pub fn close(&mut self) {
+        self.ended(TurnEnd::Cancelled);
+        self.loading = false;
         self.working = false;
+        self.background = false;
         self.applying = 0;
         for item in &mut self.items {
             if let Item::Reply { ended, .. } = item {
@@ -281,6 +301,15 @@ impl Conversation {
     fn has_open_question(&self) -> bool {
         let mut items = self.items.iter();
         items.any(|item| matches!(item, Item::Question { outcome: None, .. }))
+    }
+
+    pub fn background_work(&self) -> bool {
+        self.background
+    }
+
+    /// Whether a prompt of its own has a turn open, which background work has not.
+    pub fn turn_open(&self) -> bool {
+        self.status().at_work()
     }
 
     /// Needs you while the Agent waits for an answer. Otherwise a turn is open while its prompt has
@@ -341,10 +370,18 @@ impl Conversation {
             // The Registry's to keep.
             Event::Started(_) => {}
             Event::Seen => self.unseen = false,
+            Event::BackgroundWork(there) => {
+                self.background = there;
+                // No end of a turn ends the Reply that followed the work.
+                if !there && !self.working {
+                    self.end_reply();
+                }
+            }
             // All of it is about to be replayed, whatever an earlier try left.
             Event::Loading => {
                 self.items.clear();
                 self.working = true;
+                self.loading = true;
             }
             Event::Recalled(text) => match self.items.last_mut() {
                 // The blocks of one message.
@@ -366,6 +403,7 @@ impl Conversation {
             Event::Prompted(text) => {
                 self.working = true;
                 self.unseen = true;
+                self.turn_end = None;
                 self.items.push(Item::User(text));
             }
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
@@ -452,14 +490,23 @@ impl Conversation {
                     }
                 }
             }
-            Event::TurnEnded => self.end_turn(),
+            Event::TurnEnded => {
+                self.ended(TurnEnd::Completed);
+                self.end_turn();
+            }
             Event::TurnCancelled => {
+                self.ended(TurnEnd::Cancelled);
                 self.end_turn();
                 self.stop_tool_calls();
             }
             Event::Failed(why) => {
                 // A dead Agent takes no more of what waits.
                 self.applying = 0;
+                // Work in the background is lost with a dead Agent, with no turn open for it.
+                if self.background {
+                    self.turn_end = Some(TurnEnd::Failed(why.clone()));
+                }
+                self.ended(TurnEnd::Failed(why.clone()));
                 self.end_turn();
                 self.stop_tool_calls();
                 let error = Item::Error(why);
@@ -478,6 +525,13 @@ impl Conversation {
                     self.items.push(guidance);
                 }
             }
+        }
+    }
+
+    /// Keeps how the open turn, if there is one, ends.
+    fn ended(&mut self, end: TurnEnd) {
+        if self.working && !self.loading {
+            self.turn_end = Some(end);
         }
     }
 

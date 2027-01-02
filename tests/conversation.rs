@@ -10,7 +10,7 @@ use ahi::config::{Agent, Config, Hint};
 use ahi::connection::{self, Command, Connection, Event, PermissionRequest};
 use ahi::conversation::{
     ChoiceKind, Conversation, Item, Outcome, Permission, Status, ToolCall, ToolCallUpdate,
-    ToolContent, ToolKind, ToolStatus,
+    ToolContent, ToolKind, ToolStatus, TurnEnd,
 };
 use ahi::guidance::{Guidance, Need};
 use common::fake;
@@ -917,13 +917,19 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
     // Without a Unix socket it cannot, so it keeps them.
     let meta = if cfg!(unix) {
+        let messages = [
+            "background_tasks_changed",
+            "task_notification",
+            "session_state_changed",
+        ]
+        .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
-        }}})
+        }, "emitRawSDKMessages": messages}})
     } else {
         serde_json::Value::Null
     };
@@ -941,6 +947,68 @@ fn another_agent_is_not_told_which_tools_to_leave_out() {
 
         assert_eq!(received, serde_json::Value::Null, "resumed: {resumed}");
     }
+}
+
+/// Whether the Agent of this name has background work once the turn of `steps` is over.
+fn background_after(named: &str, steps: &str) -> bool {
+    let mut session = Session::start(&format!(r#"[{{"named": "{named}"}}, {steps}]"#));
+    session.prompt_and_finish("hi");
+    session.conversation.background_work()
+}
+
+const CODEX: &str = "@agentclientprotocol/codex-acp";
+
+/// A command of `codex-acp`, as its tool call has it.
+fn command_call(kind: &str, status: &str) -> String {
+    format!(
+        r#"{{"tool": {{"toolCallId": "1", "title": "x", "kind": "{kind}", "status": "{status}"}}}}"#
+    )
+}
+
+#[test]
+fn only_a_command_that_codex_leaves_in_progress_is_background_work() {
+    let running = command_call("execute", "in_progress");
+    assert!(background_after(CODEX, &running));
+    assert!(!background_after("other", &running));
+    // `codex-acp` gives a command that only reads or searches, such as `tail -f`, those kinds.
+    assert!(background_after(
+        CODEX,
+        &command_call("read", "in_progress")
+    ));
+    assert!(background_after(
+        CODEX,
+        &command_call("search", "in_progress")
+    ));
+    assert!(!background_after(
+        CODEX,
+        &command_call("edit", "in_progress")
+    ));
+    // As a command of a cancelled turn, which fails before its turn ends.
+    let failed = r#"{"tool_update": {"toolCallId": "1", "status": "failed"}}"#;
+    assert!(!background_after(CODEX, &format!("{running}, {failed}")));
+}
+
+#[test]
+fn a_task_of_claude_code_that_is_stopped_in_its_turn_leaves_no_background_work() {
+    let sdk = |message: &str| format!(r#"{{"sdk": {{"type": "system", {message}}}}}"#);
+    let steps = [
+        sdk(r#""subtype": "background_tasks_changed", "tasks": [{"task_id": "a"}]"#),
+        sdk(r#""subtype": "task_notification", "status": "stopped""#),
+        sdk(r#""subtype": "background_tasks_changed", "tasks": []"#),
+        r#"{"reply": "killed"}, "end_turn""#.to_owned(),
+        sdk(r#""subtype": "session_state_changed", "state": "idle""#),
+        r#"{"reply": "over"}"#.to_owned(),
+    ]
+    .join(",");
+    let mut session = Session::start(&format!(
+        r#"[{{"named": "@agentclientprotocol/claude-agent-acp"}}, {steps}]"#
+    ));
+
+    session.prompt("hi");
+    // The end of the turn may or may not split what follows it from what came before.
+    session.until(|c| c.latest_reply().is_some_and(|text| text.ends_with("over")));
+
+    assert!(!session.conversation.background_work());
 }
 
 #[test]
@@ -1028,4 +1096,28 @@ fn an_apply_still_waits_once_the_history_is_read() {
     conversation.apply(Event::Loaded);
     assert!(conversation.applying());
     assert_eq!(conversation.status(), Status::Idle);
+}
+
+#[test]
+fn only_a_turn_ends_as_completed_failed_or_cancelled() {
+    let mut conversation = Conversation::default();
+    // Reading its history is no turn, however it ends.
+    conversation.apply(Event::Loading);
+    conversation.apply(Event::Loaded);
+    assert_eq!(conversation.turn_end, None);
+    conversation.apply(Event::Loading);
+    conversation.close();
+    assert_eq!(conversation.turn_end, None);
+
+    conversation.apply(Event::Prompted("hi".into()));
+    conversation.apply(Event::TurnEnded);
+    // The Agent that dies afterwards fails no turn.
+    conversation.apply(Event::Failed("gone".into()));
+    conversation.close();
+    assert_eq!(conversation.turn_end, Some(TurnEnd::Completed));
+
+    conversation.apply(Event::Prompted("on".into()));
+    assert_eq!(conversation.turn_end, None);
+    conversation.close();
+    assert_eq!(conversation.turn_end, Some(TurnEnd::Cancelled));
 }

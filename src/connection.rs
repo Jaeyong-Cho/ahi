@@ -24,8 +24,8 @@ use agent_client_protocol::v1::schema::{
     ToolCallUpdate as AcpToolCallUpdate, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcRequest, Responder, V1,
-    is_incoming_transport_closed,
+    AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcNotification, JsonRpcRequest,
+    Responder, V1, is_incoming_transport_closed,
 };
 use serde::{Deserialize, Serialize};
 use smol::channel::{self, Receiver, Sender};
@@ -57,9 +57,10 @@ const CODEX: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 
 /// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi start`, which the
-/// user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Not where
-/// it cannot run that command.
-fn child_sessions_only(name: Option<&str>) -> Option<Meta> {
+/// user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also asks
+/// for the [`SdkMessage`]s that tell of work in the background. Not where it cannot run that
+/// command, and so has no Child Session.
+fn claude_code_meta(name: Option<&str>) -> Option<Meta> {
     (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
         let options = serde_json::json!({
             "disallowedTools": ["Agent", "Workflow"],
@@ -68,11 +69,139 @@ fn child_sessions_only(name: Option<&str>) -> Option<Meta> {
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
         });
+        let messages = [
+            "background_tasks_changed",
+            "task_notification",
+            "session_state_changed",
+        ]
+        .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         Meta::from_iter([(
             "claudeCode".into(),
-            serde_json::json!({ "options": options }),
+            serde_json::json!({ "options": options, "emitRawSDKMessages": messages }),
         )])
     })
+}
+
+/// A message of Claude's SDK, which `claude-agent-acp` passes on for a client that asks.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "_claude/sdkMessage")]
+struct SdkNotification {
+    message: SdkMessage,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum SdkMessage {
+    /// All the tasks that are live now.
+    BackgroundTasksChanged { tasks: Vec<serde_json::Value> },
+    /// A task ended. Claude Code may follow it with a Reply of its own.
+    TaskNotification,
+    /// `idle` once it has no turn left to run.
+    SessionStateChanged { state: String },
+    #[serde(other)]
+    Other,
+}
+
+/// What an adapter has told of work that goes on with no turn open.
+#[derive(Default)]
+struct Work {
+    codex: bool,
+    /// Claude Code: whether it lists live tasks.
+    tasks: bool,
+    /// Claude Code: a task ended, and the Reply that follows it is not over. Between the two no
+    /// task is live.
+    follow_up: bool,
+    /// Codex: the commands of the open turn that are in progress.
+    commands: HashSet<String>,
+    /// Codex: those that were still in progress when their turn ended.
+    left: HashSet<String>,
+    /// What the last [`Event::BackgroundWork`] said.
+    told: bool,
+}
+
+impl Work {
+    fn sdk(&mut self, message: SdkMessage) {
+        match message {
+            SdkMessage::BackgroundTasksChanged { tasks } => self.tasks = !tasks.is_empty(),
+            SdkMessage::TaskNotification => self.follow_up = true,
+            SdkMessage::SessionStateChanged { state } if state == "idle" => self.follow_up = false,
+            _ => {}
+        }
+    }
+
+    fn count_command(&mut self, event: &Event) {
+        match event {
+            Event::ToolCalled(call)
+                if self.codex
+                    // `codex-acp` calls a command that only reads or searches by that kind.
+                    && matches!(
+                        call.kind,
+                        ToolKind::Execute | ToolKind::Read | ToolKind::Search
+                    )
+                    && call.status == ToolStatus::InProgress =>
+            {
+                self.commands.insert(call.id.clone());
+            }
+            Event::ToolCallUpdated(update)
+                if matches!(
+                    update.status,
+                    Some(ToolStatus::Completed | ToolStatus::Failed)
+                ) =>
+            {
+                self.commands.remove(&update.id);
+                self.left.remove(&update.id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing of it outlives the Agent.
+    fn end(&mut self) {
+        *self = Work {
+            told: self.told,
+            ..Work::default()
+        };
+    }
+
+    /// The event to send, if whether there is work has changed.
+    fn change(&mut self) -> Option<Event> {
+        let there = self.tasks || self.follow_up || !self.left.is_empty();
+        (there != std::mem::replace(&mut self.told, there)).then_some(Event::BackgroundWork(there))
+    }
+}
+
+/// The [`Work`] of a Connection, and where its changes go.
+#[derive(Clone)]
+struct Background {
+    work: Arc<Mutex<Work>>,
+    events: Sender<Event>,
+}
+
+impl Background {
+    fn lock(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sent under the lock, so that the changes are told in order.
+    fn update(&self, change: impl FnOnce(&mut Work)) {
+        let mut work = self.lock();
+        change(&mut work);
+        self.tell(&mut work);
+    }
+
+    /// Sends `event` of the Agent ahead of the change that it makes, as of a command that is over.
+    fn pass(&self, event: Event) {
+        let mut work = self.lock();
+        work.count_command(&event);
+        let _ = self.events.try_send(event);
+        self.tell(&mut work);
+    }
+
+    fn tell(&self, work: &mut Work) {
+        if let Some(event) = work.change() {
+            let _ = self.events.try_send(event);
+        }
+    }
 }
 
 /// What happened in a Session, in the order it happened.
@@ -138,6 +267,9 @@ pub enum Event {
         outcome: QuestionOutcome,
     },
     TurnEnded,
+    /// The Agent came to have work that goes on with no turn open, such as a shell, or that work
+    /// and the Reply that follows it are over.
+    BackgroundWork(bool),
     /// The turn ended because the user stopped it.
     TurnCancelled,
     /// The turn, or the Agent itself, failed.
@@ -704,6 +836,7 @@ struct Channels {
     permissions: Permissions,
     /// How many applies are not through yet.
     applying: Arc<AtomicUsize>,
+    background: Background,
 }
 
 /// A running Agent. Dropping it kills the process.
@@ -929,6 +1062,10 @@ fn spawn(
         events: events.clone(),
         permissions: permissions.clone(),
         applying: applying.clone(),
+        background: Background {
+            work: Arc::default(),
+            events: events.clone(),
+        },
     };
     let agent = agent.clone();
     let thread = thread::spawn(move || {
@@ -952,6 +1089,8 @@ fn spawn(
                 channels.prompts.close();
             }
             report(&channels.events, &agent, describe(&error), need);
+            // Its work ended with it. Told after why, so that who waits for that work gets both.
+            channels.background.update(Work::end);
             // No other Agent can go on with its session, so each prompt fails the same way.
             while loads == Some(false)
                 && let Ok(operation) = channels.prompts.recv().await
@@ -994,6 +1133,7 @@ async fn run(
         events,
         permissions,
         applying,
+        background,
     } = channels;
     // The names of the skills, from each list of commands.
     let (listed, lists) = channel::unbounded();
@@ -1026,6 +1166,7 @@ async fn run(
                 let recalling = recalling.clone();
                 let active = active.clone();
                 let offered = offered.clone();
+                let background = background.clone();
                 async move |notification: SessionNotification, _| {
                     if active
                         .get()
@@ -1121,8 +1262,18 @@ async fn run(
                         _ => None,
                     };
                     if let Some(event) = event {
-                        let _ = events.try_send(event);
+                        background.pass(event);
                     }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let background = background.clone();
+                async move |notification: SdkNotification, _| {
+                    background.update(|work| work.sdk(notification.message));
                     Ok(())
                 }
             },
@@ -1188,7 +1339,8 @@ async fn run(
             let system_prompt = (session_capabilities.system_prompt.is_some()
                 && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
-            let meta = child_sessions_only(name);
+            let meta = claude_code_meta(name);
+            background.lock().codex = name == Some(CODEX);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
             let (session, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {
@@ -1319,6 +1471,8 @@ async fn run(
                         continue;
                     }
                 };
+                // Those of an earlier turn that failed, or of a replayed history.
+                background.lock().commands.clear();
                 let turn = connection
                     .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
                     .block_task();
@@ -1337,6 +1491,14 @@ async fn run(
                     waiting.responders.clear();
                     std::mem::take(&mut waiting.cancelled)
                 };
+                // Returned, it becomes the exit status of an Agent that failed.
+                let outcome = match outcome {
+                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
+                    outcome => outcome,
+                };
+                // Its commands go on, however the turn ended. Told before the end, so that no wait
+                // sees the work over in between.
+                background.update(|work| work.left.extend(work.commands.drain()));
                 match outcome {
                     Ok(response) => {
                         let stopped = cancelled || response.stop_reason == StopReason::Cancelled;
@@ -1346,8 +1508,6 @@ async fn run(
                             Event::TurnEnded
                         });
                     }
-                    // Returned, it becomes the exit status of an Agent that failed.
-                    Err(error) if is_incoming_transport_closed(&error) => return Err(error),
                     Err(error) => report(events, agent, describe(&error), need(&error)),
                 }
             }

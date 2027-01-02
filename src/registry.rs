@@ -11,7 +11,7 @@ use smol::channel::Receiver;
 
 use crate::config::Agent;
 use crate::connection::{self, Connection, Event, Listed};
-use crate::conversation::{Conversation, Item, Status};
+use crate::conversation::{Conversation, Item, Status, TurnEnd};
 use crate::language::tr;
 use crate::protocol::{
     Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
@@ -74,6 +74,12 @@ pub struct Session {
     pub parent: Option<SessionId>,
     /// Until the user closes it. A closed one keeps no Agent, and a mirror does not hold it.
     pub open: bool,
+    /// Whether its latest turn ended and no `ahi wait` of its Parent has told of it.
+    pub untold: bool,
+    /// Whether a turn of it ended since this Server started. Not stored.
+    pub ended_since_start: bool,
+    /// Whether a prompt of the user ever started a turn of it.
+    pub prompted: bool,
     /// The Terminal whose tab it takes, for one that a command there opened. While it is open the
     /// Terminal has no tab of its own.
     pub terminal: Option<TerminalId>,
@@ -116,6 +122,9 @@ impl Session {
             directory,
             parent: None,
             open: true,
+            untold: false,
+            ended_since_start: false,
+            prompted: false,
             terminal: None,
             picks: false,
             name: None,
@@ -130,6 +139,24 @@ impl Session {
             unsaved: false,
             read_only: None,
             place: id.0,
+        }
+    }
+
+    /// The Status to show: that of its conversation, but a Child whose Agent has work in the
+    /// background is working until that is over, unless it needs the user.
+    pub fn status(&self) -> Status {
+        let background = self.parent.is_some() && self.conversation.background_work();
+        match self.conversation.status() {
+            Status::Done | Status::Idle if background => Status::Working,
+            status => status,
+        }
+    }
+
+    /// Marks a turn that has just ended as one that its Parent has yet to be told of.
+    fn note_end(&mut self, was_in_turn: bool) {
+        if was_in_turn && self.conversation.turn_end.is_some() {
+            self.untold = true;
+            self.ended_since_start = true;
         }
     }
 
@@ -372,12 +399,12 @@ impl Space {
         latest.or_else(|| self.tabs().last().copied())
     }
 
-    /// Whether `of` or one below it has a turn open, which closing it would end.
+    /// Whether `of` or one below it is at work, which closing it would end.
     pub fn busy(&self, of: &Session) -> bool {
         let mut tree = Vec::new();
         self.branch(of, 0, &mut tree);
-        let mut statuses = tree.iter().map(|(_, s)| s.conversation.status());
-        statuses.any(Status::turn_open)
+        let mut statuses = tree.iter().map(|(_, s)| s.status());
+        statuses.any(Status::at_work)
     }
 
     fn branch<'a>(&'a self, of: &'a Session, depth: usize, tree: &mut Vec<(usize, &'a Session)>) {
@@ -392,7 +419,7 @@ impl Space {
 /// The Status of `sessions` that the user is to see first: needs you, then done, then working,
 /// then idle.
 fn most_urgent<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Option<Status> {
-    let statuses = sessions.into_iter().map(|s| s.conversation.status());
+    let statuses = sessions.into_iter().map(Session::status);
     statuses.max_by_key(|status| match status {
         Status::NeedsYou => 3,
         Status::Done => 2,
@@ -446,14 +473,22 @@ impl Registry {
             let space = registry.restore_space(record.space, record.directory);
             registry.opened += 1;
             let id = SessionId(registry.opened);
+            // Stored in a turn that no one saw end: the Server stopped or was killed in it. One with
+            // an end has work in the background, and an unread one was reading its history.
+            let cut_off = record.status.at_work()
+                && record.turn_end.is_none()
+                && !record.acp.as_ref().is_some_and(|acp| acp.unread);
             registry.spaces[space].sessions.push(Session {
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
                     c.set_unseen(record.status == Status::Done);
+                    c.turn_end = record.turn_end.or(cut_off.then_some(TurnEnd::Cancelled));
                     c
                 },
                 open: record.open,
+                untold: record.untold || cut_off,
+                prompted: record.prompted,
                 parent_key: record.parent,
                 name: record.name,
                 acp: record.acp,
@@ -770,8 +805,11 @@ impl Registry {
                     settings: session.settings.clone(),
                     role: session.role.clone(),
                     title: session.title().map(str::to_owned),
-                    status: session.conversation.status(),
+                    status: session.status(),
                     open: session.open,
+                    turn_end: session.conversation.turn_end.clone(),
+                    untold: session.untold,
+                    prompted: session.prompted,
                     created: session.created,
                     changed: session.changed,
                 };
@@ -824,7 +862,7 @@ impl Registry {
     /// for the user.
     pub fn ending(&self) -> Ending {
         let open: Vec<&Session> = self.sessions().filter(|session| session.open).collect();
-        let working = open.iter().filter(|s| s.conversation.status().turn_open());
+        let working = open.iter().filter(|s| s.status().at_work());
         Ending {
             working: working.count(),
             sessions: open.len(),
@@ -1110,6 +1148,14 @@ impl Registry {
         self.spaces[to].sessions.last_mut()
     }
 
+    /// Marks a closed Child open again, where it was. Its Agent has yet to be started.
+    pub(crate) fn reopen_child(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.open = true;
+            session.unsaved = true;
+        }
+    }
+
     /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
     /// asks for one. Its Agent has yet to be started.
     pub fn direct(&mut self, id: SessionId, directory: PathBuf, model: Option<String>) {
@@ -1327,7 +1373,7 @@ impl Registry {
         self.sessions().find(|session| session.key == key)
     }
 
-    fn sessions(&self) -> impl Iterator<Item = &Session> {
+    pub(crate) fn sessions(&self) -> impl Iterator<Item = &Session> {
         self.spaces.iter().flat_map(|space| &space.sessions)
     }
 
@@ -1356,7 +1402,9 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
+                let in_turn = session.conversation.turn_open();
                 session.conversation.close();
+                session.note_end(in_turn);
                 session.unsaved = true;
             }
         }
@@ -1434,7 +1482,24 @@ impl Registry {
             }
         }
         session.conversation.apply(event);
+        session.note_end(before.at_work());
         became_needs_you(before, session.conversation.status())
+    }
+
+    /// A prompt of the user started a turn of it.
+    pub(crate) fn prompted(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id) {
+            session.prompted = true;
+            session.unsaved = true;
+        }
+    }
+
+    /// Its Parent has been told how its latest turn ended.
+    pub(crate) fn told(&mut self, id: SessionId) {
+        if let Some(session) = self.session_mut(id).filter(|session| session.untold) {
+            session.untold = false;
+            session.unsaved = true;
+        }
     }
 
     /// The title and body of the OS notification that the Session needs the user.
