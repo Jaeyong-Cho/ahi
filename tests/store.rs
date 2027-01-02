@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ahi::config::Agent;
 use ahi::connection::Event;
 use ahi::conversation::{Item, Status};
+use ahi::prompt::{Image, ImageKind, Prompt};
 use ahi::registry::{Registry, SessionId};
 use ahi::store::Store;
 use common::fake;
@@ -319,4 +320,95 @@ fn a_record_of_before_there_was_closing_is_of_a_closed_session_and_is_kept() {
     );
     assert_eq!(registry.save(), Vec::<String>::new());
     assert!(session.join("session.json").is_file());
+}
+
+#[test]
+fn a_transcript_of_before_there_were_images_opens_and_is_written_as_it_was() {
+    let (dir, space, _) = temp();
+    let session = dir.path().join("sessions/1-2-3");
+    std::fs::create_dir_all(&session).unwrap();
+    let record = serde_json::json!({
+        "directory": space.path(), "agent": "Fake", "acp": null, "title": "hi",
+        "status": "Done", "created": 1, "changed": 1, "open": true
+    });
+    std::fs::write(session.join("session.json"), record.to_string()).unwrap();
+    let transcript = concat!(
+        r#"{"user":"hi"}"#,
+        "\n",
+        r#"{"user":{"text":"look","images":[{"file":"a.png","mime":"image/png"}]}}"#,
+        "\n"
+    );
+    std::fs::write(session.join("transcript.jsonl"), transcript).unwrap();
+
+    let registry = load(dir.path());
+
+    let shown = Prompt {
+        text: "look".into(),
+        images: vec![Image {
+            file: "a.png".into(),
+            mime: ImageKind::Png,
+        }],
+    };
+    let items = items(&registry);
+    assert_eq!(items, [Item::User("hi".into()), Item::User(shown)]);
+    let restored = &registry.spaces()[0].sessions[0];
+    assert_eq!(restored.title(), Some("hi"));
+    let record = serde_json::from_value(record).unwrap();
+    Store::new(dir.path().into())
+        .save_session("1-2-3", &record, &items)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(session.join("transcript.jsonl")).unwrap(),
+        transcript
+    );
+}
+
+#[test]
+fn a_prompt_of_images_alone_has_words_for_its_title() {
+    let (dir, space, _) = temp();
+    let session = dir.path().join("sessions/1-2-3");
+    std::fs::create_dir_all(&session).unwrap();
+    let record = serde_json::json!({
+        "directory": space.path(), "agent": "Fake", "acp": null, "title": null,
+        "status": "Done", "created": 1, "changed": 1
+    });
+    std::fs::write(session.join("session.json"), record.to_string()).unwrap();
+    std::fs::write(
+        session.join("transcript.jsonl"),
+        r#"{"user":{"text":"","images":[{"file":"a.png","mime":"image/png"}]}}"#,
+    )
+    .unwrap();
+
+    let registry = load(dir.path());
+
+    assert_eq!(registry.spaces()[0].sessions[0].title(), Some("Image"));
+}
+
+#[test]
+fn an_image_is_kept_beside_the_transcript_and_a_name_never_leads_out_of_there() {
+    let (dir, _, _) = temp();
+    let store = Store::new(dir.path().into());
+    std::fs::create_dir_all(dir.path().join("sessions/1-2-3")).unwrap();
+    std::fs::write(dir.path().join("sessions/1-2-3/session.json"), "secret").unwrap();
+
+    let first = store.save_image("1-2-3", ImageKind::Png, b"one").unwrap();
+    let second = store.save_image("1-2-3", ImageKind::Png, b"two").unwrap();
+
+    assert_ne!(first.file, second.file);
+    assert!(
+        dir.path()
+            .join("sessions/1-2-3/images")
+            .join(&first.file)
+            .is_file()
+    );
+    assert_eq!(store.read_image("1-2-3", &first.file).unwrap(), b"one");
+    let outside = dir.path().join("sessions/1-2-3/session.json");
+    for name in ["../session.json", outside.to_str().unwrap(), "..", ""] {
+        assert!(store.read_image("1-2-3", name).is_err(), "{name:?}");
+        store.remove_image("1-2-3", name);
+    }
+    assert!(outside.is_file());
+    store.remove_image("1-2-3", &first.file);
+    assert!(store.read_image("1-2-3", &first.file).is_err());
+    assert_eq!(store.read_image("1-2-3", &second.file).unwrap(), b"two");
 }

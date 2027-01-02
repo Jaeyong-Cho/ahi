@@ -18,6 +18,7 @@ use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
 use crate::conversation::{QuestionOutcome, Status, TurnEnd};
 use crate::language::{Language, tr};
+use crate::prompt::{self, Composed, Image, ImageKind, Picture, Prompt, Refusal};
 use crate::protocol::{
     Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot,
     TurnOutcome, VERSION, Waited, child_not_cleared,
@@ -400,6 +401,9 @@ impl Server {
                     self.finish_reopening(session, letters);
                 }
             }
+            Input::Agent(session, Event::RecalledImage(picture)) => {
+                self.recall_image(session, picture);
+            }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
@@ -539,9 +543,9 @@ impl Server {
                 }
             }
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
-            Request::Prompt { session, text } => {
+            Request::Prompt { session, prompt } => {
                 self.held.remove(&session);
-                self.take_prompt(client, session, text);
+                self.take_prompt(client, session, prompt);
             }
             Request::Unqueue {
                 session,
@@ -551,9 +555,25 @@ impl Server {
                 let removed = self.change_queue(session, |server| {
                     server.registry.queue_mut(session)?.remove(prompt)
                 });
-                if let Some(QueuedPrompt { text, .. }) = removed.filter(|_| edit) {
-                    self.tell(client, Message::Unsent { session, text });
+                if let Some(QueuedPrompt { prompt, .. }) = removed {
+                    if edit {
+                        let unsent = Message::Unsent {
+                            session,
+                            prompt: self.composed(session, &prompt),
+                        };
+                        self.tell(client, unsent);
+                    }
+                    self.remove_images(session, &prompt.images);
                 }
+            }
+            Request::Image { session, file } => {
+                let picture = self.picture(session, &file);
+                let image = Message::Image {
+                    session,
+                    file,
+                    picture,
+                };
+                self.tell(client, image);
             }
             Request::SendQueued { session } => {
                 self.held.remove(&session);
@@ -1704,7 +1724,7 @@ impl Server {
         if session.is_some_and(|s| s.conversation.turn_open()) {
             // Its history is being read, and it is prompted after that.
             self.queued.insert(id, text);
-        } else if !self.start_turn(id, &text) {
+        } else if !self.start_turn(id, text.into()) {
             // No Agent is left to take any of them.
             self.inboxes.remove(&id);
         }
@@ -1737,18 +1757,33 @@ impl Server {
 
     /// A prompt of the user for `id`: it joins the queue, which a turn starts with at once when
     /// none is open. One that no Agent can take goes back to `client`.
-    fn take_prompt(&mut self, client: ClientId, id: SessionId, text: String) {
+    fn take_prompt(&mut self, client: ClientId, id: SessionId, composed: Composed) {
         if !self.revive(client, id) {
-            return self.tell(client, Message::Unsent { session: id, text });
+            let unsent = Message::Unsent {
+                session: id,
+                prompt: composed,
+            };
+            return self.tell(client, unsent);
         }
+        let prompt = match self.keep_images(id, &composed) {
+            Ok(prompt) => prompt,
+            Err(why) => {
+                self.tell(client, Message::Problem(why));
+                let unsent = Message::Unsent {
+                    session: id,
+                    prompt: composed,
+                };
+                return self.tell(client, unsent);
+            }
+        };
         self.change_queue(id, |server| {
             server.last_queued += 1;
-            let prompt = QueuedPrompt {
+            let queued = QueuedPrompt {
                 id: server.last_queued,
-                text,
+                prompt,
             };
             if let Some(queue) = server.registry.queue_mut(id) {
-                queue.push(prompt);
+                queue.push(queued);
             }
             server.send_if_idle(id);
         });
@@ -1782,6 +1817,92 @@ impl Server {
         session.is_some_and(|s| s.connection.is_some())
     }
 
+    fn store(&self) -> Store {
+        Store::new(self.directory.clone())
+    }
+
+    /// `composed` as the Server keeps it, with its images written beside the transcript of `id`,
+    /// or why they are not taken.
+    fn keep_images(&self, id: SessionId, composed: &Composed) -> Result<Prompt, String> {
+        let mut prompt = Prompt::from(composed.text.clone());
+        if composed.images.is_empty() {
+            return Ok(prompt);
+        }
+        let session = self.registry.session(id).expect("it takes the prompt");
+        if session.conversation.takes_images == Some(false) {
+            return Err(Refusal::AgentTakesNone.reason().to_owned());
+        }
+        // All of them are checked before any is written.
+        let images = composed.images.iter().enumerate();
+        let kinds = images
+            .map(|(before, picture)| prompt::accept(&picture.data, before))
+            .collect::<Result<Vec<ImageKind>, Refusal>>()
+            .map_err(|refusal| refusal.reason().to_owned())?;
+        let key = self.registry.key(id).expect("found above");
+        let store = self.store();
+        for (kind, picture) in kinds.into_iter().zip(&composed.images) {
+            match store.save_image(key, kind, &picture.data) {
+                Ok(image) => prompt.images.push(image),
+                Err(error) => {
+                    self.remove_images(id, &prompt.images);
+                    return Err(error.to_string());
+                }
+            }
+        }
+        Ok(prompt)
+    }
+
+    fn picture(&self, id: SessionId, file: &str) -> Option<Picture> {
+        let data = self.store().read_image(self.registry.key(id)?, file).ok()?;
+        let mime = ImageKind::of(&data)?;
+        Some(Picture { mime, data })
+    }
+
+    /// `prompt` with the bytes of its images, as an Agent or a window gets it.
+    fn composed(&self, id: SessionId, prompt: &Prompt) -> Composed {
+        let images = prompt.images.iter();
+        let images: Vec<Picture> = images
+            .filter_map(|image| self.picture(id, &image.file))
+            .collect();
+        if images.len() < prompt.images.len() {
+            let why = tr(
+                "An image of a prompt could not be read, and was left out.",
+                "프롬프트의 이미지를 읽지 못해 빼고 보냅니다.",
+            );
+            self.broadcast(|_| Message::Problem(why.to_owned()));
+        }
+        Composed {
+            text: prompt.text.clone(),
+            images,
+        }
+    }
+
+    fn remove_images(&self, id: SessionId, images: &[Image]) {
+        let Some(key) = self.registry.key(id) else {
+            return;
+        };
+        for image in images {
+            self.store().remove_image(key, &image.file);
+        }
+    }
+
+    /// Keeps an image of a replayed history, as a part of what the user sent.
+    fn recall_image(&mut self, id: SessionId, picture: Picture) {
+        let Some(key) = self.registry.key(id) else {
+            return;
+        };
+        match self.store().save_image(key, picture.mime, &picture.data) {
+            Ok(image) => {
+                let part = Prompt {
+                    images: vec![image],
+                    ..Prompt::default()
+                };
+                self.record(id, Event::Recalled(part));
+            }
+            Err(error) => self.broadcast(|_| Message::Problem(error.to_string())),
+        }
+    }
+
     fn send_if_idle(&mut self, id: SessionId) {
         let session = self.registry.session(id);
         if session.is_some_and(|s| !s.conversation.turn_open()) {
@@ -1791,12 +1912,30 @@ impl Server {
 
     /// Starts a turn of `id`, which has none open, with what of its queue is next. Whether it did.
     fn send_queued(&mut self, id: SessionId) -> bool {
-        let Some(text) = self.registry.take_queued_turn(id) else {
+        self.hold_refused_images(id);
+        let Some(prompt) = self.registry.take_queued_turn(id) else {
             return false;
         };
         // Only now: a Queued Prompt that is deleted is none that the Session was given.
         self.registry.prompted(id);
-        self.start_turn(id, &text)
+        self.start_turn(id, prompt)
+    }
+
+    /// Holds the queue of `id` when its next turn has images and its Agent takes none, for the
+    /// user to take them back.
+    fn hold_refused_images(&mut self, id: SessionId) {
+        let refused = self.registry.session(id).is_some_and(|s| {
+            s.conversation.takes_images == Some(false)
+                && !s.queue.held
+                && s.queue.next_has_images(s.conversation.commands())
+        });
+        if refused {
+            if let Some(queue) = self.registry.queue_mut(id) {
+                queue.hold();
+            }
+            let why = Refusal::AgentTakesNone.reason();
+            self.broadcast(|_| Message::Problem(why.to_owned()));
+        }
     }
 
     /// Does `change`, and tells the windows of the queue of `id` if it is another one after.
@@ -1831,17 +1970,18 @@ impl Server {
         if session.is_some_and(|s| s.conversation.turn_open()) {
             return false;
         }
-        self.start_turn(id, text)
+        self.start_turn(id, text.into())
     }
 
     /// Prompts the Agent of `id`, which has no turn open. Whether it has one to prompt.
-    fn start_turn(&mut self, id: SessionId, text: &str) -> bool {
+    fn start_turn(&mut self, id: SessionId, prompt: Prompt) -> bool {
+        let composed = self.composed(id, &prompt);
         let session = self.registry.session(id);
         let Some(connection) = session.and_then(|session| session.connection.as_ref()) else {
             return false;
         };
-        connection.prompt(text.to_owned());
-        self.record(id, Event::Prompted(text.to_owned()));
+        connection.prompt(composed);
+        self.record(id, Event::Prompted(prompt));
         true
     }
 
@@ -1849,7 +1989,7 @@ impl Server {
     fn follow_turn(&mut self, id: SessionId, ended: &Event) {
         // The prompt of a command, which waited for the history to be read.
         if let Some(prompt) = self.queued.remove(&id) {
-            self.start_turn(id, &prompt);
+            self.start_turn(id, prompt.into());
         } else if !(matches!(ended, Event::TurnEnded) && self.correct(id))
             && !self.change_queue(id, |server| server.send_queued(id))
         {
@@ -1866,7 +2006,7 @@ impl Server {
         if let Some(connection) = &session.connection
             && let Some(text) = session.conversation.correction_due()
         {
-            connection.prompt(text.clone());
+            connection.prompt(text.clone().into());
             self.record(id, Event::Corrected(text));
             return true;
         }
@@ -1959,6 +2099,13 @@ impl Server {
                 self.hold_queue(session);
             }
             self.follow_turn(session, &event);
+        } else if matches!(event, Event::Failed(_)) {
+            // An Agent that could not start took none of the prompts that waited for it.
+            self.hold_queue(session);
+        }
+        // Prompts with images waited for the Agent to say whether it takes them.
+        if matches!(event, Event::TakesImages(_)) {
+            self.change_queue(session, |server| server.send_if_idle(session));
         }
         // After the delivery, as a Session with a letter goes on working.
         self.settle();

@@ -13,9 +13,9 @@ use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
-    ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
+    ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, ImageContent,
+    InitializeRequest, ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
     QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory as Category, SessionConfigOptionValue,
@@ -28,6 +28,8 @@ use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcNotification, JsonRpcRequest,
     Responder, V1, is_incoming_transport_closed,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use smol::channel::{self, Receiver, Sender};
 
@@ -38,6 +40,7 @@ use crate::conversation::{
 };
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
+use crate::prompt::{Composed, ImageKind, Picture, Prompt};
 use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::search_path;
@@ -266,7 +269,7 @@ pub enum Event {
     /// The Agent has the session, new or loaded.
     Started(AcpSession),
     /// A prompt of the user is on its way.
-    Prompted(String),
+    Prompted(Prompt),
     /// A prompt that has the Agent correct a Mockup is on its way. From the Server.
     Corrected(String),
     ReplyChunk(String),
@@ -339,9 +342,14 @@ pub enum Event {
     /// The history of a session that ahi has not read is about to be replayed. From the Server.
     Loading,
     /// What the user sent, as a replayed history has it.
-    Recalled(String),
+    Recalled(Prompt),
     /// The history is all there.
     Loaded,
+    /// An image that the user sent, as a replayed history has it. For the Server, which keeps it
+    /// and records it as [`Event::Recalled`].
+    RecalledImage(Picture),
+    /// Whether the Agent takes images in a prompt, as its answer to `initialize` says.
+    TakesImages(bool),
 }
 
 /// What the Agent wants to do, and the answers it takes.
@@ -862,7 +870,7 @@ fn quota(pools: Vec<QuotaPool>) -> Event {
 }
 
 enum Operation {
-    Prompt(String),
+    Prompt(Composed),
     Apply {
         client: u64,
         settings: ModelDefaults,
@@ -918,9 +926,9 @@ impl Connection {
 
     /// Its Reply, or why there is none, arrives as events. Whoever prompts records
     /// [`Event::Prompted`] before it takes any of them, as an Agent can fail at once.
-    pub fn prompt(&self, text: String) {
+    pub fn prompt(&self, prompt: Composed) {
         while self.stale_cancels.try_recv().is_ok() {}
-        let _ = self.prompts.try_send(Operation::Prompt(text));
+        let _ = self.prompts.try_send(Operation::Prompt(prompt));
     }
     /// Brings the session to `settings`, the model first, once no turn is open.
     /// [`Event::Applied`] ends it.
@@ -1254,7 +1262,8 @@ async fn run(
                             if recalling.load(Ordering::Relaxed) =>
                         {
                             match chunk.content {
-                                ContentBlock::Text(text) => Some(Event::Recalled(text.text)),
+                                ContentBlock::Text(text) => Some(Event::Recalled(text.text.into())),
+                                ContentBlock::Image(image) => recalled_image(&image.data),
                                 _ => None,
                             }
                         }
@@ -1391,6 +1400,8 @@ async fn run(
                 )
                 .block_task()
                 .await?;
+            let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let _ = events.try_send(Event::TakesImages(takes_images));
             let loads = initialized.agent_capabilities.load_session;
             let session_capabilities = initialized.agent_capabilities.session_capabilities;
             let name = initialized
@@ -1510,8 +1521,8 @@ async fn run(
                 let Some(text) = smol::future::or(prompt, exit).await? else {
                     return Ok(());
                 };
-                let text = match text {
-                    Operation::Prompt(text) => skills.as_sent(text).await,
+                let content = match text {
+                    Operation::Prompt(prompt) => content(&mut skills, prompt).await,
                     Operation::Apply { client, settings } => {
                         let mut asked = settings.clone();
                         let failures =
@@ -1536,7 +1547,7 @@ async fn run(
                 // Those of an earlier turn that failed, or of a replayed history.
                 background.lock().commands.clear();
                 let turn = connection
-                    .send_request(PromptRequest::new(session.clone(), vec![text.into()]))
+                    .send_request(PromptRequest::new(session.clone(), content))
                     .block_task();
                 // Sent after the prompt, so that a cancel made while the Agent started counts.
                 let cancel = async {
@@ -1575,6 +1586,26 @@ async fn run(
             }
         })
         .await
+}
+
+/// The blocks of `prompt`: its text, unless images are all it has, and then those.
+async fn content(skills: &mut Skills, prompt: Composed) -> Vec<ContentBlock> {
+    let mut content = Vec::new();
+    if !prompt.text.is_empty() || prompt.images.is_empty() {
+        content.push(skills.as_sent(prompt.text).await.into());
+    }
+    content.extend(prompt.images.into_iter().map(|picture| {
+        let data = STANDARD.encode(picture.data);
+        ContentBlock::Image(ImageContent::new(data, picture.mime.mime()))
+    }));
+    content
+}
+
+/// The event of an image in a replayed history. `None` for one that ahi cannot show.
+fn recalled_image(base64: &str) -> Option<Event> {
+    let data = STANDARD.decode(base64).ok()?;
+    let mime = ImageKind::of(&data)?;
+    Some(Event::RecalledImage(Picture { mime, data }))
 }
 
 /// Takes the `$` off the name of each skill, as `codex-acp` lists them, unless another command

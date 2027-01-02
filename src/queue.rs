@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::connection::Command;
+use crate::prompt::{MOST_IMAGES, Prompt};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queue {
@@ -16,7 +17,7 @@ pub struct Queue {
 pub struct QueuedPrompt {
     /// Unique within the Server.
     pub id: u64,
-    pub text: String,
+    pub prompt: Prompt,
 }
 
 impl Queue {
@@ -41,18 +42,41 @@ impl Queue {
     /// the next one that runs one of `commands`, or that one alone, as a Command is read from the
     /// start of a prompt. With no `commands`, as before a restarted Agent lists them, any `/name`
     /// counts: a text that goes alone for nothing is harmless.
-    pub fn take_turn(&mut self, commands: &[Command]) -> Option<String> {
+    pub fn take_turn(&mut self, commands: &[Command]) -> Option<Prompt> {
         if self.held {
             return None;
         }
+        let count = self.next_turn(commands);
+        let mut taken = self.prompts.drain(..count).map(|queued| queued.prompt);
+        let mut turn = taken.next()?;
+        for prompt in taken {
+            turn.join(prompt, "\n\n");
+        }
+        Some(turn)
+    }
+
+    /// Whether the prompts of the next turn hold an image.
+    pub fn next_has_images(&self, commands: &[Command]) -> bool {
+        let next = &self.prompts[..self.next_turn(commands)];
+        next.iter().any(|queued| !queued.prompt.images.is_empty())
+    }
+
+    /// How many the next turn takes: as [`Queue::take_turn`] says, and no more than one turn can
+    /// have images.
+    fn next_turn(&self, commands: &[Command]) -> usize {
         let mut prompts = self.prompts.iter();
-        let count = match prompts.position(|prompt| runs(&prompt.text, commands)) {
+        let count = match prompts.position(|queued| runs(&queued.prompt.text, commands)) {
             Some(0) => 1,
             Some(before) => before,
             None => self.prompts.len(),
         };
-        let texts: Vec<String> = self.prompts.drain(..count).map(|p| p.text).collect();
-        (!texts.is_empty()).then(|| texts.join("\n\n"))
+        let mut images = 0;
+        let within = self.prompts[..count].iter().take_while(|queued| {
+            images += queued.prompt.images.len();
+            images <= MOST_IMAGES
+        });
+        // The first goes whatever it has.
+        within.count().max(count.min(1))
     }
 }
 
