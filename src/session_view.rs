@@ -103,6 +103,8 @@ pub struct SessionView {
     interrupt: Interrupt,
     /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
     closing_hint: Option<Task<()>>,
+    /// Set while it is in a Pane, which is narrow and may be low.
+    in_pane: bool,
     /// Holds the keys of a read-only Session, which has no prompt to hold them.
     read_only_focus: FocusHandle,
     composer: Entity<Composer>,
@@ -191,6 +193,7 @@ impl SessionView {
             spinning: None,
             interrupt: Interrupt::new(c_down),
             closing_hint: None,
+            in_pane: false,
             read_only_focus: cx.focus_handle(),
             composer,
             scroll: ScrollHandle::new(),
@@ -291,6 +294,13 @@ impl SessionView {
             }
         });
         cx.notify();
+    }
+
+    /// Draws it for a Pane, or for the whole of the left.
+    pub fn set_in_pane(&mut self, in_pane: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.in_pane, in_pane) != in_pane {
+            cx.notify();
+        }
     }
 
     /// Another Session is shown in its place.
@@ -1406,7 +1416,7 @@ impl Render for SessionView {
                 Row::Group(range) => self.tool_group(range.clone(), items, cx),
             })
             .collect();
-        let bars = window.viewport_size().width >= BARS_FROM;
+        let bars = !self.in_pane && window.viewport_size().width >= BARS_FROM;
         let line = status_line(
             &session.conversation,
             self.notice.as_ref().map(|(notice, _)| notice.as_str()),
@@ -1484,7 +1494,15 @@ impl Render for SessionView {
                         this.pinned = false;
                         this.anchor = None;
                     }))
-                    .p_4()
+                    .px_4()
+                    // A low Pane has little room for it.
+                    .map(|this| {
+                        if self.in_pane {
+                            this.py_2()
+                        } else {
+                            this.py_4()
+                        }
+                    })
                     .gap_4()
                     .children(rows)
                     .when(working, |this| {
