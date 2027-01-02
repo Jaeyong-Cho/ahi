@@ -1126,7 +1126,7 @@ fn connect(machine: Option<&Machine>) -> io::Result<(Client, Snapshot)> {
     if let Some(machine) = machine {
         return client::remote(machine);
     }
-    let directory = config::directory().ok_or_else(|| io::Error::other(crate::no_home()))?;
+    let directory = config::directory().ok_or_else(|| io::Error::other(config::no_home()))?;
     let mut server = Command::new(ahi::cli::program()?);
     client::connect(&directory, server.arg("server"))
 }

@@ -145,7 +145,10 @@ fn installs_the_release_on_linux_and_replaces_it() {
     assert_eq!(computer.installed(), ["ahi-app", "ahi-cli"]);
     for program in computer.installed() {
         let path = computer.path("home/.local/bin").join(&program);
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{program} second"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{program} second")
+        );
         run(Command::new("test").arg("-x").arg(path));
     }
 }

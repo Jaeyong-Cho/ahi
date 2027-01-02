@@ -62,7 +62,8 @@ refused, with those it does. A Child Session closes by itself once its turn is o
 whose result you need must finish within the turn.
 
 In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
-asks for a subagent or a workflow, run `ahi-cli start` for each part of it instead, then `ahi-cli wait`.
+asks for a subagent or a workflow, run `ahi-cli start` for each part of it instead, then \
+`ahi-cli wait`.
 
 To talk to another Session, run `ahi-cli send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \
