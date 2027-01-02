@@ -203,8 +203,8 @@ impl Shell {
     }
 
     /// Whether a program of the user runs in it: in front of the shell, behind it or stopped.
-    /// With `command`, the one in front is the `claude` or `codex` that waits for its Session,
-    /// which is none.
+    /// With `command`, the one in front is the `claude`, `codex` or `kiro-cli` that waits for its
+    /// Session, which is none.
     pub fn running(&self, command: bool) -> bool {
         #[cfg(unix)]
         if let Some(shell) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
