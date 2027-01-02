@@ -113,6 +113,11 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         assert!(instructions.contains(part), "no {part}: {instructions}");
     }
 
+    // The shells of an Agent on Windows are Git Bash, which has heredocs, and PowerShell.
+    for part in ["$OutputEncoding", "'@ | ahi-cli ask"] {
+        let said = instructions.contains(part);
+        assert_eq!(said, cfg!(windows), "{part}: {instructions}");
+    }
     // No program has that name any more.
     for command in ["ask", "start", "send", "wait"] {
         let old = format!("`ahi {command}");

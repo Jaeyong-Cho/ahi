@@ -765,6 +765,109 @@ fn closing_a_session_ends_what_its_agent_started() {
     assert!(gone, "{pid} is still running");
 }
 
+/// The number that the Terminal shows after `pid=`.
+#[cfg(windows)]
+fn printed_pid(window: &mut Window, id: TerminalId) -> String {
+    let printed = |screen: &str| {
+        let line = screen.lines().find_map(|line| line.strip_prefix("pid="));
+        line.filter(|pid| pid.parse::<u32>().is_ok())
+            .map(str::to_owned)
+    };
+    window.until_screen(id, |screen| printed(screen).is_some());
+    printed(&window.screen(id)).unwrap()
+}
+
+#[cfg(windows)] // Elsewhere nothing of the Server holds on to it.
+#[test]
+fn a_program_with_a_window_of_its_own_outlives_the_server() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    window.type_in(id, "$p = Start-Process notepad -PassThru; echo pid=$($p.Id)\r");
+    let pid = printed_pid(&mut window, id);
+    assert!(is_running(&pid));
+
+    home.stop();
+
+    thread::sleep(Duration::from_secs(2));
+    let alive = is_running(&pid);
+    let _ = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+    assert!(alive, "{pid} ended with the Server");
+}
+
+#[cfg(windows)] // Elsewhere what an Agent or a shell starts is not ended with a killed Server.
+#[test]
+fn a_killed_server_leaves_nothing_of_its_agents_and_terminals() {
+    // An Agent that has started a program, and one that goes on though its input closes.
+    let home = Home::new(r#"["spawn", {"wait": 60000}]"#);
+    let file = home.0.path().join("deaf.pid");
+    let script = format!(
+        "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep 60",
+        file.display()
+    );
+    let config = home.directory().join("config.toml");
+    let mut agents = std::fs::read_to_string(&config).unwrap();
+    agents.push_str(&format!(
+        "[[agents]]\nname = \"Deaf\"\ncommand = \"powershell\"\n\
+         args = [\"-NoProfile\", \"-Command\", {script:?}]\n"
+    ));
+    std::fs::write(&config, agents).unwrap();
+    let mut server = home.command(&["server"]).spawn().unwrap();
+    while !home.has_socket() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "go");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    let spawned = replied(&window.items(id)[1..]).to_owned();
+    window.open_session_as(&home, "Deaf");
+    let started = || {
+        let text = std::fs::read_to_string(&file).ok()?;
+        text.ends_with('\n').then(|| text.trim().to_owned())
+    };
+    while started().is_none() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let deaf = started().unwrap();
+    let terminal = window.open_terminal(&home);
+    let shell = shell_pid(&mut window, terminal);
+    window.type_in(
+        terminal,
+        "clear; $p = Start-Process ping '-n 60 127.0.0.1' -NoNewWindow -PassThru; \
+         echo pid=$($p.Id)\r",
+    );
+    window.until_screen(terminal, |screen| !screen.contains(&format!("pid={shell}")));
+    let console = printed_pid(&mut window, terminal);
+    let pids = [
+        ("what an Agent started", spawned),
+        ("an Agent that reads no input", deaf),
+        ("the shell", shell),
+        ("a console program of the shell", console),
+    ];
+    for (what, pid) in &pids {
+        assert!(is_running(pid), "{what} is not running");
+    }
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+
+    for _ in 0..200 {
+        if pids.iter().any(|(_, pid)| is_running(pid)) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let left: Vec<&str> = pids
+        .iter()
+        .filter(|(_, pid)| is_running(pid))
+        .map(|(what, pid)| {
+            let _ = Command::new("taskkill").args(["/F", "/PID", pid]).output();
+            *what
+        })
+        .collect();
+    assert_eq!(left, Vec::<&str>::new());
+}
+
 /// As a window that started it and is gone, and as whoever reads what a command prints: the Server
 /// is to hold neither.
 #[test]
@@ -3620,6 +3723,84 @@ fn questions_of(session: &Session) -> Vec<(u64, Option<QuestionOutcome>)> {
         .collect()
 }
 
+/// Waits until the Session has the Question that `asking` asks, unless that ends first.
+fn until_asked(
+    window: &mut Window,
+    session: SessionId,
+    mut asking: std::process::Child,
+) -> std::process::Child {
+    // No message follows one that ends without asking, which `Window::until` would wait for.
+    for _ in 0..1000 {
+        while let Ok(message) = window.client.messages().try_recv() {
+            window.registry.follow(message);
+        }
+        if !questions(window, session).is_empty() || asking.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if questions(window, session).is_empty() {
+        panic!("{:?}", over(asking));
+    }
+    asking
+}
+
+#[test]
+fn ahi_ask_reads_a_question_after_a_byte_order_mark() {
+    let (home, mut window, session, key) = asker("");
+
+    let asking = home.asking(&key, &format!("\u{feff}{WHICH}"));
+
+    let mut asking = until_asked(&mut window, session, asking);
+    asking.kill().unwrap();
+}
+
+/// What an Agent types into its PowerShell as the instructions say, with Korean both ways.
+#[cfg(windows)]
+#[test]
+fn korean_reaches_ahi_ask_from_powershell_as_the_instructions_say() {
+    let instructions = ahi::mcp::instructions();
+    let from = instructions
+        .find("$OutputEncoding")
+        .expect("no PowerShell in the instructions");
+    let to = from + instructions[from..].find("'@ | ahi-cli ask").unwrap() + "'@ | ahi-cli ask".len();
+    let typed = instructions[from..to].replace(
+        "<JSON>",
+        r#"{"body": "한글 본문", "questions": [{"prompt": "어느 것?", "kind": "text"}]}"#,
+    );
+    assert!(typed.contains("어느 것?"), "{typed}");
+    let path = std::env::var_os("PATH").unwrap();
+    let pwsh = std::env::split_paths(&path)
+        .map(|directory| directory.join("pwsh.exe"))
+        .find(|file| file.is_file());
+    let shells = [Some("powershell.exe".into()), pwsh];
+
+    for shell in shells.into_iter().flatten() {
+        let shell = shell.to_str().unwrap();
+        let (home, mut window, session, key) = asker("");
+        let mut command = home.program(shell);
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &typed]);
+        command.env("AHI_SESSION", &key);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let asking = command.spawn().unwrap();
+
+        let asking = until_asked(&mut window, session, asking);
+        let question = format!("{:?}", window.items(session).last().unwrap());
+        println!("{shell}: {question}");
+        window.client.send(Request::Submit {
+            session,
+            question: questions(&window, session)[0].0,
+            answers: vec![Answer::Text("네, 그것".into())],
+        });
+        let output = over(asking);
+        let printed = String::from_utf8_lossy(&output.stdout);
+        println!("{shell}: {printed}");
+        assert!(question.contains("한글 본문"), "{shell}: {question}");
+        assert!(question.contains("어느 것?"), "{shell}: {question}");
+        assert!(printed.contains("네, 그것"), "{shell}: {output:?}");
+    }
+}
+
 #[test]
 fn ahi_ask_prints_the_answers_that_a_window_submits() {
     let (home, mut window, session, key) = asker("");
@@ -5536,6 +5717,46 @@ fn closing_a_terminal_ends_what_runs_in_its_shell() {
     assert!(gone, "{pid} is still running");
 }
 
+#[cfg(windows)] // Elsewhere the directories that installers use are searched from the start.
+#[ignore = "writes the PATH of the user in the registry"]
+#[test]
+fn an_agent_installed_after_the_server_started_is_found() {
+    let home = Home::new("[]");
+    let agent = fake(&home.directory(), r#"[{"reply": "here"}]"#);
+    let installed = home.0.path().join("installed");
+    std::fs::create_dir(&installed).unwrap();
+    std::fs::copy(&agent.command, installed.join("later-agent.exe")).unwrap();
+    let config = format!(
+        "[[agents]]\nname = \"Later\"\ncommand = \"later-agent\"\nargs = {:?}\n",
+        agent.args
+    );
+    std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    let mut window = home.window();
+    let powershell = |script: &str| {
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .env("ADDED", &installed)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    // As an installer does.
+    powershell(
+        "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         [Environment]::SetEnvironmentVariable('Path', $old + ';' + $env:ADDED, 'User')",
+    );
+
+    let id = window.open_session_as(&home, "Later");
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() >= 2 && done(s));
+
+    powershell(
+        "$old = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         [Environment]::SetEnvironmentVariable('Path', $old.Replace(';' + $env:ADDED, ''), 'User')",
+    );
+    assert_eq!(window.items(id)[1], reply("here", true));
+}
+
 #[test]
 fn closing_a_space_ends_its_terminals_and_sessions_and_no_others() {
     let home = Home::new("[]");
@@ -6817,6 +7038,86 @@ fn closing_asks_first_only_while_a_program_runs_in_the_shell() {
         }
         home.stop();
     }
+}
+
+/// Waits for a line that is `line`, and then for the prompt after it.
+#[cfg(windows)]
+fn until_prompt_after(window: &mut Window, terminal: TerminalId, line: &str) {
+    window.until_screen(terminal, |screen| {
+        screen.lines().any(|l| l == line) && screen.trim_end().ends_with('>')
+    });
+}
+
+#[cfg(windows)] // Elsewhere what a shell runs by itself, it runs in a process of its own.
+#[test]
+fn closing_asks_first_while_powershell_itself_is_at_work() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window();
+    std::fs::write(
+        home.0.path().join("work.ps1"),
+        "echo ran\r\nStart-Sleep 60\r\n",
+    )
+    .unwrap();
+    let busy = Some((false, true));
+
+    for (typed, shown) in [
+        ("echo ran; Start-Sleep 60\r", "ran"),
+        ("echo ran; while ($true) {}\r", "ran"),
+        (".\\work.ps1\r", "ran"),
+    ] {
+        let terminal = window.open_terminal(&home);
+        window.type_in(terminal, typed);
+        window.until_screen(terminal, |screen| screen.lines().any(|l| l == shown));
+        let space = window.space(home.0.path());
+        for closing in [Closing::Terminal(terminal), Closing::Space(space)] {
+            assert_eq!(window.ask_close(closing), busy, "{typed:?}");
+        }
+        window.client.send(Request::CloseTerminal { terminal });
+        while window.registry.terminal(terminal).is_some() {
+            window.next();
+        }
+    }
+
+    // Typed while the line before still runs, so that its prompt finds this one waiting.
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "echo first; Start-Sleep 3\r");
+    window.until_screen(terminal, |screen| screen.lines().any(|l| l == "first"));
+    window.type_in(terminal, "echo second; Start-Sleep 60\r");
+    window.until_screen(terminal, |screen| screen.lines().any(|l| l == "second"));
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), busy, "ahead");
+}
+
+#[cfg(windows)]
+#[test]
+fn closing_asks_nothing_at_an_idle_prompt_of_powershell() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window();
+
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "Start-Sleep 1; echo slept\r");
+    until_prompt_after(&mut window, terminal, "slept");
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "after");
+
+    let prompts = |screen: &str| screen.lines().filter(|l| l.starts_with("PS ")).count();
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "\r\r");
+    window.until_screen(terminal, |screen| prompts(screen) == 3);
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "Enter");
+
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "abc");
+    window.until_screen(terminal, |screen| screen.contains("abc"));
+    window.type_in(terminal, "\u{3}");
+    window.type_in(terminal, "echo after\r");
+    until_prompt_after(&mut window, terminal, "after");
+    window.type_in(terminal, "\u{3}");
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "Ctrl+C");
+
+    let (terminal, session) = typed(&mut window, &home, "claude session");
+    answered(&mut window, session, "session");
+    window.close(session);
+    window.until_screen(terminal, |screen| prompts(screen) == 2);
+    assert_eq!(window.ask_close(Closing::Terminal(terminal)), None, "claude");
 }
 
 #[test]
