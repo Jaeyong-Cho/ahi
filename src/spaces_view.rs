@@ -313,8 +313,8 @@ impl SpacesView {
                 .px_4()
                 .py_2()
                 .child(tr(
-                    format!("The Server on {host} is ahi {server}, and this window is ahi {VERSION}. Run `ahi server stop` on {host}, then restart ahi."),
-                    format!("{host}의 Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. {host}에서 `ahi server stop`을 실행한 뒤 ahi를 다시 시작하세요."),
+                    format!("The Server on {host} is ahi {server}, and this window is ahi {VERSION}. Run `ahi-cli server stop` on {host}, then restart ahi."),
+                    format!("{host}의 Server는 ahi {server}, 이 창은 ahi {VERSION}입니다. {host}에서 `ahi-cli server stop`을 실행한 뒤 ahi를 다시 시작하세요."),
                 ))
                 .into_any_element();
         }
@@ -1126,8 +1126,8 @@ fn connect(machine: Option<&Machine>) -> io::Result<(Client, Snapshot)> {
     if let Some(machine) = machine {
         return client::remote(machine);
     }
-    let directory = config::directory().ok_or_else(|| io::Error::other(crate::no_home()))?;
-    let mut server = Command::new(std::env::current_exe()?);
+    let directory = config::directory().ok_or_else(|| io::Error::other(config::no_home()))?;
+    let mut server = Command::new(ahi::cli::program()?);
     client::connect(&directory, server.arg("server"))
 }
 

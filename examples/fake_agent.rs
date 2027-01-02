@@ -76,7 +76,7 @@ enum Step {
     Meta,
     /// Plays these steps, only for a prompt of this text.
     When(String, Vec<Step>),
-    /// Runs `ahi` with these arguments in the directory of the session, as an Agent does in its
+    /// Runs `ahi-cli` with these arguments in the directory of the session, as an Agent does in its
     /// shell, and replies with what it prints. `$AHI_SESSION` in them is that of the environment,
     /// and `$PROMPT` is the prompt.
     Ahi(Vec<String>),
@@ -647,7 +647,7 @@ fn main() -> Result<()> {
                                 }
                                 Step::Prompt => reply(prompt.clone())?,
                                 Step::Ahi(args) => {
-                                    let output = smol::process::Command::new("ahi")
+                                    let output = smol::process::Command::new("ahi-cli")
                                         .args(args.iter().map(|arg| {
                                             let session = std::env::var("AHI_SESSION");
                                             arg.replace(

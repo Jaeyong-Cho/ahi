@@ -173,7 +173,7 @@ struct Waiter {
 }
 
 /// A Child whose Agent is yet to be ready for it. Until then it is no Session to anyone: no
-/// window has it, `ahi wait` does not await it and it is not prompted.
+/// window has it, `ahi-cli wait` does not await it and it is not prompted.
 enum Starting {
     /// A [`Request::Start`] with choices that its Agent has yet to take.
     New { client: ClientId, task: String },
@@ -543,7 +543,8 @@ impl Server {
                     && open.conversation.turn_open()
                 {
                     connection.cancel();
-                    // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
+                    // Its Agent may not end the turn before its `ahi-cli wait` or `ahi-cli ask`
+                    // returns.
                     self.end_waits(session);
                     for question in self.end_asks(session) {
                         self.cancel_question(session, question);
@@ -1548,7 +1549,7 @@ impl Server {
         matches!(self.starting.get(&id), Some(Starting::Reopened(_)))
     }
 
-    /// The Status that `ahi wait` goes by. A Child that is being opened again is working until
+    /// The Status that `ahi-cli wait` goes by. A Child that is being opened again is working until
     /// its new turn.
     fn awaited_status(&self, session: &Session) -> Status {
         if self.reopening(session.id) {
@@ -1632,7 +1633,7 @@ impl Server {
         self.record(session, Event::QuestionClosed { id, outcome });
     }
 
-    /// Refuses every `ahi ask` of `session`, and returns the ids of their Questions.
+    /// Refuses every `ahi-cli ask` of `session`, and returns the ids of their Questions.
     fn end_asks(&mut self, session: SessionId) -> Vec<u64> {
         let ended: Vec<(ClientId, u64)> = self
             .askers
