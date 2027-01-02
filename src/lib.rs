@@ -23,6 +23,7 @@ pub mod shim;
 pub mod shortcuts;
 pub mod store;
 mod terminal;
+pub mod tool_group;
 pub mod update;
 pub mod usage;
 

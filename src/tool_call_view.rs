@@ -14,7 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-/// Takes whether the call is to be open.
+/// Takes whether the Tool Call or Tool Group is to be open.
 pub type OnToggle = Box<dyn Fn(&bool, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
