@@ -1,0 +1,70 @@
+//! The colors of a box that has them by its meaning.
+
+use super::Color;
+
+/// What a box stands for, as its shape says.
+#[derive(Clone, Copy)]
+pub(super) enum Role {
+    Plain,
+    Store,
+    /// An external system or a user.
+    Outside,
+}
+
+/// The colors of one box.
+pub(super) struct Paint {
+    pub fill: Color,
+    pub border: Color,
+    pub ink: Color,
+}
+
+impl Paint {
+    /// Those of the theme for `role` and the class `focus`, unless `styles`, the `name:value`
+    /// declarations of the box and its classes, name others.
+    pub fn of<'a>(
+        role: Role,
+        mut classes: impl Iterator<Item = &'a str>,
+        styles: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let named: Vec<(&str, Color)> = styles
+            .filter_map(|style| style.split_once(':'))
+            .filter_map(|(name, value)| Some((name.trim(), hex(value)?)))
+            .collect();
+        let mut paint = Self {
+            fill: match role {
+                Role::Plain => Color::Background,
+                Role::Store => Color::Store,
+                Role::Outside => Color::Outside,
+            },
+            border: Color::Primary,
+            ink: Color::Foreground,
+        };
+        // The ink of the focus can be read on its fill alone, so it goes where that one does.
+        if classes.any(|class| class == "focus") && !named.iter().any(|(name, _)| *name == "fill") {
+            paint.fill = Color::Primary;
+            // Else the inner lines of a shape, such as the rim of a cylinder, are lost.
+            paint.border = Color::PrimaryForeground;
+            paint.ink = Color::PrimaryForeground;
+        }
+        for (name, color) in named {
+            match name {
+                "fill" => paint.fill = color,
+                "stroke" => paint.border = color,
+                "color" => paint.ink = color,
+                _ => {}
+            }
+        }
+        paint
+    }
+}
+
+/// `#rgb` or `#rrggbb`. Other ways to write a color are left to the theme.
+fn hex(value: &str) -> Option<Color> {
+    let digits = value.trim().strip_prefix('#')?;
+    let digits: String = match digits.len() {
+        3 => digits.chars().flat_map(|c| [c, c]).collect(),
+        6 => digits.to_string(),
+        _ => return None,
+    };
+    u32::from_str_radix(&digits, 16).ok().map(Color::Rgb)
+}

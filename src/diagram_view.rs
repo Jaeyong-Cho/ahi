@@ -227,6 +227,8 @@ fn themed(color: Color, cx: &App) -> Hsla {
         Color::Primary => theme.primary,
         Color::PrimaryForeground => theme.primary_foreground,
         Color::Note => theme.accent.blend(theme.yellow.opacity(0.18)),
+        Color::Store => theme.background.blend(theme.blue.opacity(0.12)),
+        Color::Outside => theme.background.blend(theme.green.opacity(0.14)),
         Color::Series(index) => [
             theme.primary,
             theme.blue,

@@ -160,6 +160,89 @@ fn a_node_takes_the_colors_of_its_class() {
     )));
 }
 
+/// The fill of the shape of the node `id`, and the color of its label `text`.
+fn colors(scene: &Scene, id: &str, text: &str) -> (Color, Color) {
+    let b = node(scene, id).bounds;
+    let fill = scene.marks.iter().find_map(|mark| match mark {
+        Mark::Path {
+            commands,
+            fill: Some(fill),
+            // Not the head of an arrow, which has no outline.
+            stroke: Some(_),
+        } if matches!(commands[0], Command::Move((x, y))
+            if x >= b.x - 0.5 && x <= b.x + b.width + 0.5
+                && y >= b.y - 0.5 && y <= b.y + b.height + 0.5) =>
+        {
+            Some(*fill)
+        }
+        _ => None,
+    });
+    let ink = scene.marks.iter().find_map(|mark| match mark {
+        Mark::Text { text: t, color, .. } if t == text => Some(*color),
+        _ => None,
+    });
+    (fill.unwrap(), ink.unwrap())
+}
+
+#[test]
+fn the_focus_of_a_flowchart_stands_out_without_a_class_of_its_own() {
+    let scene = scene("flowchart TD\n  A[a]:::focus --> B[b]\n  C[(c)]:::focus --> D[(d)]");
+    let focus = (Color::Primary, Color::PrimaryForeground);
+    assert_eq!(colors(&scene, "A", "a"), focus);
+    assert_eq!(
+        colors(&scene, "B", "b"),
+        (Color::Background, Color::Foreground)
+    );
+    assert_eq!(colors(&scene, "C", "c"), focus);
+    // A focused store stays a cylinder.
+    assert!(paths_in(&scene, node(&scene, "C")).iter().any(|path| {
+        path.iter()
+            .any(|c| matches!(c, Command::Arc { .. } | Command::Cubic { .. }))
+    }));
+    // Its rim shows on the fill.
+    assert!(!scene.marks.iter().any(|mark| matches!(
+        mark,
+        Mark::Path {
+            fill: Some(Color::Primary),
+            stroke: Some(stroke),
+            ..
+        } if stroke.color == Color::Primary
+    )));
+}
+
+#[test]
+fn a_store_and_an_outside_system_are_told_apart_by_their_fill() {
+    let scene = scene(
+        "flowchart TD\n  A[(a)] --> B([b]) --> C(c) --> D[d]\n  \
+         E@{ shape: db, label: e } --> F@{ shape: pill, label: f } --> G@{ shape: event, label: g }",
+    );
+    let fill = |id: &str| colors(&scene, id, &id.to_lowercase()).0;
+    assert_eq!(fill("A"), Color::Store);
+    assert_eq!(fill("E"), Color::Store);
+    for id in ["B", "C", "F", "G"] {
+        assert_eq!(fill(id), Color::Outside, "{id}");
+    }
+    assert_eq!(fill("D"), Color::Background);
+}
+
+#[test]
+fn the_colors_an_agent_names_win_over_focus_and_shape() {
+    let scene = scene(
+        "flowchart TD\n  A[(a)]:::focus --> B([b])\n  C[c]:::focus\n  \
+         classDef focus fill:#fde8d8\n  style B fill:#010203,color:#040506\n  \
+         style C color:#070809",
+    );
+    // Their fill keeps the ink of the theme, which can be read on it.
+    assert_eq!(
+        colors(&scene, "A", "a"),
+        (Color::Rgb(0xfde8d8), Color::Foreground)
+    );
+    assert_eq!(
+        colors(&scene, "B", "b"),
+        (Color::Rgb(0x010203), Color::Rgb(0x040506))
+    );
+}
+
 #[test]
 fn a_subgraph_title_is_under_the_edges_that_cross_it() {
     let scene = scene("flowchart TD\n  U --> A\n  subgraph core [Core]\n    A\n  end");

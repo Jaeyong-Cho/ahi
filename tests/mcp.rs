@@ -36,6 +36,10 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "pie",
         "xychart-beta",
         "table",
+        // What marks the part a diagram is about, a store and what is outside.
+        "`:::focus`",
+        "`[(name)]`",
+        "`([name])`",
         "```mockup",
         "`row`",
         "`col`",
