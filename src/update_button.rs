@@ -14,6 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::*;
 
@@ -34,7 +35,7 @@ enum Update {
 pub struct UpdateButton {
     update: Update,
     /// Knows what a restart would end.
-    spaces: Entity<SpacesView>,
+    spaces: WeakEntity<SpacesView>,
     /// Replaced, and so dropped, when the window is activated again.
     check: Task<()>,
 }
@@ -108,7 +109,11 @@ fn check(cx: &Context<UpdateButton>) -> Task<()> {
 }
 
 impl UpdateButton {
-    pub fn new(spaces: Entity<SpacesView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        spaces: WeakEntity<SpacesView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check = check(cx);
@@ -158,10 +163,10 @@ impl UpdateButton {
 
 impl Render for UpdateButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = h_flex().gap_2().mr_2();
         let button = Button::new("update").primary().small();
         let button = match &self.update {
-            Update::None => return row,
+            // Takes no room.
+            Update::None => return div(),
             &Update::Available(version, _) => button
                 .icon(IconName::Download)
                 .label(tr("Update", "업데이트"))
@@ -176,7 +181,8 @@ impl Render for UpdateButton {
                 .disabled(true),
             Update::Installed(path) => {
                 let path = path.clone();
-                let host = self.spaces.read(cx).host().map(str::to_owned);
+                let spaces = self.spaces.upgrade();
+                let host = spaces.and_then(|spaces| spaces.read(cx).host().map(str::to_owned));
                 button
                     .label(tr("Restart", "다시 시작"))
                     .tooltip(tr("Restart into the new version", "새 버전으로 다시 시작"))
@@ -191,20 +197,25 @@ impl Render for UpdateButton {
                 )
                 .into(),
             ),
-            Update::Installed(_) => warning(self.spaces.read(cx).ending(cx)),
+            Update::Installed(_) => self
+                .spaces
+                .upgrade()
+                .and_then(|spaces| warning(spaces.read(cx).ending(cx))),
             _ => None,
         };
-        row.child(div().occlude().child(button))
+        v_flex()
+            .px_2()
+            .pt_2()
+            .gap_1()
+            .child(h_flex().child(button))
             .children(said.map(|said| {
                 div()
                     .id("update-note")
-                    .occlude()
-                    .max_w(px(480.))
                     .truncate()
                     .text_sm()
                     .text_color(cx.theme().danger)
                     .child(said.clone())
-                    // Says all of it, when the title bar has no room for that.
+                    // Says all of it, when the sidebar has no room for that.
                     .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx))
             }))
     }

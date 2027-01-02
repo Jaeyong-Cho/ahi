@@ -29,56 +29,47 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    v_flex,
 };
 use gpui_kit::*;
 use session_view::ChosenThoughtLevel;
 use spaces_view::SpacesView;
-use update_button::UpdateButton;
 
 actions!(ahi, [Quit]);
 
 struct Ahi {
     spaces: Entity<SpacesView>,
-    update: Entity<UpdateButton>,
 }
 
 impl Render for Ahi {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Names the machine of the Server, unless it is this one.
-        let title = match self.spaces.read(cx).host() {
-            Some(host) => format!("ahi — {host}").into(),
-            None => SharedString::from("ahi"),
-        };
-        let title_bar = TitleBar::new().child(
-            h_flex().gap_2().child(title).child(
-                Button::new("language")
-                    .occlude()
-                    .ghost()
-                    .small()
-                    .icon(IconName::Languages)
-                    // In the language a click switches to, for whoever cannot read this one.
-                    .tooltip(tr("한국어로 전환", "Switch to English"))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        let language = Language::current().other();
-                        select_language(language);
-                        if let Some(file) = config_file()
-                            && let Err(error) = config::save_language(&file, language)
-                        {
-                            eprintln!("could not save {}: {error}", file.display());
-                        }
-                        cx.notify();
-                    })),
-            ),
-        );
-        let title_bar = title_bar.child(self.update.clone());
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title_bar)
             .child(self.spaces.clone())
     }
+}
+
+/// The button that switches the language of the whole window.
+pub(crate) fn language_button() -> Button {
+    Button::new("language")
+        .occlude()
+        .ghost()
+        .small()
+        .icon(IconName::Languages)
+        // In the language a click switches to, for whoever cannot read this one.
+        .tooltip(tr("한국어로 전환", "Switch to English"))
+        .on_click(|_, _, cx| {
+            let language = Language::current().other();
+            select_language(language);
+            if let Some(file) = config_file()
+                && let Err(error) = config::save_language(&file, language)
+            {
+                eprintln!("could not save {}: {error}", file.display());
+            }
+            cx.refresh_windows();
+        })
 }
 
 /// Has the app and its UI components speak `language`.
@@ -215,10 +206,7 @@ fn main() -> ExitCode {
             cx.set_app_identity("io.github.jaeyong-cho.ahi", "ahi");
             gpui_kit::open_window(options, cx, |window, cx| {
                 let spaces = cx.new(|cx| SpacesView::new(config, host, window, cx));
-                cx.new(|cx| Ahi {
-                    update: cx.new(|cx| UpdateButton::new(spaces.clone(), window, cx)),
-                    spaces,
-                })
+                cx.new(|_| Ahi { spaces })
             })
             .detach_and_log_err(cx);
             cx.activate(true);

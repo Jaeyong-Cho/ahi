@@ -64,9 +64,13 @@ enum Reveal {
 /// How long the status line tells what became of the Agent Model Defaults.
 const NOTICE: Duration = Duration::from_secs(6);
 
-/// How long the spinner of the working row stays at each of its eight angles. Drawing the window
-/// again draws the whole conversation, which an animation would do on every frame.
-const SPIN_STEP: Duration = Duration::from_millis(250);
+/// The angles of the spinner of the working row, in one turn.
+const SPIN_STEPS: u8 = 12;
+
+/// How long the spinner stays at each of its angles, until the next frame: a turn takes 0.8 seconds
+/// at 60 Hz. Drawing the window again draws the whole conversation, which an animation would do on
+/// every frame.
+const SPIN_STEP: Duration = Duration::from_millis(60);
 
 /// What floats above the status line.
 enum Panel {
@@ -96,7 +100,7 @@ pub struct SessionView {
     waiting: Option<SharedString>,
     /// What to tell the user for a while, with the task that takes it away.
     notice: Option<(String, Task<()>)>,
-    /// The eighths of a turn that the spinner has made.
+    /// Which of its [`SPIN_STEPS`] angles the spinner is at.
     spun: u8,
     /// Set until its next one, which also draws the time of the turn again.
     spinning: Option<Task<()>>,
@@ -449,7 +453,7 @@ impl SessionView {
             cx.background_executor().timer(SPIN_STEP).await;
             let _ = this.update(cx, |this, cx| {
                 this.spinning = None;
-                this.spun = (this.spun + 1) % 8;
+                this.spun = (this.spun + 1) % SPIN_STEPS;
                 cx.notify();
             });
         }));
@@ -1370,12 +1374,12 @@ fn count(tokens: Option<u64>) -> String {
 /// written and shows as one line. Background work has no turn to time.
 fn working_row(spun: u8, thought: Option<String>, elapsed: Option<Duration>, cx: &App) -> Div {
     // It stands still for a user who asked for less motion.
-    let eighths = if cx.reduce_motion() { 0 } else { spun };
-    let angle = radians(f32::from(eighths) * std::f32::consts::FRAC_PI_4);
+    let step = if cx.reduce_motion() { 0 } else { spun };
+    let angle = radians(f32::from(step) * std::f32::consts::TAU / f32::from(SPIN_STEPS));
     h_flex()
         .gap_2()
         .text_color(cx.theme().muted_foreground)
-        // Its one gap shows the turn: eight equal spokes look the same after each eighth.
+        // Its one gap shows the turn.
         .child(Icon::new(IconName::LoaderCircle).small().rotate(angle))
         .child(
             div()
