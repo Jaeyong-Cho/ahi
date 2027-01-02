@@ -300,7 +300,7 @@ impl SessionView {
     pub fn set_in_pane(&mut self, in_pane: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.in_pane, in_pane) != in_pane {
             self.composer.update(cx, |composer, cx| {
-                composer.compact = in_pane;
+                composer.in_pane = in_pane;
                 cx.notify();
             });
             // A Pane has no button that it belongs to.
@@ -966,7 +966,7 @@ impl SessionView {
                 let entity = view.clone();
                 PermissionView {
                     permission: permission.clone(),
-                    compact: self.in_pane,
+                    in_pane: self.in_pane,
                     focus: keyed.then(|| self.permission_focus.clone()),
                     on_choose: Rc::new(move |choice, _, cx| view.read(cx).answer(request, choice)),
                     seen: Box::new(move |_, cx| {
@@ -1202,8 +1202,9 @@ fn usage(
     c: &ahi::conversation::Conversation,
     open: bool,
     bars: bool,
-    // The Session and Account Usage are left out where there is no room: the left shows its own.
-    context_only: bool,
+    // Only the Context Usage, as there is no room for the Session and Account Usage: the left
+    // shows its own.
+    in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Popover {
     let context = c
@@ -1219,13 +1220,13 @@ fn usage(
                 .child(tr("Context", "컨텍스트"))
                 .child(level("context-bar", context, bars, cx)),
         )
-        .when(!context_only, |summary| {
+        .when(!in_pane, |summary| {
             summary.child(tr(
                 format!("Session {total} tokens"),
                 format!("세션 {total} 토큰"),
             ))
         });
-    let meters = if context_only { &[][..] } else { &c.quota };
+    let meters = if in_pane { &[][..] } else { &c.quota };
     for (index, meter) in meters.iter().enumerate() {
         summary = summary.child(h_flex().gap_1().child(meter.name.clone()).child(level(
             ("quota-bar", index),
@@ -1234,7 +1235,7 @@ fn usage(
             cx,
         )));
     }
-    if c.quota.is_empty() && !context_only {
+    if c.quota.is_empty() && !in_pane {
         summary = summary.child(tr("Account —", "계정 —"));
     }
     let tokens = c.tokens.clone();

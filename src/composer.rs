@@ -57,7 +57,7 @@ struct Choice {
 pub struct Composer {
     prompt: Entity<TextareaState>,
     /// Set in a Pane, which may be low: less space under the input.
-    pub compact: bool,
+    pub in_pane: bool,
     /// The one the input shows. Setting it again redraws, so only a change does.
     placeholder: SharedString,
     commands: Vec<Command>,
@@ -93,7 +93,7 @@ impl Composer {
         });
         Self {
             prompt,
-            compact: false,
+            in_pane: false,
             placeholder: SharedString::default(),
             commands: Vec::new(),
             directory,
@@ -490,7 +490,7 @@ impl Render for Composer {
         v_flex()
             .px_4()
             .map(|this| {
-                if self.compact {
+                if self.in_pane {
                     this.pb_2()
                 } else {
                     this.pb_4()
