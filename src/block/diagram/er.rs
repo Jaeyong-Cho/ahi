@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use merman::model::families::er::{ErDiagramModel, ErEntity};
 use serde::Deserialize;
 
@@ -46,47 +48,67 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &ErDiagramModel) {
         let entity = model.entities.iter().find(|(_, e)| e.id == id);
         entity.map_or(id, |(name, _)| name.as_str()).to_string()
     };
-    let mut labels = Vec::new();
+    // The parts of one to itself are joined, to curve as one line: `er-rel-3-cyclic-0`,
+    // `er-rel-3`, then `er-rel-3-cyclic-2`.
+    let mut lines: BTreeMap<usize, Vec<(u8, &Relationship)>> = BTreeMap::new();
     for laid in &layout.edges {
-        // `er-rel-3`, or `er-rel-3-cyclic-0` for a part of one to itself.
-        let Some(relationship) = laid
-            .id
-            .strip_prefix("er-rel-")
-            .and_then(|rest| rest.split('-').next()?.parse::<usize>().ok())
-            .and_then(|index| model.relationships.get(index))
-        else {
+        let Some(rest) = laid.id.strip_prefix("er-rel-") else {
             continue;
         };
-        let points: Vec<Point> = laid.points.iter().map(|p| (p.x, p.y)).collect();
+        let (index, part) = match rest.split_once("-cyclic-") {
+            Some((index, part)) => (index, part.parse().unwrap_or(1)),
+            None => (rest, 1),
+        };
+        if let Ok(index) = index.parse() {
+            lines.entry(index).or_default().push((part, laid));
+        }
+    }
+    let mut labels = Vec::new();
+    let mut counts = Vec::new();
+    for (index, mut parts) in lines {
+        let Some(relationship) = model.relationships.get(index) else {
+            continue;
+        };
+        parts.sort_by_key(|&(part, _)| part);
+        let mut points: Vec<Point> = parts
+            .iter()
+            .flat_map(|(_, laid)| &laid.points)
+            .map(|p| (p.x, p.y))
+            .collect();
+        // Two parts meet a pixel apart, which would make the curve turn sharply.
+        points.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 2.0);
         draft.scene.edges.push(Edge {
             from: name(&relationship.entity_a),
             to: name(&relationship.entity_b),
             points: points.clone(),
         });
-        if points.len() < 2 {
+        let n = points.len();
+        if n < 2 {
             continue;
         }
         let line = Stroke {
             color: Color::Muted,
             width: 1.5,
-            dashed: laid.stroke_dasharray.is_some(),
+            dashed: parts
+                .iter()
+                .any(|(_, laid)| laid.stroke_dasharray.is_some()),
         };
         draft.path(smooth(&points), None, Some(line));
-        let n = points.len();
-        for (marker, from, tip) in [
-            (&laid.start_marker, points[1], points[0]),
-            (&laid.end_marker, points[n - 2], points[n - 1]),
-        ] {
-            if let Some(marker) = marker {
-                draw_count(draft, marker, from, tip);
+        for (_, laid) in parts {
+            if let Some(marker) = &laid.start_marker {
+                counts.push((marker, points[1], points[0]));
+            }
+            if let Some(marker) = &laid.end_marker {
+                counts.push((marker, points[n - 2], points[n - 1]));
+            }
+            if let Some(at) = laid.label
+                && !relationship.role_a.is_empty()
+            {
+                labels.push((at, &relationship.role_a));
             }
         }
-        if let Some(at) = laid.label
-            && !relationship.role_a.is_empty()
-        {
-            labels.push((at, &relationship.role_a));
-        }
     }
+
     for laid in &layout.nodes {
         // The layout has nodes of its own, such as those that a relationship to itself bends at.
         let Some((name, entity)) = model.entities.iter().find(|(_, e)| e.id == laid.id) else {
@@ -98,6 +120,11 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &ErDiagramModel) {
             bounds,
         });
         draw_entity(draft, bounds, entity, paint(entity, model));
+    }
+
+    // Over the entities, which would cover a mark on a line that leaves at a slant.
+    for (marker, from, tip) in counts {
+        draw_count(draft, marker, from, tip);
     }
 
     // Over the lines and the entities, as mermaid has them.

@@ -635,12 +635,12 @@ fn an_er_relationship_that_identifies_nothing_is_dashed() {
 fn an_er_relationship_of_an_entity_to_itself_is_drawn() {
     let scene = scene("erDiagram\n  NODE ||--o{ NODE : parent");
     assert_eq!(scene.nodes.len(), 1);
-    assert!(
-        scene
-            .edges
-            .iter()
-            .all(|e| e.from == "NODE" && e.to == "NODE")
-    );
+    // One line, from the entity and back to it.
+    assert_eq!(scene.edges.len(), 1);
+    let points = &edge(&scene, "NODE", "NODE").points;
+    for end in [points[0], points[points.len() - 1]] {
+        assert!(on_border(node(&scene, "NODE"), end), "{end:?}");
+    }
     assert!(texts(&scene).contains(&"parent"));
 }
 
