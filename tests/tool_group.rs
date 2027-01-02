@@ -101,7 +101,6 @@ fn a_thought_between_two_calls_is_in_their_group_and_one_at_an_edge_is_not() {
         rows(&items, false, Line),
         [Row::Item(0), Row::Group(1..5), Row::Item(5), Row::Item(6)]
     );
-    assert_eq!(summary(&items[1..5]).counts, "2 reads");
 }
 
 #[test]
@@ -256,6 +255,14 @@ fn a_group_is_summed_up_in_the_current_language() {
             stopped: Some("1 stopped".into()),
         }
     );
+
+    let with_thoughts = [
+        call(ToolKind::Read),
+        thought(true),
+        thought(true),
+        call(ToolKind::Read),
+    ];
+    assert_eq!(summary(&with_thoughts).counts, "2 reads");
 
     Language::Korean.select();
     assert_eq!(
