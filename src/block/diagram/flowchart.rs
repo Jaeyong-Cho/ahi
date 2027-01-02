@@ -7,10 +7,9 @@ use serde::Deserialize;
 
 use super::paint::{Paint, Role};
 use super::{
-    Color, Command, Draft, Edge, Head, Node, Placed, Point, Rect, Stroke, TEXT, Xy, rounded, stroke,
+    Cluster, Color, Command, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy,
+    rounded, smooth, stroke,
 };
-
-const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 pub(super) struct Layout {
@@ -18,14 +17,6 @@ pub(super) struct Layout {
     edges: Vec<LaidEdge>,
     #[serde(rename = "shapeGeometries")]
     shapes: Vec<Shape>,
-}
-
-#[derive(Deserialize)]
-struct Cluster {
-    #[serde(flatten)]
-    around: Placed,
-    title: String,
-    title_label: Placed,
 }
 
 #[derive(Deserialize)]
@@ -136,31 +127,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
     let edges: HashMap<&str, &FlowEdge> = model.edges.iter().map(|e| (e.id.as_str(), e)).collect();
     let nodes: HashMap<&str, &FlowNode> = model.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    // A subgraph holds smaller ones, which must stay in sight.
-    let mut clusters: Vec<&Cluster> = layout.clusters.iter().collect();
-    clusters.sort_by(|a, b| {
-        (b.around.width * b.around.height).total_cmp(&(a.around.width * a.around.height))
-    });
-    for cluster in &clusters {
-        let border = stroke(Color::Border, 1.0);
-        draft.rect(
-            cluster.around.around_middle(),
-            4.0,
-            Some(Color::MutedBackground),
-            border,
-        );
-    }
-    // Before the edges, so that no title covers an arrow.
-    for cluster in &clusters {
-        let title = cluster.title_label;
-        draft.label(
-            (title.x, title.y),
-            &cluster.title,
-            title.width,
-            LINE_HEIGHT,
-            Color::Muted,
-        );
-    }
+    draft.clusters(&layout.clusters);
 
     let mut labels = Vec::new();
     for laid in &layout.edges {
@@ -403,18 +370,4 @@ impl Outline {
             }
         }
     }
-}
-
-/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
-fn smooth(points: &[Point]) -> Vec<Command> {
-    let mut commands = vec![Command::Move(points[0])];
-    for pair in points[1..].windows(2) {
-        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
-        commands.push(Command::Quad {
-            control: pair[0],
-            to: middle,
-        });
-    }
-    commands.push(Command::Line(points[points.len() - 1]));
-    commands
 }

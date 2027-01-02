@@ -1,5 +1,6 @@
 //! A diagram as what to paint and where.
 
+mod er;
 mod flowchart;
 mod paint;
 mod pie;
@@ -32,14 +33,14 @@ pub struct Rect {
     pub height: f64,
 }
 
-/// A node of a flowchart, or a participant of a sequence diagram.
+/// A node of a flowchart, a participant of a sequence diagram, or an entity of an ER diagram.
 #[derive(Clone, Debug)]
 pub struct Node {
     pub id: String,
     pub bounds: Rect,
 }
 
-/// An edge of a flowchart, or a message of a sequence diagram.
+/// An edge of a flowchart, a message of a sequence diagram, or a relationship of an ER diagram.
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub from: String,
@@ -131,8 +132,8 @@ pub struct Scene {
     pub marks: Vec<Mark>,
 }
 
-/// The Scene of a mermaid flowchart, sequence diagram, pie chart or XY chart, or why there is
-/// none.
+/// The Scene of a mermaid flowchart, sequence diagram, ER diagram, pie chart or XY chart, or why
+/// there is none.
 pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
     let site = SourcePresentationConfig::from_value(serde_json::json!({
@@ -159,6 +160,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
             model.nodes.is_empty() && model.subgraphs.is_empty()
         }
         SemanticDiagramModel::Sequence(model) => model.actor_order.is_empty(),
+        SemanticDiagramModel::Er(model) => model.entities.is_empty() && model.subgraphs.is_empty(),
         SemanticDiagramModel::Pie(model) => model.sections.is_empty(),
         SemanticDiagramModel::XyChart(model) => model.plots.is_empty(),
         _ => false,
@@ -194,6 +196,9 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::SequenceDiagram(layout), SemanticDiagramModel::Sequence(model)) => {
             sequence::draw(&mut draft, layout, model)
         }
+        (Layout::ErDiagram(layout), SemanticDiagramModel::Er(model)) => {
+            er::draw(&mut draft, layout, model)
+        }
         (Layout::PieDiagram(layout), SemanticDiagramModel::Pie(model)) => {
             pie::draw(&mut draft, layout, model)
         }
@@ -202,7 +207,8 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         }
         _ => {
             return Err(
-                "only flowcharts, sequence diagrams, pie charts and XY charts are drawn".into(),
+                "only flowcharts, sequence diagrams, ER diagrams, pie charts and XY charts are drawn"
+                    .into(),
             );
         }
     }
@@ -210,6 +216,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
 }
 
 const TEXT: f64 = 16.0;
+const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 struct Output {
@@ -220,6 +227,7 @@ struct Output {
 enum Layout {
     FlowchartV2(flowchart::Layout),
     SequenceDiagram(sequence::Layout),
+    ErDiagram(er::Layout),
     PieDiagram(pie::Layout),
     XyChartDiagram(xychart::Layout),
 }
@@ -258,6 +266,15 @@ impl Placed {
             height: self.height,
         }
     }
+}
+
+/// The box of a subgraph, and its title.
+#[derive(Deserialize)]
+struct Cluster {
+    #[serde(flatten)]
+    around: Placed,
+    title: String,
+    title_label: Placed,
 }
 
 fn stroke(color: Color, width: f64) -> Option<Stroke> {
@@ -372,6 +389,34 @@ impl Draft {
         let lines = self.wrap(text, width);
         let above = (lines.len() as f64 - 1.0) / 2.0 * line_height;
         self.paragraph(&lines, (middle.0, middle.1 - above), line_height, color);
+    }
+
+    fn clusters(&mut self, clusters: &[Cluster]) {
+        // A subgraph holds smaller ones, which must stay in sight.
+        let mut clusters: Vec<&Cluster> = clusters.iter().collect();
+        clusters.sort_by(|a, b| {
+            (b.around.width * b.around.height).total_cmp(&(a.around.width * a.around.height))
+        });
+        for cluster in &clusters {
+            let border = stroke(Color::Border, 1.0);
+            self.rect(
+                cluster.around.around_middle(),
+                4.0,
+                Some(Color::MutedBackground),
+                border,
+            );
+        }
+        // Before the edges, so that no title covers an arrow.
+        for cluster in &clusters {
+            let title = cluster.title_label;
+            self.label(
+                (title.x, title.y),
+                &cluster.title,
+                title.width,
+                LINE_HEIGHT,
+                Color::Muted,
+            );
+        }
     }
 
     /// The lines of `text`, broken where it says to and between words where it is wider than
@@ -537,6 +582,20 @@ fn arc_extremes(
         .enumerate()
         .filter(move |&(quarter, _)| (quarter as f64 * FRAC_PI_2 - first).rem_euclid(TAU) <= span)
         .map(move |(_, (dx, dy))| (x + dx, y + dy))
+}
+
+/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
+fn smooth(points: &[Point]) -> Vec<Command> {
+    let mut commands = vec![Command::Move(points[0])];
+    for pair in points[1..].windows(2) {
+        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+        commands.push(Command::Quad {
+            control: pair[0],
+            to: middle,
+        });
+    }
+    commands.push(Command::Line(points[points.len() - 1]));
+    commands
 }
 
 /// Straight lines from each point to the next.

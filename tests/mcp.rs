@@ -33,6 +33,7 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "```mermaid",
         "flowchart",
         "sequenceDiagram",
+        "erDiagram",
         "pie",
         "xychart-beta",
         "table",

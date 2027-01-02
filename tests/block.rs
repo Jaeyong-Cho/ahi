@@ -550,8 +550,134 @@ fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
 }
 
 #[test]
+fn an_er_diagram_has_its_entities_and_their_attributes_in_aligned_columns() {
+    let scene = scene(
+        "erDiagram\n  CUSTOMER {\n    string email PK, UK \"to sign in\"\n    int age\n  }\n  \
+         LINE[\"Order line\"]",
+    );
+    assert_eq!(
+        texts(&scene),
+        [
+            "CUSTOMER",
+            "string",
+            "email",
+            "PK, UK",
+            "to sign in",
+            "int",
+            "age",
+            "Order line"
+        ]
+    );
+    let x = |text: &str| text_at(&scene, text).0;
+    let y = |text: &str| text_at(&scene, text).1;
+    assert_eq!(x("string"), x("int"));
+    assert_eq!(x("email"), x("age"));
+    assert!(x("string") < x("email") && x("email") < x("PK, UK") && x("PK, UK") < x("to sign in"));
+    assert!(y("CUSTOMER") < y("email") && y("email") < y("age"));
+    let b = node(&scene, "CUSTOMER").bounds;
+    assert!(x("to sign in") + 10.0 * 0.55 * 16.0 <= b.x + b.width);
+    assert!(y("age") < b.y + b.height);
+}
+
+/// The mark of one end of a relationship, told by what is drawn within reach of it.
+fn crow_foot(scene: &Scene, at: Point) -> (usize, usize) {
+    let near = |(x, y): Point| (x - at.0).hypot(y - at.1) < 25.0;
+    let (mut circles, mut strokes) = (0, 0);
+    for mark in &scene.marks {
+        let Mark::Path { commands, .. } = mark else {
+            continue;
+        };
+        match commands[..] {
+            [Command::Move(a), Command::Line(b)] if near(a) && near(b) => strokes += 1,
+            [Command::Move(a), Command::Arc { .. }, ..] if near(a) => circles += 1,
+            _ => {}
+        }
+    }
+    (circles, strokes)
+}
+
+#[test]
+fn an_er_relationship_shows_its_name_and_the_count_at_each_end() {
+    // Circles and straight strokes: a bar for one, a circle for none, three toes for many.
+    for (left, right, from, to) in [
+        ("||", "o|", (0, 2), (1, 1)),
+        ("}|", "o{", (0, 4), (1, 3)),
+        ("|o", "|{", (1, 1), (0, 4)),
+        ("}o", "||", (1, 3), (0, 2)),
+    ] {
+        let scene = scene(&format!("erDiagram\n  A {left}--{right} B : has"));
+        let points = &edge(&scene, "A", "B").points;
+        let (start, end) = (points[0], points[points.len() - 1]);
+        assert!(on_border(node(&scene, "A"), start) && on_border(node(&scene, "B"), end));
+        assert_eq!(
+            (crow_foot(&scene, start), crow_foot(&scene, end)),
+            (from, to),
+            "{left}--{right}"
+        );
+        assert!(texts(&scene).contains(&"has"));
+    }
+}
+
+#[test]
+fn an_er_relationship_that_identifies_nothing_is_dashed() {
+    let dashed = |source: &str| {
+        scene(source)
+            .marks
+            .iter()
+            .filter(|mark| matches!(mark, Mark::Path { stroke: Some(s), .. } if s.dashed))
+            .count()
+    };
+    assert_eq!(dashed("erDiagram\n  A ||--|| B : x"), 0);
+    assert_eq!(dashed("erDiagram\n  A ||..|| B : x"), 1);
+}
+
+#[test]
+fn an_er_relationship_of_an_entity_to_itself_is_drawn() {
+    let scene = scene("erDiagram\n  NODE ||--o{ NODE : parent");
+    assert_eq!(scene.nodes.len(), 1);
+    assert!(
+        scene
+            .edges
+            .iter()
+            .all(|e| e.from == "NODE" && e.to == "NODE")
+    );
+    assert!(texts(&scene).contains(&"parent"));
+}
+
+#[test]
+fn the_focus_of_an_er_diagram_fills_its_name_and_leaves_its_attributes_readable() {
+    for source in [
+        "erDiagram\n  A:::focus {\n    int id\n  }\n  B",
+        "erDiagram\n  A {\n    int id\n  }\n  B\n  class A focus",
+    ] {
+        let scene = scene(source);
+        assert_eq!(
+            colors(&scene, "A", "A"),
+            (Color::Primary, Color::PrimaryForeground)
+        );
+        assert_eq!(colors(&scene, "A", "id").1, Color::Foreground);
+        assert_eq!(
+            colors(&scene, "B", "B"),
+            (Color::Background, Color::Foreground)
+        );
+    }
+}
+
+#[test]
+fn a_subgraph_of_an_er_diagram_is_drawn_around_its_entities() {
+    let scene = scene("erDiagram\n  subgraph sales [Sales]\n    A ||--|| B : x\n  end");
+    assert!(texts(&scene).contains(&"Sales"));
+}
+
+#[test]
 fn a_diagram_with_nothing_in_it_says_so() {
-    for source in ["flowchart TD", "sequenceDiagram", "pie", "xychart-beta"] {
+    for source in [
+        "flowchart TD",
+        "sequenceDiagram",
+        "pie",
+        "xychart-beta",
+        "erDiagram",
+    ] {
         assert_eq!(
             diagram::build(source, measure()).unwrap_err(),
             "there is nothing to draw",
