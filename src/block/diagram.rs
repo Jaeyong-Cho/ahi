@@ -182,7 +182,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     let mut model = parse(source)?;
     let mut source = Cow::Borrowed(source);
     if let SemanticDiagramModel::State(_) = model {
-        source = Cow::Owned(state::without_empty_bodies(&source));
+        source = Cow::Owned(state::prepared(&source));
         model = parse(&source)?;
     }
     let empty = match &model {

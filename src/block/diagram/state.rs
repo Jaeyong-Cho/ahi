@@ -40,10 +40,13 @@ struct Cluster {
     title_label: Placed,
 }
 
-/// merman lays out a composite state with nothing in it 1px high. `source` with such bodies gone
-/// makes it an ordinary state, under the same description.
-pub(super) fn without_empty_bodies(source: &str) -> String {
+/// `source` as merman can lay it out. It lays out a composite state with nothing in it 1px high,
+/// so such bodies go, which makes it an ordinary state under the same description. It drops a
+/// class that a `state` declaration gives with `:::`, and draws a named state wrong, so each is
+/// given by a `class` statement instead.
+pub(super) fn prepared(source: &str) -> String {
     let mut kept = String::new();
+    let mut classes = String::new();
     let mut rest = source;
     let mut in_note = false;
     while !rest.is_empty() {
@@ -55,23 +58,46 @@ pub(super) fn without_empty_bodies(source: &str) -> String {
             // Without a text on its line, the note goes on until `end note`.
             in_note = !line.replace(":::", "").contains([':', '"']);
         } else if line.starts_with("state ") {
-            let mut quoted = false;
-            let brace = rest[..end].find(|c| {
+            let code = &rest[..end];
+            let (mut quoted, mut class, mut brace) = (false, None, None);
+            for (at, c) in code.char_indices() {
                 quoted ^= c == '"';
-                c == '{' && !quoted
-            });
+                if c == '{' && !quoted {
+                    brace = Some(at);
+                    break;
+                }
+                if !quoted && class.is_none() && code[at..].starts_with(":::") {
+                    class = Some(at);
+                }
+            }
+            let head_end = brace.unwrap_or(end);
+            let mut head = code[..head_end].to_string();
+            if let Some(at) = class
+                && let Some(id) = code[..at].split_whitespace().last()
+            {
+                let name: String = code[at + 3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                    .collect();
+                classes.push_str(&format!("\nclass {id} {name}"));
+                head.replace_range(at..at + 3 + name.len(), "");
+            }
             if let Some(brace) = brace
                 && let Some(after) = after_empty_body(&rest[brace + 1..])
             {
-                kept.push_str(rest[..brace].trim_end());
+                kept.push_str(head.trim_end());
                 rest = after;
-                continue;
+            } else {
+                kept.push_str(&head);
+                kept.push_str(&code[head_end..]);
+                rest = &rest[end..];
             }
+            continue;
         }
         kept.push_str(&rest[..end]);
         rest = &rest[end..];
     }
-    kept
+    kept + &classes
 }
 
 /// What follows the closing brace, if only comments and a direction come before it.

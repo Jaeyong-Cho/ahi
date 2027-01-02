@@ -777,6 +777,35 @@ fn the_focus_of_a_state_diagram_stands_out_without_a_class_of_its_own() {
 }
 
 #[test]
+fn a_focused_state_with_a_name_of_its_own_is_one_state_under_that_name() {
+    for source in [
+        "stateDiagram-v2\n  state \"Name\" as C:::focus\n  a --> C",
+        "stateDiagram-v2\n  state \"Name\" as C:::focus {\n  }\n  a --> C",
+        "stateDiagram-v2\n  state \"Name\" as C:::focus\n  state Out {\n    a --> C\n  }",
+    ] {
+        let scene = scene(source);
+        let mut texts = texts(&scene);
+        texts.retain(|text| *text != "Out");
+        texts.sort();
+        assert_eq!(texts, ["Name", "a"], "{source}");
+        assert_eq!(
+            colors(&scene, "C", "Name"),
+            (Color::Primary, Color::PrimaryForeground),
+            "{source}"
+        );
+    }
+    // With states of its own it is a composite, whose border carries the focus.
+    let scene = scene("stateDiagram-v2\n  state \"Name\" as C:::focus {\n    a --> b\n  }");
+    let mut texts = texts(&scene);
+    texts.sort();
+    assert_eq!(texts, ["Name", "a", "b"]);
+    assert!(scene.marks.iter().any(|mark| matches!(
+        mark,
+        Mark::Path { stroke: Some(stroke), .. } if stroke.color == Color::Primary && stroke.width == 3.0
+    )));
+}
+
+#[test]
 fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
     let scene = scene(
         "flowchart TD\n  A@{ shape: brace, label: \"why\" } --> B@{ shape: text, label: \"note\" }\n  \
