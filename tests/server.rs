@@ -1322,8 +1322,25 @@ fn a_terminal_on_a_machine_goes_on_once_the_window_has_left() {
 struct Sshd {
     child: std::process::Child,
     files: tempfile::TempDir,
-    config: PathBuf,
+    // Held to be dropped, once `sshd` is gone.
+    _config: Restore,
+}
+
+/// Puts the file back as it was, or removes the one that there was none of.
+#[cfg(windows)]
+struct Restore {
+    file: PathBuf,
     before: Option<Vec<u8>>,
+}
+
+#[cfg(windows)]
+impl Drop for Restore {
+    fn drop(&mut self) {
+        match &self.before {
+            Some(before) => drop(std::fs::write(&self.file, before)),
+            None => drop(std::fs::remove_file(&self.file)),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1388,7 +1405,12 @@ impl Sshd {
         )
         .into_bytes();
         hosts.extend(before.iter().flatten());
-        std::fs::write(&config, hosts).unwrap();
+        // Before the write, so that every panic from here on restores the file.
+        let restore = Restore {
+            file: config,
+            before,
+        };
+        std::fs::write(&restore.file, hosts).unwrap();
         let windows = std::env::var_os("SystemRoot").unwrap();
         // It starts only by an absolute path.
         let child = Command::new(PathBuf::from(windows).join(r"System32\OpenSSH\sshd.exe"))
@@ -1398,8 +1420,7 @@ impl Sshd {
         let mut sshd = Self {
             child,
             files,
-            config,
-            before,
+            _config: restore,
         };
         // Each try to a port that nothing listens on takes Windows seconds.
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -1428,10 +1449,6 @@ impl Drop for Sshd {
             .args(["/F", "/T", "/PID", &pid])
             .status();
         let _ = self.child.wait();
-        match &self.before {
-            Some(before) => drop(std::fs::write(&self.config, before)),
-            None => drop(std::fs::remove_file(&self.config)),
-        }
     }
 }
 

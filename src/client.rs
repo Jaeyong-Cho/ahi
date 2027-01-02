@@ -126,9 +126,10 @@ pub fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let said = thread::spawn(move || {
-        let mut said = String::new();
-        let _ = stderr.read_to_string(&mut said);
-        said
+        let mut said = Vec::new();
+        let _ = stderr.read_to_end(&mut said);
+        // Not all of what `ssh` and a shell say is UTF-8.
+        String::from_utf8_lossy(&said).into_owned()
     });
     thread::spawn(move || child.wait());
     client(stdout, stdin).greet().map_err(|error| {
