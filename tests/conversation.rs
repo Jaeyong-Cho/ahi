@@ -100,7 +100,10 @@ fn the_line_of_a_thought_is_its_first_line_and_of_a_running_one_its_last() {
     assert_eq!(thought_line(text, false), "Then the store.");
     assert_eq!(thought_line("## Plan", true), "Plan");
     assert_eq!(thought_line("- first\n- second", false), "second");
-    assert_eq!(thought_line("```\n", true), "");
+    for marks in ["```\n", "---", "> \n\n```"] {
+        assert_eq!(thought_line(marks, true), "Thought", "{marks:?}");
+        assert_eq!(thought_line(marks, false), "Thought", "{marks:?}");
+    }
 }
 
 #[test]

@@ -1315,7 +1315,7 @@ impl Render for SessionView {
             Some(Item::Thought { text, ended: false })
                 if working && level == ThoughtLevel::Line =>
             {
-                Some(thought_line(text, false)).filter(|line| !line.is_empty())
+                Some(thought_line(text, false))
             }
             _ => None,
         };
