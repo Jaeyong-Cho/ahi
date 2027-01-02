@@ -16,11 +16,11 @@ use smol::channel::{self, Receiver, Sender};
 
 use crate::config::{Agent, Config};
 use crate::connection::{self, Event, Listed};
-use crate::conversation::{QuestionOutcome, Status};
+use crate::conversation::{QuestionOutcome, Status, TurnEnd};
 use crate::language::{Language, tr};
 use crate::protocol::{
-    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot, VERSION,
-    Waited, child_not_cleared,
+    Awaited, Choices, Closing, Letter, ListedAgent, Message, Reason, Request, Snapshot,
+    TurnOutcome, VERSION, Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
@@ -81,6 +81,8 @@ struct AttachedClient {
     /// Whether it said hello, and so has a snapshot to apply changes to and tells the user of
     /// them. A client that only commands the Server says none, and is no window.
     greeted: bool,
+    /// The Session that it has in front of the user.
+    shows: Option<SessionId>,
 }
 
 /// To attach clients to a running Server.
@@ -170,11 +172,14 @@ struct Waiter {
     _timeout: smol::Task<()>,
 }
 
-/// A [`Request::Start`] with choices that its Agent has yet to take. Until it does, its Child is
-/// no Session to anyone: no window has it, `ahi wait` does not await it and it is not prompted.
-struct Starting {
-    client: ClientId,
-    task: String,
+/// A Child whose Agent is yet to be ready for it. Until then it is no Session to anyone: no
+/// window has it, `ahi wait` does not await it and it is not prompted.
+enum Starting {
+    /// A [`Request::Start`] with choices that its Agent has yet to take.
+    New { client: ClientId, task: String },
+    /// A closed Child that is opened again, with each [`Request::Send`] that waits for it, the
+    /// oldest first.
+    Reopened(Vec<(ClientId, Letter)>),
 }
 
 struct Server {
@@ -278,6 +283,12 @@ async fn serve(
     for id in terminals {
         server.locate(id);
     }
+    // A Child that is not yet reopened stays closed.
+    for (&id, starting) in &server.starting {
+        if matches!(starting, Starting::Reopened(_)) {
+            server.registry.close(id);
+        }
+    }
     server.follow_first_tabs();
     server.save();
     server.registry.disconnect();
@@ -292,6 +303,7 @@ impl Server {
                 let client = AttachedClient {
                     messages,
                     greeted: false,
+                    shows: None,
                 };
                 self.clients.insert(id, client);
             }
@@ -303,7 +315,8 @@ impl Server {
                     terminal.typist.take_if(|typist| *typist == id);
                 }
                 self.starting.retain(|&child, starting| {
-                    let stays = starting.client != id;
+                    // What was sent to a closed Child still opens it.
+                    let stays = !matches!(starting, Starting::New { client, .. } if *client == id);
                     if !stays {
                         self.registry.discard(child);
                     }
@@ -352,21 +365,37 @@ impl Server {
                 self.record(session, Event::Applied { client, failures });
             }
             Input::Agent(session, Event::ChoicesChecked(checked)) => {
-                if let Some(starting) = self.starting.remove(&session) {
+                // A reopened Child goes on without a choice that is gone, and is ready after.
+                if let Some(Starting::New { client, task }) = self.starting.get(&session) {
+                    let (client, task) = (*client, task.clone());
+                    self.starting.remove(&session);
                     match checked {
-                        Ok(()) => self.begin_child(starting.client, session, &starting.task),
-                        Err(why) => self.refuse_child(starting.client, session, why),
+                        Ok(()) => self.begin_child(client, session, &task),
+                        Err(why) => self.refuse_child(client, session, why),
                     }
                 }
             }
             Input::Agent(session, Event::Failed(why)) if self.starting.contains_key(&session) => {
                 let starting = self.starting.remove(&session).expect("just found");
-                self.refuse_child(starting.client, session, why);
+                self.refuse_starting(session, starting, why);
+                // A wait for a Child that was to reopen has no new turn to wait for.
+                self.settle();
+            }
+            Input::Agent(session, Event::Ready)
+                if matches!(self.starting.get(&session), Some(Starting::Reopened(_))) =>
+            {
+                // Ahead of the snapshot that the windows get, which holds what came of it.
+                self.record(session, Event::Ready);
+                if let Some(Starting::Reopened(letters)) = self.starting.remove(&session) {
+                    self.finish_reopening(session, letters);
+                }
             }
             Input::Agent(session, event) => self.record(session, event),
             Input::Request(_, Request::Stop) => return false,
             Input::Request(client, request) => self.request(client, request),
         }
+        // Whatever it was may have taken the last reason of a Child to stay open.
+        self.close_finished_children();
         // Whatever it was may have changed a first tab, or where one is.
         self.follow_first_tabs();
         true
@@ -400,7 +429,9 @@ impl Server {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.greeted = true;
                     let version = VERSION.to_owned();
-                    let ending = self.registry.ending();
+                    let mut ending = self.registry.ending();
+                    // What is yet to start is no Session to the user.
+                    ending.sessions -= self.starting.len();
                     let _ = window.messages.try_send(Message::Hello { version, ending });
                     let _ = window.messages.try_send(Message::Snapshot(snapshot));
                 }
@@ -500,14 +531,16 @@ impl Server {
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
                 self.held.remove(&session);
-                if !self.prompt(client, session, &text) {
+                if self.prompt(client, session, &text) {
+                    self.registry.prompted(session);
+                } else {
                     self.tell(client, Message::Unsent { session, text });
                 }
             }
             Request::Cancel { session } => {
                 if let Some(open) = self.registry.session(session)
                     && let Some(connection) = &open.connection
-                    && open.conversation.status().turn_open()
+                    && open.conversation.turn_open()
                 {
                     connection.cancel();
                     // Its Agent may not end the turn before its `ahi wait` or `ahi ask` returns.
@@ -540,8 +573,13 @@ impl Server {
             Request::Seen { session } => {
                 let shown = self.registry.session(session);
                 // A turn that is open now is yet to be seen.
-                if shown.is_some_and(|s| s.conversation.status() == Status::Done) {
+                if shown.is_some_and(|s| s.status() == Status::Done) {
                     self.record(session, Event::Seen);
+                }
+            }
+            Request::Showing { session } => {
+                if let Some(window) = self.clients.get_mut(&client) {
+                    window.shows = session;
                 }
             }
             Request::Answer {
@@ -662,7 +700,8 @@ impl Server {
         // It is what the user would leave.
         conversations.retain(|past| {
             let of = self.registry.conversation(&open.agent, &past.id);
-            of.is_none_or(|of| of.id != session)
+            // Nor can one that is being reopened be picked.
+            of.is_none_or(|of| of.id != session && !self.starting.contains_key(&of.id))
         });
         let message = Message::Conversations {
             session,
@@ -680,6 +719,10 @@ impl Server {
         let (name, directory) = (session.agent.clone(), session.directory.clone());
         let place = session.place;
         let known = self.registry.conversation(&name, conversation);
+        // One listed before its reopening began: the Child shows once its Agent is ready.
+        if known.is_some_and(|s| self.starting.contains_key(&s.id)) {
+            return;
+        }
         if let Some(open) = known.filter(|s| s.open) {
             let session = open.id;
             return self.tell(client, Message::Resumed { session });
@@ -820,6 +863,35 @@ impl Server {
         }
     }
 
+    /// Closes every Child that has no reason left to stay open. Closing one may take the last
+    /// reason of its Parent.
+    fn close_finished_children(&mut self) {
+        while let Some(id) = self.finished_child() {
+            self.close(id);
+        }
+    }
+
+    /// An open Child that a turn of ended, with no reason to stay.
+    fn finished_child(&self) -> Option<SessionId> {
+        let finished = self.registry.sessions().find(|session| {
+            let id = session.id;
+            session.parent.is_some()
+                && session.open
+                && session.ended_since_start
+                && !session.prompted
+                // Nor is there work of its Agent in the background.
+                && !session.status().at_work()
+                && !self.starting.contains_key(&id)
+                && self.inboxes.get(&id).is_none_or(VecDeque::is_empty)
+                && !self
+                    .registry
+                    .sessions()
+                    .any(|below| below.open && below.parent == Some(id))
+                && !self.clients.values().any(|client| client.shows == Some(id))
+        });
+        finished.map(|session| session.id)
+    }
+
     /// Ends what goes with the Sessions that the Registry closed, and tells the windows.
     fn closed(&mut self, sessions: Vec<SessionId>) {
         for id in sessions {
@@ -834,7 +906,7 @@ impl Server {
                     format!("The Session {key} was closed before it started."),
                     format!("{key} Session은 시작하기 전에 닫혔습니다."),
                 );
-                self.refuse_child(starting.client, id, why);
+                self.refuse_starting(id, starting, why);
                 continue;
             }
             self.inboxes.remove(&id);
@@ -1269,7 +1341,7 @@ impl Server {
         if at_once {
             self.begin_child(client, id, &task);
         } else {
-            self.starting.insert(id, Starting { client, task });
+            self.starting.insert(id, Starting::New { client, task });
         }
     }
 
@@ -1288,6 +1360,70 @@ impl Server {
         self.tell(client, Message::Refused(why));
     }
 
+    /// Gives up on the Child of `id`: a new one is removed, a reopened one stays closed.
+    fn refuse_starting(&mut self, id: SessionId, starting: Starting, why: String) {
+        match starting {
+            Starting::New { client, .. } => self.refuse_child(client, id, why),
+            Starting::Reopened(letters) => {
+                self.registry.close(id);
+                for (client, _) in letters {
+                    self.tell(client, Message::Refused(why.clone()));
+                }
+            }
+        }
+    }
+
+    /// Starts the Agent of the closed Child of `id` again, to go on with it for `letter`, which
+    /// `client` sent. `to` is what that named it.
+    fn reopen_child(&mut self, client: ClientId, id: SessionId, to: &str, letter: Letter) {
+        let Some(session) = self.registry.session(id) else {
+            return;
+        };
+        let parent = session.parent.and_then(|id| self.registry.session(id));
+        // A Parent that is only being reopened is still closed.
+        if !parent.is_some_and(|parent| parent.open && !self.starting.contains_key(&parent.id)) {
+            let why = tr(
+                format!("The Session {to} is closed."),
+                format!("{to} Session은 닫혔습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        }
+        if !session.directory.is_dir() {
+            let why = not_a_directory(&session.directory);
+            return self.tell(client, Message::Refused(why));
+        }
+        let name = session.agent.clone();
+        let agents = self.config().agents;
+        let Some(agent) = agents.into_iter().find(|agent| agent.name == name) else {
+            return self.tell(client, Message::Refused(no_agent(&name)));
+        };
+        self.registry.reopen_child(id);
+        let Some(events) = self.registry.resume(id, &agent) else {
+            self.registry.close(id);
+            let why = tr(
+                format!("The Session {to} is closed, and its Agent cannot continue it."),
+                format!("{to} Session은 닫혔고, Agent가 이어서 할 수 없습니다."),
+            );
+            return self.tell(client, Message::Refused(why));
+        };
+        self.forward(id, events);
+        self.starting
+            .insert(id, Starting::Reopened(vec![(client, letter)]));
+    }
+
+    /// Shows the reopened Child of `id` to the windows and delivers what was sent to it: the
+    /// first of `letters` starts its turn and the others wait for the next ones.
+    fn finish_reopening(&mut self, id: SessionId, letters: Vec<(ClientId, Letter)>) {
+        let (clients, letters): (Vec<ClientId>, Vec<Letter>) = letters.into_iter().unzip();
+        self.opened(clients[0], id);
+        self.inboxes.entry(id).or_default().extend(letters);
+        self.deliver(id);
+        for (before, client) in clients.into_iter().enumerate() {
+            let queued = before > 0;
+            self.tell(client, Message::Sent { queued });
+        }
+    }
+
     fn send(&mut self, client: ClientId, from: String, to: &str, text: String) {
         if self.registry.keyed(&from).is_none() {
             return self.tell(client, Message::Refused(no_session(&from)));
@@ -1295,15 +1431,15 @@ impl Server {
         let Some(receiver) = self.registry.keyed(to) else {
             return self.tell(client, Message::Refused(no_session(to)));
         };
-        if !receiver.open {
-            let why = tr(
-                format!("The Session {to} is closed."),
-                format!("{to} Session은 닫혔습니다."),
-            );
-            return self.tell(client, Message::Refused(why));
-        }
-        let (id, queued) = (receiver.id, receiver.conversation.status().turn_open());
+        let (id, open) = (receiver.id, receiver.open);
+        let queued = receiver.conversation.turn_open();
         let letter = Letter { from, text };
+        if !open {
+            return self.reopen_child(client, id, to, letter);
+        }
+        if let Some(Starting::Reopened(letters)) = self.starting.get_mut(&id) {
+            return letters.push((client, letter));
+        }
         if queued {
             self.inboxes.entry(id).or_default().push_back(letter);
             self.settle();
@@ -1329,16 +1465,16 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else it would stay to take what is sent to a later turn.
-        if !waiting.conversation.status().turn_open() {
+        if !waiting.conversation.turn_open() {
             return self.tell(client, Message::Refused(wait_ended()));
         }
         let from = waiting.id;
         let awaited: Result<Vec<SessionId>, &String> = if sessions.is_empty() {
             let space = self.registry.space_of(from).expect("found above");
-            let children = space
-                .sessions
-                .iter()
-                .filter(|s| s.open && s.parent == Some(from) && !self.starting.contains_key(&s.id));
+            let children = space.sessions.iter().filter(|s| {
+                let new = matches!(self.starting.get(&s.id), Some(Starting::New { .. }));
+                (s.open || s.untold) && s.parent == Some(from) && !new
+            });
             Ok(children.map(|child| child.id).collect())
         } else {
             sessions
@@ -1381,10 +1517,10 @@ impl Server {
             let reason = match inbox.and_then(VecDeque::pop_front) {
                 Some(message) => Reason::Message { message },
                 None => {
-                    let statuses = waiter.awaited.iter().filter_map(|&id| {
-                        let session = self.registry.session(id)?;
-                        Some(session.conversation.status())
-                    });
+                    let statuses = waiter
+                        .awaited
+                        .iter()
+                        .filter_map(|&id| Some(self.awaited_status(self.registry.session(id)?)));
                     let statuses: Vec<Status> = statuses.collect();
                     let working = |status: &Status| *status == Status::Working;
                     let over = if waiter.all {
@@ -1407,18 +1543,53 @@ impl Server {
         }
     }
 
-    fn waited(&self, client: ClientId, waiter: &Waiter, reason: Reason) {
+    /// Whether the closed Child of `id` is being opened again.
+    fn reopening(&self, id: SessionId) -> bool {
+        matches!(self.starting.get(&id), Some(Starting::Reopened(_)))
+    }
+
+    /// The Status that `ahi wait` goes by. A Child that is being opened again is working until
+    /// its new turn.
+    fn awaited_status(&self, session: &Session) -> Status {
+        if self.reopening(session.id) {
+            Status::Working
+        } else {
+            session.status()
+        }
+    }
+
+    fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
-            let reply = session.conversation.latest_reply().map(str::to_owned);
+            // What an earlier turn came to is not what is waited for.
+            let earlier = self.reopening(id);
+            let reply = session.conversation.latest_reply().filter(|_| !earlier);
+            let reply = reply.map(str::to_owned);
+            let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
+            let (outcome, error) = match end {
+                Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
+                Some(TurnEnd::Cancelled) => (Some(TurnOutcome::Cancelled), None),
+                Some(TurnEnd::Failed(why)) => (Some(TurnOutcome::Failed), Some(why.clone())),
+                None => (None, None),
+            };
             Some(Awaited {
                 id: self.registry.key(id)?.to_owned(),
-                status: session.conversation.status(),
+                outcome,
+                error,
+                status: self.awaited_status(session),
                 reply,
             })
         });
         let sessions = sessions.collect();
         self.tell(client, Message::Waited(Waited { reason, sessions }));
+        for &id in &waiter.awaited {
+            // Only its Parent, and only of a turn that is over.
+            if self.registry.session(id).is_some_and(|session| {
+                session.parent == Some(waiter.from) && !self.awaited_status(session).at_work()
+            }) {
+                self.registry.told(id);
+            }
+        }
     }
 
     /// Ends what the Agent of `session` waits for, as its turn is over.
@@ -1439,7 +1610,7 @@ impl Server {
             return self.tell(client, Message::Refused(no_session(from)));
         };
         // Else no turn would end the Question.
-        if !asking.conversation.status().turn_open() {
+        if !asking.conversation.turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
         let session = asking.id;
@@ -1488,16 +1659,27 @@ impl Server {
         letter.wrapped(title)
     }
 
-    /// Starts a turn of `id` with the oldest letter for it.
+    /// Starts a turn of `id` with the oldest letter for it, and its Agent again should that have
+    /// died. A letter is taken once, so that an Agent that keeps dying ends with them.
     fn deliver(&mut self, id: SessionId) {
-        let Some(letter) = self.inboxes.get(&id).and_then(VecDeque::front) else {
+        let Some(letter) = self.inboxes.get_mut(&id).and_then(VecDeque::pop_front) else {
             return;
         };
-        let text = self.wrapped(letter);
-        if self.start_turn(id, &text)
-            && let Some(inbox) = self.inboxes.get_mut(&id)
-        {
-            inbox.pop_front();
+        let text = self.wrapped(&letter);
+        let session = self.registry.session(id).filter(|s| s.resumable());
+        if let Some(name) = session.map(|s| s.agent.clone()) {
+            let mut agents = self.config().agents.into_iter();
+            if let Some(agent) = agents.find(|agent| agent.name == name) {
+                self.start_again(id, &agent);
+            }
+        }
+        let session = self.registry.session(id);
+        if session.is_some_and(|s| s.conversation.turn_open()) {
+            // Its history is being read, and it is prompted after that.
+            self.queued.insert(id, text);
+        } else if !self.start_turn(id, &text) {
+            // No Agent is left to take any of them.
+            self.inboxes.remove(&id);
         }
     }
 
@@ -1510,14 +1692,19 @@ impl Server {
             let Some(agent) = self.agent(client, &name) else {
                 return;
             };
-            let unread = self.registry.session(id).is_some_and(Session::unread);
-            if let Some(events) = self.registry.resume(id, &agent) {
-                // Ahead of what the Agent replays, and of any prompt.
-                if unread {
-                    self.record(id, Event::Loading);
-                }
-                self.forward(id, events);
+            self.start_again(id, &agent);
+        }
+    }
+
+    /// Starts an Agent to go on with the Session of `id`, which is resumable.
+    fn start_again(&mut self, id: SessionId, agent: &Agent) {
+        let unread = self.registry.session(id).is_some_and(Session::unread);
+        if let Some(events) = self.registry.resume(id, agent) {
+            // Ahead of what the Agent replays, and of any prompt.
+            if unread {
+                self.record(id, Event::Loading);
             }
+            self.forward(id, events);
         }
     }
 
@@ -1526,13 +1713,13 @@ impl Server {
         let Some(session) = self.registry.session(id) else {
             return false;
         };
-        if session.conversation.status().turn_open() {
+        if session.conversation.turn_open() {
             return false;
         }
         self.resume(client, id);
         // It may have its history to read first.
         let session = self.registry.session(id);
-        if session.is_some_and(|s| s.conversation.status().turn_open()) {
+        if session.is_some_and(|s| s.conversation.turn_open()) {
             return false;
         }
         self.start_turn(id, text)
@@ -1586,11 +1773,7 @@ impl Server {
     fn agent(&mut self, client: ClientId, name: &str) -> Option<Agent> {
         let agent = self.config().agents.into_iter().find(|a| a.name == name);
         if agent.is_none() {
-            let why = tr(
-                format!("config.toml has no Agent named {name}."),
-                format!("config.toml에 {name} Agent가 없습니다."),
-            );
-            self.tell(client, Message::Problem(why));
+            self.tell(client, Message::Problem(no_agent(name)));
         }
         agent
     }
@@ -1616,7 +1799,7 @@ impl Server {
     fn record(&mut self, session: SessionId, event: Event) {
         let open = |registry: &Registry| {
             let session = registry.session(session);
-            session.is_some_and(|session| session.conversation.status().turn_open())
+            session.is_some_and(|session| session.conversation.turn_open())
         };
         // Its snapshot, once it begins, holds what came of this. An Agent that was removed may
         // still have events on their way.
@@ -1688,6 +1871,13 @@ fn no_session(key: &str) -> String {
     tr(
         format!("There is no Session {key}."),
         format!("{key} Session이 없습니다."),
+    )
+}
+
+fn no_agent(name: &str) -> String {
+    tr(
+        format!("config.toml has no Agent named {name}."),
+        format!("config.toml에 {name} Agent가 없습니다."),
     )
 }
 

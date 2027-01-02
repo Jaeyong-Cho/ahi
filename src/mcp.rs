@@ -58,19 +58,22 @@ task, so make it complete. Options: `--title <text>` to name it, `--directory <d
 works, such as its own worktree, and `--agent <name>` of ahi's config.toml. Both default to yours. \
 `--model <value>`, `--effort <value>` and `--role <name>` choose those of that Child alone; a Role \
 is a custom agent of Claude Code, such as one of a plugin. A value its agent does not offer is \
-refused, with those it does.
+refused, with those it does. A Child Session closes by itself once its turn is over, so a task \
+whose result you need must finish within the turn.
 
 In Claude Code, the built-in `Agent` and `Workflow` tools are off. When a skill or instruction \
 asks for a subagent or a workflow, run `ahi start` for each part of it instead, then `ahi wait`.
 
 To talk to another Session, run `ahi send <id> \"<text>\"`. It reaches its agent once its turn \
 ends, as <ahi from=\"<id> <title>\">text</ahi>; a prompt in that form is another agent, not the \
-user. For a child to report, give it your $AHI_SESSION in the task.
+user. It also opens a closed Child Session again, if its Parent is open, to go on with its \
+conversation. For a child to report, give it your $AHI_SESSION in the task.
 
 To wait, run `ahi wait [<id>...]`, without ids for all children. It prints each status and last \
 reply once one stops working or needs the user (`--all`: once none is working), when text is sent \
 to you, or after `--timeout <s>`, 180 by default: give the shell command a longer timeout, or pass \
-a shorter one. After `done` or `timeout`, wait again for those still working.
+a shorter one. After `done` or `timeout`, wait again for those still working. `outcome` says if \
+the turn completed, failed (with `error`) or was cancelled. Without ids, a closed child is told once.
 ";
 
 /// How the user's reply is drawn and what ahi lets an Agent run, as the server says it.

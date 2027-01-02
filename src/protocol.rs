@@ -133,6 +133,11 @@ pub enum Request {
     Seen {
         session: SessionId,
     },
+    /// The Session that the window now has in front of the user, active or not, or that it has
+    /// none. A Child Session stays open while a window shows it.
+    Showing {
+        session: Option<SessionId>,
+    },
     /// The past conversations of the Agent of the Session in its directory, which `/resume`
     /// offers. Answered with [`Message::Conversations`].
     Conversations {
@@ -465,6 +470,19 @@ pub struct Awaited {
     pub status: Status,
     /// Its last one, as far as it is written.
     pub reply: Option<String>,
+    /// How its latest turn ended. `None` while one is open, and before the first.
+    pub outcome: Option<TurnOutcome>,
+    /// Why it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Cancelled,
 }
 
 /// How `ahi` names a [`Status`].

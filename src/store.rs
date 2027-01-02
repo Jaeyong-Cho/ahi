@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{Item, Status};
+use crate::conversation::{Item, Status, TurnEnd};
 use crate::registry::SpaceId;
 
 const SPACES: &str = "spaces.json";
@@ -71,6 +71,15 @@ pub struct Record {
     /// Whether the user has yet to close it. A record of before there was closing is of a closed one.
     #[serde(default)]
     pub open: bool,
+    /// How the last turn ended.
+    #[serde(default)]
+    pub turn_end: Option<TurnEnd>,
+    /// Whether no `ahi wait` of its Parent has told of that.
+    #[serde(default)]
+    pub untold: bool,
+    /// Whether the user ever prompted it, which keeps a Child open.
+    #[serde(default)]
+    pub prompted: bool,
     /// Milliseconds since the Unix epoch.
     pub created: u64,
     pub changed: u64,

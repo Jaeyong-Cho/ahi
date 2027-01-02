@@ -70,6 +70,10 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             instructions.contains("asks for a subagent"),
             "{instructions}"
         );
+        assert!(
+            instructions.contains("opens a closed Child Session again"),
+            "{instructions}"
+        );
         // How to ask, as no tool says what `ahi ask` takes.
         for part in [
             "ahi ask",
@@ -85,6 +89,13 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "allow_other",
             "\"answers\"",
             "longest shell timeout",
+            // What `ahi wait` says of each.
+            "`outcome`",
+            "`error`",
+            "closed child is told once",
+            // What is to be finished within the turn.
+            "closes by itself once its turn is over",
+            "must finish within the turn",
         ] {
             assert!(instructions.contains(part), "no {part}: {instructions}");
         }
