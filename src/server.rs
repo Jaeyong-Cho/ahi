@@ -145,11 +145,11 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(error)) => return Err(error),
     }
+    // The Server is in no job of its own, which would also end what has a window of its own, such
+    // as an editor started from a Terminal. An Agent has one by `ahi-cli job`, and a shell and the
+    // console programs in it end with its pseudo console.
     #[cfg(windows)]
     {
-        if let Err(error) = end_what_it_starts_with_it() {
-            eprintln!("what an Agent started may outlive the Server: {error}");
-        }
         // A Server is started as a process group of its own, which ignores Ctrl+C, as then would
         // all that it starts, the shells of its Terminals too.
         // SAFETY: with no handler, it only says whether Ctrl+C is ignored.
@@ -191,15 +191,18 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     fs::remove_file(socket)
 }
 
-/// `ahi-cli job <program> [<argument>...]`, which an Agent runs as: the program and all that it
-/// starts are in a job of their own, within that of the Server, which ends with this process.
+/// `ahi-cli job <server> <program> [<argument>...]`, which an Agent runs as: the program and all
+/// that it starts are in a job of their own, which ends with this process, and this process ends
+/// with the Server, of that process id.
 #[cfg(windows)]
 pub(crate) fn run_in_job(mut args: crate::cli::Args) -> std::process::ExitCode {
-    let Some(program) = args.next() else {
+    let server = args.next().and_then(|id| id.to_str()?.parse().ok());
+    let (Some(server), Some(program)) = (server, args.next()) else {
         return std::process::ExitCode::FAILURE;
     };
-    let status =
-        end_what_it_starts_with_it().and_then(|()| Command::new(&program).args(args).status());
+    let status = end_with(server)
+        .and_then(|()| end_what_it_starts_with_it())
+        .and_then(|()| Command::new(&program).args(args).status());
     match status {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(error) => {
@@ -207,6 +210,31 @@ pub(crate) fn run_in_job(mut args: crate::cli::Args) -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Ends this process once the one of `id` is over, which an Agent that reads on past the end of
+/// its input would not.
+#[cfg(windows)]
+fn end_with(id: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: it takes no pointer.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) };
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle that was just opened, and that is closed only with this.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    std::thread::spawn(move || {
+        // SAFETY: the handle is open while this runs.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+        std::process::exit(1);
+    });
+    Ok(())
 }
 
 /// Puts this process in a job that ends all that is in it once this process is over: what an Agent
@@ -1102,7 +1130,7 @@ impl Server {
         // While the shell is still where the command was typed. PowerShell has said nothing since
         // its last prompt, which the line of the command may have moved it from.
         #[cfg(windows)]
-        self.terminals[&terminal].shell.found_in(&directory);
+        self.terminals[&terminal].shell.set_directory(&directory);
         self.locate(terminal);
         let Start {
             past,

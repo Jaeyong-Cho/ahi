@@ -4,7 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,11 @@ const TERMINAL: &str = "AHI_TERMINAL";
 /// The directory of the programs, for what sets up the shell.
 const SHIM: &str = "AHI_SHIM";
 
+/// That directory, of the Server of `ahi`.
+fn shim_directory(ahi: &Path) -> PathBuf {
+    ahi.join("shim")
+}
+
 #[cfg(unix)]
 use unix::original;
 #[cfg(unix)]
@@ -244,7 +249,7 @@ mod unix {
 
     use portable_pty::CommandBuilder;
 
-    use super::{Program, SHIM, TERMINAL, not_found};
+    use super::{Program, SHIM, TERMINAL, not_found, shim_directory};
 
     /// The second line of each program, which tells it from those of the user.
     const MARK: &str = "# The command of a Terminal of ahi.";
@@ -292,7 +297,7 @@ mod unix {
     }
 
     fn with_commands(ahi: &Path, terminal: &str) -> io::Result<CommandBuilder> {
-        let shim = ahi.join("shim");
+        let shim = shim_directory(ahi);
         let exe = quoted(&crate::cli::program()?);
         for program in Program::ALL {
             let name = program.name();
@@ -415,7 +420,7 @@ mod windows {
     };
     use windows_sys::core::BOOL;
 
-    use super::{Program, SHIM, TERMINAL, not_found};
+    use super::{Program, SHIM, TERMINAL, not_found, shim_directory};
 
     /// The file that tells a directory of these programs from those of the user.
     const MARK: &str = "ahi-commands.txt";
@@ -425,10 +430,10 @@ mod windows {
 
     /// The wrapper of the prompt of the user, which runs after their profile: it puts the commands
     /// first on `PATH` again, and tells the Server by OSC 9;9 where the shell is, which the process
-    /// of PowerShell does not follow. The sequence is part of the prompt, which PowerShell writes
-    /// as Unicode: what `[Console]::Write` writes is in the code page of the console. The prompt of
-    /// the user sees `$?` as it was. There is no `"` here, which would have to be quoted on the
-    /// command line.
+    /// of PowerShell does not follow, and by OSC 6973 that no input waits for it. The sequences are
+    /// part of the prompt, which PowerShell writes as Unicode: what `[Console]::Write` writes is in
+    /// the code page of the console. The prompt of the user sees `$?` as it was. There is no `"`
+    /// here, which would have to be quoted on the command line.
     const PROMPT: &str = r#"
 $global:_ahi_prompt = $function:prompt
 function global:prompt {
@@ -442,6 +447,10 @@ function global:prompt {
   if ($location.Provider.Name -eq 'FileSystem') {
     $told = '{0}]9;9;{1}{2}' -f [char]27, $location.ProviderPath, [char]7
   }
+  # With input that waits, the shell is at work again at once.
+  try {
+    if (-not [Console]::KeyAvailable) { $told += '{0}]6973;prompt{1}' -f [char]27, [char]7 }
+  } catch {}
   if ($failed) { Write-Error 'failed' -ErrorAction Ignore }
   # As PowerShell takes the first of what a prompt returns, and shows its own for none.
   $theirs = @(& $global:_ahi_prompt)[0]
@@ -469,7 +478,7 @@ function global:prompt {
     /// link or else as a copy. One of an earlier `ahi-cli` is replaced, renamed aside, as a program
     /// that runs cannot be removed.
     pub(crate) fn link_commands(ahi: &Path) -> io::Result<()> {
-        let shim = ahi.join("shim");
+        let shim = shim_directory(ahi);
         fs::create_dir_all(&shim)?;
         fs::write(shim.join(MARK), "The commands of a Terminal of ahi.\n")?;
         // Those renamed aside before, and no longer running.
@@ -517,7 +526,7 @@ function global:prompt {
         };
         let mut command = CommandBuilder::new(powershell);
         command.args(["-NoLogo", "-NoExit", "-Command", PROMPT]);
-        command.env(SHIM, ahi.join("shim"));
+        command.env(SHIM, shim_directory(ahi));
         command.env(POWERSHELL, powershell);
         command.env(TERMINAL, terminal);
         command

@@ -113,7 +113,7 @@ const COMMANDS: &[Subcommand] = &[
     #[cfg(windows)]
     Subcommand {
         name: JOB,
-        usage: "ahi-cli job <program> [<argument>...]",
+        usage: "ahi-cli job <server> <program> [<argument>...]",
         about: None,
         run: |_, args| crate::server::run_in_job(args),
     },
@@ -416,8 +416,9 @@ fn asked(command: &Subcommand, mut args: Args) -> Result<Message, String> {
         .read_to_string(&mut written)
         .map_err(|error| error.to_string())?;
     let usage = |why: String| format!("{why}\n{}", usage());
-    let question: Question =
-        serde_json::from_str(&written).map_err(|error| usage(error.to_string()))?;
+    // Windows PowerShell may pipe a byte order mark ahead of what it is given.
+    let question: Question = serde_json::from_str(written.trim_start_matches('\u{feff}'))
+        .map_err(|error| usage(error.to_string()))?;
     question.drawable().map_err(usage)?;
     ask_server(Request::Ask { from, question })
 }

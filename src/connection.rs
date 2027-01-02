@@ -65,8 +65,8 @@ const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 
 /// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi-cli start`, which
 /// the user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also
-/// asks for the [`SdkMessage`]s that tell of work in the background. Asks for summaries of its thinking everywhere, unless the
-/// user has said how that is shown.
+/// asks for the [`SdkMessage`]s that tell of work in the background. Asks for summaries of its
+/// thinking everywhere, unless the user has said how that is shown.
 fn claude_code_meta(name: Option<&str>, directory: &Path) -> Option<Meta> {
     if name != Some(CLAUDE_CODE) {
         return None;
@@ -1160,7 +1160,8 @@ fn process_of(agent: &Agent) -> AcpAgentConfig {
     // Not beside a test of a Connection alone, which has no `ahi-cli`.
     #[cfg(windows)]
     if let Some(cli) = cli::program().ok().filter(|cli| cli.is_file()) {
-        let job = [cli::JOB.to_owned(), agent.command.clone()];
+        let server = std::process::id().to_string();
+        let job = [cli::JOB.to_owned(), server, agent.command.clone()];
         return AcpAgentConfig::new(cli).args(job.into_iter().chain(agent.args.clone()));
     }
     AcpAgentConfig::new(&agent.command).args(agent.args.clone())
@@ -1866,6 +1867,8 @@ pub fn has_program(agent: &Agent) -> bool {
 fn path_with_cli() -> Option<String> {
     let program = cli::program().ok()?;
     let path = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(windows)]
+    let path = crate::search_path::with_installed(path);
     let paths = std::env::split_paths(&path).chain([program.parent()?.to_owned()]);
     std::env::join_paths(paths).ok()?.into_string().ok()
 }

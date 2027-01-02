@@ -17,6 +17,21 @@ pub fn with_local_bin(mut path: OsString, home: &Path) -> OsString {
     path
 }
 
+/// `path` with what the `PATH` of the registry has beyond it after it: what was installed since
+/// this process started, which a Server that outlives its window would else not find.
+#[cfg(windows)]
+pub fn with_installed(path: OsString) -> OsString {
+    // Which takes that of the registry over that of this process.
+    let registry = portable_pty::CommandBuilder::new_default_prog();
+    let mut paths: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    for installed in std::env::split_paths(registry.get_env("PATH").unwrap_or_default()) {
+        if !paths.contains(&installed) {
+            paths.push(installed);
+        }
+    }
+    std::env::join_paths(paths).unwrap_or(path)
+}
+
 /// Whether a process given `path` as its `PATH` finds `program` to run.
 pub fn finds(program: &str, path: &OsStr) -> bool {
     let mut program = PathBuf::from(program);

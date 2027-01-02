@@ -64,9 +64,9 @@ struct Emulator {
     parser: ansi::Processor,
     /// The lines dropped from the scrollback so far.
     dropped: usize,
-    /// Where the shell last said that it is.
+    /// What the shell last said of itself.
     #[cfg(windows)]
-    told: process::Told,
+    report: process::ShellReport,
 }
 
 impl Emulator {
@@ -167,20 +167,20 @@ impl Shell {
             parser: ansi::Processor::new(),
             dropped: 0,
             #[cfg(windows)]
-            told: process::Told::default(),
+            report: process::ShellReport::default(),
         }));
         let dirty = Arc::new(AtomicBool::new(false));
         // Emulated as it is read, so that a flood of it waits in the pty and nowhere else.
         let (read_into, marked) = (emulator.clone(), dirty.clone());
         thread::spawn(move || {
             let mut bytes = [0; 4096];
-            // Beside the emulator, which makes nothing of the sequence that tells a directory.
+            // Beside the emulator, which makes nothing of the sequences of the prompt.
             #[cfg(windows)]
             let mut osc = alacritty_terminal::vte::Parser::new();
             while let Ok(read @ 1..) = reader.read(&mut bytes) {
                 let mut emulator = lock(&read_into);
                 #[cfg(windows)]
-                osc.advance(&mut emulator.told, &bytes[..read]);
+                osc.advance(&mut emulator.report, &bytes[..read]);
                 let Emulator { term, parser, .. } = &mut *emulator;
                 parser.advance(term, &bytes[..read]);
                 emulator.trim();
@@ -214,18 +214,21 @@ impl Shell {
     /// The directory that the shell last said it is in, as PowerShell does at each prompt.
     #[cfg(windows)]
     pub fn directory(&self) -> Option<PathBuf> {
-        lock(&self.emulator).told.0.clone()
+        lock(&self.emulator).report.directory.clone()
     }
 
     /// Notes where a command found the shell, which itself says so only at its next prompt.
     #[cfg(windows)]
-    pub fn found_in(&self, directory: &Path) {
-        lock(&self.emulator).told.0 = Some(directory.to_owned());
+    pub fn set_directory(&self, directory: &Path) {
+        lock(&self.emulator).report.directory = Some(directory.to_owned());
     }
 
     /// Whether a program of the user runs in it: in front of the shell, behind it or stopped.
     /// With `command`, the one in front is the `claude`, `codex` or `kiro-cli` that waits for its
     /// Session, which is none.
+    ///
+    /// PowerShell runs a script, a loop or a cmdlet in its own process, so on Windows it is also at
+    /// work from an Enter until its next prompt, which `command` accounts for too.
     pub fn running(&self, command: bool) -> bool {
         #[cfg(unix)]
         if let Some(shell) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
@@ -236,6 +239,9 @@ impl Shell {
         }
         #[cfg(windows)]
         if let Some(shell) = self.pid {
+            if !command && lock(&self.emulator).report.at_work {
+                return true;
+            }
             // The one command that waits for its Session.
             let mut waiting = command;
             return process::children(shell).iter().any(|name| {
@@ -251,6 +257,11 @@ impl Shell {
     }
 
     pub fn write(&self, text: String) {
+        // Before it is sent, so that the prompt that answers it comes after.
+        #[cfg(windows)]
+        if text.contains('\r') {
+            lock(&self.emulator).report.at_work = true;
+        }
         let _ = self.input.typed.try_send(text);
     }
 
@@ -506,22 +517,31 @@ mod process {
         names
     }
 
-    /// The directory of the last OSC 9;9 that the shell printed.
+    /// What the prompt of PowerShell tells, by sequences that it prints.
     #[cfg(windows)]
     #[derive(Default)]
-    pub(super) struct Told(pub(super) Option<std::path::PathBuf>);
+    pub(super) struct ShellReport {
+        /// That of the last OSC 9;9.
+        pub(super) directory: Option<std::path::PathBuf>,
+        /// Whether an Enter was typed since the last prompt that found no input waiting.
+        pub(super) at_work: bool,
+    }
 
     #[cfg(windows)]
-    impl alacritty_terminal::vte::Perform for Told {
+    impl alacritty_terminal::vte::Perform for ShellReport {
         fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
-            let [b"9", b"9", path @ ..] = params else {
-                return;
-            };
-            // A `;` of the path split it. Some prompts put it in quotes.
-            let path = path.join(&b';');
-            let path = std::path::PathBuf::from(String::from_utf8_lossy(&path).trim_matches('"'));
-            if path.is_absolute() {
-                self.0 = Some(path);
+            match params {
+                [b"6973", b"prompt"] => self.at_work = false,
+                [b"9", b"9", path @ ..] => {
+                    // A `;` of the path split it. Some prompts put it in quotes.
+                    let path = path.join(&b';');
+                    let path = String::from_utf8_lossy(&path);
+                    let path = std::path::PathBuf::from(path.trim_matches('"'));
+                    if path.is_absolute() {
+                        self.directory = Some(path);
+                    }
+                }
+                _ => {}
             }
         }
     }
