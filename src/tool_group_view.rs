@@ -1,4 +1,5 @@
-//! A Tool Group in the conversation: one line, which a click opens to its tool calls.
+//! A Tool Group in the conversation: one line, which a click opens to its tool calls and the
+//! Thoughts between them.
 
 use ahi::tool_group::Summary;
 use gpui_kit::assets::IconName;
@@ -17,8 +18,8 @@ pub struct ToolGroupView {
     /// The id of its first tool call.
     pub id: String,
     pub summary: Summary,
-    /// The views of its tool calls. `None` while it is folded.
-    pub calls: Option<Vec<AnyElement>>,
+    /// The views of what it holds. `None` while it is folded.
+    pub items: Option<Vec<AnyElement>>,
     /// Called on a click.
     pub on_toggle: OnToggle,
 }
@@ -28,10 +29,10 @@ impl RenderOnce for ToolGroupView {
         let Self {
             id,
             summary,
-            calls,
+            items,
             on_toggle,
         } = self;
-        let open = calls.is_some();
+        let open = items.is_some();
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
 
@@ -79,8 +80,8 @@ impl RenderOnce for ToolGroupView {
                         )
                     }),
             )
-            .when_some(calls, |this, calls| {
-                this.child(v_flex().pl_6().gap_4().children(calls))
+            .when_some(items, |this, items| {
+                this.child(v_flex().pl_6().gap_4().children(items))
             })
     }
 }
