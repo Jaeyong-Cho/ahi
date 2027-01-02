@@ -7,13 +7,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
-use ahi::conversation::{Item, QuestionOutcome, Status, elapsed_text};
+use ahi::conversation::{Item, QuestionOutcome, Status, ToolCall, elapsed_text};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
 use ahi::question::Question;
 use ahi::registry::{Registry, SessionId};
 use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptAction};
+use ahi::tool_group::{self, Row};
 use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
@@ -38,6 +39,7 @@ use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::spaces_view::{at_work, confirm_end};
 use crate::tool_call_view::ToolCallView;
+use crate::tool_group_view::ToolGroupView;
 
 /// A narrower window has no usage bars in its status line: the numbers stay.
 const BARS_FROM: Pixels = px(800.);
@@ -97,7 +99,11 @@ pub struct SessionView {
     /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
     /// forgets what it does not draw.
     chosen: HashMap<String, bool>,
-    /// Set by a tool call that the user opens or closes.
+    /// The same for Tool Groups, by the id of their first tool call.
+    chosen_groups: HashMap<String, bool>,
+    /// The rows of the conversation, as last drawn: those that `scroll` counts.
+    rows: Vec<Row>,
+    /// Set by a tool call or a Tool Group that the user opens or closes.
     toggled: bool,
     /// Held by the permission card that the keys answer.
     permission_focus: FocusHandle,
@@ -163,6 +169,8 @@ impl SessionView {
             diagrams: Diagrams::new(cx),
             mockups: Mockups::default(),
             chosen: HashMap::new(),
+            chosen_groups: HashMap::new(),
+            rows: Vec::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
             keyed: None,
@@ -566,11 +574,17 @@ impl SessionView {
         }
     }
 
+    /// Where the card of the item at `index` was last drawn.
+    fn card_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        let row = tool_group::row_of(&self.rows, index)?;
+        self.scroll.bounds_for_item(row)
+    }
+
     /// Whether the user sees what the card at `index` asks: all of it, or from its top when it does
     /// not fit. Otherwise scrolls it there, so that the next key press can answer.
     fn see_card(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let view = self.scroll.bounds();
-        let seen = self.scroll.bounds_for_item(index).is_some_and(|card| {
+        let seen = self.card_bounds(index).is_some_and(|card| {
             let top = card.top() + self.scroll.offset().y;
             top >= view.top() - px(1.)
                 && (top + card.size.height <= view.bottom() + px(1.)
@@ -588,7 +602,7 @@ impl SessionView {
     /// of it when it fits. Otherwise scrolls it into view, so that the next key press can send.
     fn see_form(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let view = self.scroll.bounds();
-        let seen = self.scroll.bounds_for_item(index).is_some_and(|card| {
+        let seen = self.card_bounds(index).is_some_and(|card| {
             let top = card.top() + self.scroll.offset().y;
             let bottom = top + card.size.height;
             bottom <= view.bottom() + px(1.)
@@ -702,6 +716,55 @@ impl SessionView {
         });
     }
 
+    /// `group` is the id of the first call of the Tool Group that shows it.
+    fn tool_call(&self, call: &ToolCall, group: Option<&str>, cx: &Context<Self>) -> AnyElement {
+        let id = call.id.clone();
+        let group = group.map(str::to_owned);
+        ToolCallView {
+            call: call.clone(),
+            chosen: self.chosen.get(&call.id).copied(),
+            on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
+                this.chosen.insert(id.clone(), open);
+                // Or folding the one call that held its group open would fold the group.
+                if let Some(group) = &group {
+                    this.chosen_groups.insert(group.clone(), true);
+                }
+                this.toggled = true;
+                cx.notify();
+            })),
+        }
+        .into_any_element()
+    }
+
+    /// The Tool Group of `items`, which are all tool calls.
+    fn tool_group(&self, items: &[Item], cx: &Context<Self>) -> AnyElement {
+        let calls: Vec<&ToolCall> = tool_group::calls(items).collect();
+        let id = calls[0].id.clone();
+        // A call that the user opened stays in view, until they fold the group.
+        let open = self.chosen_groups.get(&id).copied().unwrap_or_else(|| {
+            calls
+                .iter()
+                .any(|call| self.chosen.get(&call.id) == Some(&true))
+        });
+        let views = open.then(|| {
+            calls
+                .iter()
+                .map(|call| self.tool_call(call, Some(&id), cx))
+                .collect()
+        });
+        ToolGroupView {
+            id: id.clone(),
+            summary: tool_group::summary(items),
+            calls: views,
+            on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
+                this.chosen_groups.insert(id.clone(), open);
+                this.toggled = true;
+                cx.notify();
+            })),
+        }
+        .into_any_element()
+    }
+
     fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
         match item {
             Item::Question {
@@ -747,19 +810,7 @@ impl SessionView {
                         .selectable(true),
                 )
                 .into_any_element(),
-            Item::ToolCall(call) => {
-                let id = call.id.clone();
-                ToolCallView {
-                    call: call.clone(),
-                    chosen: self.chosen.get(&call.id).copied(),
-                    on_toggle: Box::new(cx.listener(move |this, &open, _, cx| {
-                        this.chosen.insert(id.clone(), open);
-                        this.toggled = true;
-                        cx.notify();
-                    })),
-                }
-                .into_any_element()
-            }
+            Item::ToolCall(call) => self.tool_call(call, None, cx),
             Item::Permission(permission) => {
                 let request = permission.id;
                 let keyed = self
@@ -1102,11 +1153,12 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        let pinned_item = waiting
+        self.rows = tool_group::rows(session.conversation.items());
+        let pinned_row = waiting
             .first()
-            .map(|(index, ..)| *index)
-            .filter(|_| self.pinned);
-        // The index of the card, and whether it is a form.
+            .filter(|_| self.pinned)
+            .and_then(|(index, ..)| tool_group::row_of(&self.rows, *index));
+        // The row of the card, and whether it is a form.
         let reveal = self.reveal.take().and_then(|reveal| match reveal {
             Reveal::Form(index) => Some((index, true)),
             Reveal::Permission => session
@@ -1116,6 +1168,8 @@ impl Render for SessionView {
                 .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
                 .map(|index| (index, false)),
         });
+        let reveal = reveal
+            .and_then(|(index, form)| tool_group::row_of(&self.rows, index).map(|row| (row, form)));
         // The card that had the keys is closed: the prompt takes them back.
         let answered = session.conversation.pending_permission().is_none()
             && self.permission_focus.is_focused(window);
@@ -1133,12 +1187,14 @@ impl Render for SessionView {
             session.conversation.commands(),
             &session.conversation.settings,
         );
-        let items: Vec<AnyElement> = session
-            .conversation
-            .items()
+        let items = session.conversation.items();
+        let rows: Vec<AnyElement> = self
+            .rows
             .iter()
-            .enumerate()
-            .map(|(index, item)| self.item(index, item, cx))
+            .map(|row| match row {
+                Row::Item(index) => self.item(*index, &items[*index], cx),
+                Row::Group(range) => self.tool_group(&items[range.clone()], cx),
+            })
             .collect();
         let bars = window.viewport_size().width >= BARS_FROM;
         let line = status_line(
@@ -1160,13 +1216,13 @@ impl Render for SessionView {
             }
         });
         // A scroll that ends at the end, or in a conversation that fits, keeps following.
-        // A tool call that opens or closes stays where it is instead: the offset still is that of
-        // the layout before it, which was at the end.
-        if let Some((index, form)) = reveal {
+        // A tool call or a Tool Group that opens or closes stays where it is instead: the offset
+        // still is that of the layout before it, which was at the end.
+        if let Some((row, form)) = reveal {
             self.following = false;
             self.pinned = false;
             let view = self.scroll.bounds();
-            match self.scroll.bounds_for_item(index) {
+            match self.scroll.bounds_for_item(row) {
                 // A form is sent from its end. A permission request is read from its top.
                 Some(card) if form && card.size.height > view.size.height => {
                     let mut offset = self.scroll.offset();
@@ -1174,7 +1230,7 @@ impl Render for SessionView {
                     self.scroll.set_offset(offset);
                 }
                 // The least it takes to show all of the card, or its top when it does not fit.
-                _ => self.scroll.scroll_to_item(index),
+                _ => self.scroll.scroll_to_item(row),
             }
         } else if std::mem::take(&mut self.toggled) | self.mockups.take_toggled() {
             self.following = false;
@@ -1183,8 +1239,8 @@ impl Render for SessionView {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
-        if let Some(index) = pinned_item.filter(|_| reveal.is_none()) {
-            self.scroll.scroll_to_top_of_item(index);
+        if let Some(row) = pinned_row.filter(|_| reveal.is_none()) {
+            self.scroll.scroll_to_top_of_item(row);
         } else if self.following {
             self.scroll.scroll_to_bottom();
         }
@@ -1211,7 +1267,7 @@ impl Render for SessionView {
                     }))
                     .p_4()
                     .gap_4()
-                    .children(items)
+                    .children(rows)
                     .when(working, |this| {
                         this.child(working_row(self.spun, elapsed, cx))
                     }),

@@ -1,4 +1,4 @@
-//! The machines that the window can attach to, and how `ssh` runs `ahi` on one.
+//! The machines that the window can attach to, and how `ssh` runs `ahi-cli` on one.
 
 use std::fs;
 use std::path::Path;
@@ -102,9 +102,9 @@ fn install(file: &Path) {
 
 #[cfg(unix)]
 #[test]
-fn finds_an_ahi_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
+fn finds_a_cli_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
     let home = tempfile::tempdir().unwrap();
-    install(&home.path().join(".local/bin/ahi"));
+    install(&home.path().join(".local/bin/ahi-cli"));
     install(&home.path().join("bin/my-ahi"));
 
     for ahi in [None, Some("~/bin/my-ahi")] {
@@ -115,12 +115,14 @@ fn finds_an_ahi_that_is_not_on_the_path_and_the_one_that_config_toml_names() {
 
 #[cfg(unix)]
 #[test]
-fn says_how_to_install_ahi_where_there_is_none() {
+fn says_how_to_install_ahi_where_there_is_no_cli() {
     // The app of this computer would be found.
-    if Path::new("/Applications/ahi.app").exists() {
+    if Path::new("/Applications/ahi.app/Contents/MacOS/ahi-cli").exists() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
+    // The one program of 0.5.0 and older, which has another name.
+    install(&home.path().join(".local/bin/ahi"));
 
     let output = run_there(&machine("m", "m", None), home.path());
 

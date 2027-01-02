@@ -1,7 +1,8 @@
 ## Layout
 
 - `src/lib.rs` holds what does not depend on GPUI. `tests/` tests it.
-- `src/main.rs` and the modules it declares are the UI.
+- `src/main.rs` and the modules it declares are the UI, the program `ahi-app`. `src/bin/ahi-cli.rs`
+  is the program `ahi-cli`, which links no GPUI and opens no window (ADR 0009).
 - `src/block.rs` turns a Reply into Blocks, `src/block/diagram.rs` a mermaid diagram into a Scene,
   and `src/block/mockup.rs` the JSON of a Mockup into its nodes. `src/diagram_view.rs` only paints
   Scenes, and `src/mockup_view.rs` only draws those nodes.
@@ -9,14 +10,16 @@
   holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
   and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` holds.
-- `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
+- `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
   `Request` of `src/protocol.rs`.
-- `src/cli.rs` holds what an Agent runs in its shell, such as `ahi start`. It asks the Server over
-  its socket; the Agent's `AHI_SESSION` names its Session.
+- `src/cli.rs` holds the table of the commands, which dispatch, help and usage come from; `main.rs`
+  reads only the arguments of the window. `cli::program()` alone says where `ahi-cli` is: beside
+  the running program. `ahi-cli start` and the others that an Agent runs in its
+  shell ask the Server over its socket; the Agent's `AHI_SESSION` names its Session.
 - `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
   the Server writes for its shells, and which arguments open a Session.
-- `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
+- `src/mcp.rs` is the MCP server that an Agent runs, as `ahi-cli mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
@@ -36,7 +39,7 @@ background:
 
 ```sh
 cargo build --release --locked --features driver
-HOME=<scratch dir> GPUI_KIT_DRIVER=stdin target/release/ahi <<'END'
+HOME=<scratch dir> GPUI_KIT_DRIVER=stdin target/release/ahi-app <<'END'
 resize 900 600
 wait 500
 click "label:한국어로 전환"
@@ -46,10 +49,10 @@ END
 ```
 
 - The window starts a Server that outlives it, and that a later build would attach to. End it with
-  `HOME=<scratch dir> target/release/ahi server stop`.
+  `HOME=<scratch dir> target/release/ahi-cli server stop`.
 - Each command prints a line of JSON. `find role:button` lists what can be clicked, by the labels of
   the current language. All commands are in the documentation of `gpui_kit::driver`.
-- To give the window an Agent without calling a real one, build with `--bin ahi --example fake_agent`
+- To give the window an Agent without calling a real one, build with `--bins --example fake_agent`
   and list `target/release/examples/fake_agent` in `<scratch dir>/.ahi/config.toml`, with the
   scenario file as its argument.
 - On macOS and Linux `HOME` keeps the run away from your own `~/.ahi`. On macOS, the arguments
@@ -62,7 +65,7 @@ END
 | Rule | Enforced by |
 | --- | --- |
 | Once the design and its documents are complete, invoke `to-issues` as the next step after `grill-with-docs`. | `to-issues` drafts the spec and tickets and waits for approval to publish them. |
-| After `to-issues` publishes the approved spec and tickets, summarize the agreed scope and ask “May I start implementation now?” in a separate round. | The agent waits for explicit approval via `ahi ask` in ahi or a separate user reply elsewhere. Leave implementation, tests and delegation of implementation on hold until then. |
+| After `to-issues` publishes the approved spec and tickets, summarize the agreed scope and ask “May I start implementation now?” in a separate round. | The agent waits for explicit approval via `ahi-cli ask` in ahi or a separate user reply elsewhere. Leave implementation, tests and delegation of implementation on hold until then. |
 
 The original feature request, answers to design questions and approval to publish the spec
 and tickets do not authorize implementation. If the user revises the design, summarize the revision and ask again.

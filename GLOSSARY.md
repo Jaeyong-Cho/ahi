@@ -90,6 +90,14 @@ _Avoid_: Thinking, reasoning
 A **Block** that shows a proposed screen, such as a sidebar or a dialog, as it would look. Its trees fold, and nothing else in it can be used.
 _Avoid_: Wireframe, prototype, preview
 
+**Tool Call**:
+One use of a tool by an **Agent** in a **Session**, such as running a command or reading a file.
+_Avoid_: Action, step
+
+**Tool Group**:
+Two or more **Tool Calls** in a row, of any kind, that the window folds into one line. One that edits a file is never part of it.
+_Avoid_: Batch, activity
+
 **Question**:
 Markdown that an **Agent** puts to the user and then waits on until the user gives an **Answer**.
 _Avoid_: Prompt, form, ask

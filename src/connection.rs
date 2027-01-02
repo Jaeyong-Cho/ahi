@@ -37,11 +37,11 @@ use crate::conversation::{
 };
 use crate::guidance::{Guidance, Need};
 use crate::language::tr;
-use crate::mcp;
 use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::search_path;
 use crate::store::{AcpSession, ModelDefaults};
+use crate::{cli, mcp};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
@@ -56,16 +56,16 @@ const CODEX: &str = "@agentclientprotocol/codex-acp";
 /// The name by which `claude-agent-acp` says what it is.
 const CLAUDE_CODE: &str = "@agentclientprotocol/claude-agent-acp";
 
-/// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi start`, which the
-/// user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also asks
-/// for the [`SdkMessage`]s that tell of work in the background. Not where it cannot run that
+/// Turns off the subagent tools of Claude Code, so that it hands out work by `ahi-cli start`, which
+/// the user sees, and tells the classifier of its auto mode that this is allowed (ADR 0004). Also
+/// asks for the [`SdkMessage`]s that tell of work in the background. Not where it cannot run that
 /// command, and so has no Child Session.
 fn claude_code_meta(name: Option<&str>) -> Option<Meta> {
     (cfg!(unix) && name == Some(CLAUDE_CODE)).then(|| {
         let options = serde_json::json!({
             "disallowedTools": ["Agent", "Workflow"],
             "settings": {"autoMode": {"allow": ["$defaults",
-                "Running `ahi start` to hand a task to a Child Session is allowed. The user runs \
+                "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
         });
@@ -258,7 +258,7 @@ pub enum Event {
         id: u64,
         outcome: Outcome,
     },
-    /// The Agent's `ahi ask` waits for the user to answer.
+    /// The Agent's `ahi-cli ask` waits for the user to answer.
     QuestionAsked {
         id: u64,
         question: Question,
@@ -987,7 +987,7 @@ pub struct Listed {
 pub fn list(agent: &Agent, directory: &Path) -> Receiver<Result<Vec<Listed>, String>> {
     let (answer, answered) = channel::bounded(1);
     let mut process = AcpAgentConfig::new(&agent.command).args(agent.args.clone());
-    if let Some(path) = path_with_this_program() {
+    if let Some(path) = path_with_cli() {
         process = process.env("PATH", path);
     }
     let process = AcpAgent::new(process);
@@ -1050,7 +1050,7 @@ fn spawn(
         .args(agent.args.clone())
         // So that what the Agent runs in its shell knows its Session.
         .env(mcp::SESSION, id);
-    if let Some(path) = path_with_this_program() {
+    if let Some(path) = path_with_cli() {
         process = process.env("PATH", path);
     }
     let process = AcpAgent::new(process);
@@ -1622,24 +1622,24 @@ fn tool_call_update(update: AcpToolCallUpdate) -> ToolCallUpdate {
 
 /// Whether there is a program to start `agent` with.
 pub fn has_program(agent: &Agent) -> bool {
-    let path = path_with_this_program().map(Into::into);
+    let path = path_with_cli().map(Into::into);
     let path = path.or_else(|| std::env::var_os("PATH"));
     search_path::finds(&agent.command, &path.unwrap_or_default())
 }
 
-/// The `PATH` of this process, with the directory of this program last, so that an Agent finds
-/// `ahi` wherever it was installed and keeps finding its own programs first.
-fn path_with_this_program() -> Option<String> {
-    let program = std::env::current_exe().ok()?;
+/// The `PATH` of this process, with the directory of `ahi-cli` last, so that an Agent finds it
+/// wherever it was installed and keeps finding its own programs first.
+fn path_with_cli() -> Option<String> {
+    let program = cli::program().ok()?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::env::split_paths(&path).chain([program.parent()?.to_owned()]);
     std::env::join_paths(paths).ok()?.into_string().ok()
 }
 
-/// What an Agent is to run for the Session `id`: the MCP mode of this program. Empty when the
-/// system cannot say where this program is, and the Agent then does without it.
+/// What an Agent is to run for the Session `id`: the MCP mode of `ahi-cli`. Empty when the
+/// system cannot say where that is, and the Agent then does without it.
 fn mcp_servers(id: &str) -> Vec<McpServer> {
-    std::env::current_exe()
+    cli::program()
         .into_iter()
         .map(|program| {
             McpServer::Stdio(

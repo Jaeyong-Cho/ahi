@@ -167,14 +167,14 @@ pub enum Request {
         question: u64,
         answers: Vec<Answer>,
     },
-    /// `ahi ask`, which the Agent of the Session `from` runs in a turn of its own. Answered with
-    /// [`Message::Answered`] once the user has, or with why it will not be, which is also how it
-    /// ends with the turn of `from`.
+    /// `ahi-cli ask`, which the Agent of the Session `from` runs in a turn of its own. Answered
+    /// with [`Message::Answered`] once the user has, or with why it will not be, which is also how
+    /// it ends with the turn of `from`.
     Ask {
         from: String,
         question: Question,
     },
-    /// `ahi start`, which the Agent of the Session `parent` runs: a Child Session is opened and
+    /// `ahi-cli start`, which the Agent of the Session `parent` runs: a Child Session is opened and
     /// prompted with `task`. Answered with [`Message::Started`], or why not.
     Start {
         parent: String,
@@ -188,18 +188,18 @@ pub enum Request {
         #[serde(default)]
         choices: Choices,
     },
-    /// `ahi send`, which the Agent of the Session `from` runs: `to` is prompted with `text`, after
-    /// the turn it has open and what else was sent to it. Answered with [`Message::Sent`], or why
-    /// not.
+    /// `ahi-cli send`, which the Agent of the Session `from` runs: `to` is prompted with `text`,
+    /// after the turn it has open and what else was sent to it. Answered with [`Message::Sent`], or
+    /// why not.
     Send {
         from: String,
         to: String,
         text: String,
     },
-    /// `ahi wait`, which the Agent of the Session `from` runs in a turn of its own. Answered with
-    /// [`Message::Waited`] once something was sent to `from`, the awaited Sessions are no longer
-    /// working, or `timeout` is over, or with why it cannot wait, which is also how it ends with
-    /// the turn of `from`.
+    /// `ahi-cli wait`, which the Agent of the Session `from` runs in a turn of its own. Answered
+    /// with [`Message::Waited`] once something was sent to `from`, the awaited Sessions are no
+    /// longer working, or `timeout` is over, or with why it cannot wait, which is also how it ends
+    /// with the turn of `from`.
     Wait {
         from: String,
         /// None are the Children of `from`.
@@ -244,8 +244,8 @@ pub fn child_not_cleared() -> &'static str {
     )
 }
 
-/// What `ahi start` chooses for its Child alone, in place of the Agent Model Defaults: the ids of
-/// values that the Agent offers.
+/// What `ahi-cli start` chooses for its Child alone, in place of the Agent Model Defaults: the ids
+/// of values that the Agent offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
     pub model: Option<String>,
@@ -347,7 +347,7 @@ pub enum Message {
     Ended,
     /// The Server has no Session to open for the [`Request::Run`] of this client.
     Declined,
-    /// The Child Session of a [`Request::Start`] of this client, as `ahi` names it.
+    /// The Child Session of a [`Request::Start`] of this client, as `ahi-cli` names it.
     Started {
         session: String,
     },
@@ -390,7 +390,7 @@ pub struct PastConversation {
     pub open: bool,
 }
 
-/// As `ahi wait` prints it.
+/// As `ahi-cli wait` prints it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Waited {
     #[serde(flatten)]
@@ -416,7 +416,7 @@ pub enum Reason {
 /// What one Session sent to another.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Letter {
-    /// As `ahi` names the Session.
+    /// As `ahi-cli` names the Session.
     pub from: String,
     pub text: String,
 }
@@ -464,7 +464,7 @@ impl Letter {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Awaited {
-    /// As `ahi` names the Session.
+    /// As `ahi-cli` names the Session.
     pub id: String,
     #[serde(with = "StatusName")]
     pub status: Status,
@@ -485,7 +485,7 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
-/// How `ahi` names a [`Status`].
+/// How `ahi-cli` names a [`Status`].
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Status", rename_all = "snake_case")]
 enum StatusName {

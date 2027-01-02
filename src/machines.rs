@@ -20,7 +20,7 @@ pub struct Machine {
     pub name: String,
     /// What `ssh` is given: an alias of `~/.ssh/config`, or `user@address`.
     pub host: String,
-    /// Where `ahi` is there, for one that is not found by itself.
+    /// Where `ahi-cli` is there, for one that is not found by itself.
     pub ahi: Option<String>,
 }
 
@@ -34,7 +34,7 @@ impl Machine {
         }
     }
 
-    /// The `ssh` that runs `ahi connect` there.
+    /// The `ssh` that runs `ahi-cli connect` there.
     pub fn ssh(&self) -> Command {
         let mut ssh = Command::new("ssh");
         // No password is asked for, as there is nowhere to type it.
@@ -52,7 +52,7 @@ impl Machine {
     }
 }
 
-/// Runs `ahi connect` from the `PATH`, or else from where `install.sh` puts it: a command that
+/// Runs `ahi-cli connect` from the `PATH`, or else from where `install.sh` puts it: a command that
 /// `ssh` runs often has neither on its `PATH`. In `sh`, whatever the login shell is.
 fn find() -> String {
     let missing = tr(
@@ -60,8 +60,8 @@ fn find() -> String {
         "이 머신에 ahi가 설치되어 있지 않습니다. 그 머신에서 실행하세요:",
     );
     format!(
-        "exec sh -c 'for ahi in ahi \"$HOME/.local/bin/ahi\" /Applications/ahi.app/Contents/MacOS/ahi; do \
-         command -v \"$ahi\" >/dev/null && exec \"$ahi\" connect; done; \
+        "exec sh -c 'for cli in ahi-cli \"$HOME/.local/bin/ahi-cli\" /Applications/ahi.app/Contents/MacOS/ahi-cli; do \
+         command -v \"$cli\" >/dev/null && exec \"$cli\" connect; done; \
          echo \"{missing} curl -fsSL https://raw.githubusercontent.com/Jaeyong-Cho/ahi/release/install.sh | bash\" >&2; \
          exit 127'"
     )

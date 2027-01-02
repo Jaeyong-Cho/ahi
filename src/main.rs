@@ -13,15 +13,16 @@ mod spaces_view;
 mod terminal_view;
 mod theme;
 mod tool_call_view;
+mod tool_group_view;
 mod update_button;
 
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ahi::cli;
 use ahi::config::{self, Config};
 use ahi::language::{Language, tr};
-use ahi::mcp;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar,
@@ -87,136 +88,94 @@ fn config_file() -> Option<PathBuf> {
     Some(config::directory()?.join("config.toml"))
 }
 
-fn no_home() -> &'static str {
-    tr("no home directory", "홈 디렉터리가 없습니다")
+fn help() -> String {
+    let window = cli::usage("ahi-app [--connect <host>]");
+    let options = cli::options_help();
+    tr(
+        format!(
+            "{window}
+
+Opens the window, with --connect that of the Server of another machine.
+The commands are those of `ahi-cli`: `ahi-cli --help` lists them.
+
+{options}"
+        ),
+        format!(
+            "{window}
+
+창을 엽니다. --connect를 쓰면 다른 Machine의 Server를 보는 창을 엽니다.
+명령은 `ahi-cli`에 있습니다. `ahi-cli --help`로 봅니다.
+
+{options}"
+        ),
+    )
 }
 
-/// Has `tr` speak as `config.toml` says, for what is printed with no window.
-fn select_printed_language() {
-    // An empty path loads as a missing file does.
-    let config = Config::load(&config_file().unwrap_or_default());
-    config.language.unwrap_or_else(Language::system).select();
+/// `ahi-app` is a program of the window subsystem in a release, which Windows gives no console: so
+/// that what it is about to print is read where it was typed, it takes that of its parent. Not
+/// where there is a stdout already, as when the output is redirected.
+#[cfg(windows)]
+fn attach_to_console() {
+    use std::ffi::c_void;
+
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        safe fn GetStdHandle(which: u32) -> *mut c_void;
+        safe fn AttachConsole(process: u32) -> i32;
+    }
+
+    if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+        // Fails where the parent has none, and then there is no one to print to.
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
-/// `ahi server`, which a window starts, and `ahi server stop`.
-#[cfg(unix)]
-fn server_command() -> ExitCode {
-    let Some(directory) = config::directory() else {
-        eprintln!("{}", no_home());
-        return ExitCode::FAILURE;
+/// The host that the window is to attach to, if any, or what to exit with for arguments that
+/// open no window.
+fn window_arguments(args: Vec<OsString>) -> Result<Option<String>, ExitCode> {
+    let host = match args.as_slice() {
+        [] => return Ok(None),
+        [first, host] if first == "--connect" => host.to_str().filter(|h| !h.starts_with('-')),
+        _ => None,
     };
-    let done = match std::env::args_os().nth(2) {
-        None => ahi::server::run(directory),
-        Some(arg) if arg == "stop" => ahi::client::stop(&directory),
-        Some(_) => {
-            eprintln!(
-                "{}",
-                tr("usage: ahi server [stop]", "사용법: ahi server [stop]")
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    match done {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
+    if let Some(host) = host {
+        return Ok(Some(host.to_owned()));
+    }
+    #[cfg(windows)]
+    attach_to_console();
+    Err(if args[0] == "--connect" {
+        eprintln!("{}", cli::usage("ahi-app --connect <host>"));
+        ExitCode::FAILURE
+    } else {
+        cli::answer_help_or_version("ahi-app", &help(), &args)
+    })
+}
+
+/// Without the pairs that macOS reads for itself, such as `-AppleLanguages '(ko-KR)'`.
+fn without_system_settings(mut args: Vec<OsString>) -> Vec<OsString> {
+    let mut at = 0;
+    while cfg!(target_os = "macos") && at + 1 < args.len() {
+        if args[at].to_str().is_some_and(|a| a.starts_with("-Apple")) {
+            args.drain(at..at + 2);
+        } else {
+            at += 1;
         }
     }
-}
-
-/// `ahi connect`, which `ssh` runs for a window on another machine.
-#[cfg(unix)]
-fn connect_command() -> ExitCode {
-    let done = config::directory()
-        .ok_or_else(|| std::io::Error::other(no_home()))
-        .and_then(|directory| {
-            let mut server = std::process::Command::new(std::env::current_exe()?);
-            ahi::client::pipe(&directory, server.arg("server"))
-        });
-    match done {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn connect_command() -> ExitCode {
-    eprintln!(
-        "{}",
-        tr(
-            "ahi connect is not available on this system",
-            "이 시스템에서는 ahi connect를 사용할 수 없습니다"
-        )
-    );
-    ExitCode::FAILURE
-}
-
-#[cfg(not(unix))]
-fn server_command() -> ExitCode {
-    eprintln!(
-        "{}",
-        tr(
-            "ahi server is not available on this system: the window owns the Sessions",
-            "이 시스템에서는 ahi server를 사용할 수 없습니다. Session은 창이 가집니다"
-        )
-    );
-    ExitCode::FAILURE
-}
-
-/// `ahi mcp`, which an Agent runs.
-fn mcp_command() -> ExitCode {
-    match mcp::serve() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    args
 }
 
 fn main() -> ExitCode {
-    select_printed_language();
-    // Before `PATH` changes: the program of the user that this may become gets the one it was
-    // run with.
-    #[cfg(unix)]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "shim") {
-        return ahi::shim::run(std::env::args_os().skip(2));
-    }
-    if cfg!(target_os = "macos") {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        // SAFETY: no other thread has started yet.
-        unsafe { std::env::set_var("PATH", ahi::search_path::with_homebrew(path)) };
-    }
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    let host = match first.as_deref().and_then(OsStr::to_str) {
-        // Run by an Agent, not by the user: no window.
-        Some(mcp::COMMAND) => return mcp_command(),
-        Some("server") => return server_command(),
-        Some("connect") => return connect_command(),
-        Some("start") => return ahi::cli::start(args),
-        Some("send") => return ahi::cli::send(args),
-        Some("wait") => return ahi::cli::wait(args),
-        Some("ask") => return ahi::cli::ask(args),
-        // `ahi --connect <host>`: the window is that of the Server of another machine.
-        Some("--connect") => {
-            let Some(host) = args.next().and_then(|host| host.into_string().ok()) else {
-                eprintln!(
-                    "{}",
-                    tr(
-                        "usage: ahi --connect <host>",
-                        "사용법: ahi --connect <host>"
-                    )
-                );
-                return ExitCode::FAILURE;
-            };
-            Some(host)
-        }
-        _ => None,
+    cli::select_printed_language();
+    // SAFETY: no other thread has started yet.
+    unsafe { ahi::search_path::add_homebrew() };
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // `ahi-app --connect <host>`: the window is that of the Server of another machine.
+    let host = match window_arguments(without_system_settings(args)) {
+        Ok(host) => host,
+        Err(code) => return code,
     };
     // Kept like a chosen one, which the restart after an update comes back to.
     if let (Some(host), Some(file)) = (&host, config_file())
