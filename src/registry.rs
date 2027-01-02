@@ -16,6 +16,7 @@ use crate::language::tr;
 use crate::protocol::{
     Choices, Closing, Ending, Message, PastConversation, ReadOnly, SessionSnapshot, SpaceSnapshot,
 };
+use crate::queue::Queue;
 use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
     AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceEntry, SpaceLayout, Store,
@@ -68,6 +69,7 @@ pub struct Session {
     /// The name of the Agent in `config.toml`.
     pub agent: String,
     pub conversation: Conversation,
+    pub queue: Queue,
     /// Where its Agent works, which need not be the directory of its Space.
     pub directory: PathBuf,
     /// The Session whose Agent started it, which makes this its Child.
@@ -119,6 +121,7 @@ impl Session {
             id,
             agent,
             conversation: Conversation::default(),
+            queue: Queue::default(),
             directory,
             parent: None,
             open: true,
@@ -197,6 +200,7 @@ impl Session {
             id: self.id,
             agent: self.agent.clone(),
             conversation: self.conversation.clone(),
+            queue: self.queue.clone(),
             directory: self.directory.clone(),
             parent: self.parent,
             name: self.name.clone(),
@@ -271,7 +275,8 @@ pub enum Change {
     /// The Session came to need the user.
     NeedsYou(SessionId),
     Problem(String),
-    /// A prompt of this window that the Server did not take.
+    /// A prompt for the input of this window: one that the Server did not take, or a Queued Prompt
+    /// to edit.
     Unsent {
         session: SessionId,
         text: String,
@@ -707,6 +712,12 @@ impl Registry {
                     Change::Nothing
                 }
             }
+            Message::Queue { session, queue } => {
+                if let Some(session) = self.session_mut(session) {
+                    session.queue = queue;
+                }
+                Change::Nothing
+            }
             Message::Problem(problem) => Change::Problem(problem),
             Message::Unsent { session, text } => Change::Unsent { session, text },
             Message::Conversations {
@@ -760,6 +771,7 @@ impl Registry {
     fn insert(&mut self, space: usize, session: SessionSnapshot) {
         self.spaces[space].sessions.push(Session {
             conversation: session.conversation,
+            queue: session.queue,
             parent: session.parent,
             terminal: session.terminal,
             picks: session.picks,
@@ -1363,6 +1375,16 @@ impl Registry {
         self.sessions().find(|session| session.id == id)
     }
 
+    /// Takes the prompts of the next turn of `id` out of its queue. See [`Queue::take_turn`].
+    pub(crate) fn take_queued_turn(&mut self, id: SessionId) -> Option<String> {
+        let session = self.session_mut(id)?;
+        session.queue.take_turn(session.conversation.commands())
+    }
+
+    pub(crate) fn queue_mut(&mut self, id: SessionId) -> Option<&mut Queue> {
+        self.session_mut(id).map(|session| &mut session.queue)
+    }
+
     fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
         let mut sessions = self.spaces.iter_mut().flat_map(|s| &mut s.sessions);
         sessions.find(|session| session.id == id)
@@ -1402,6 +1424,7 @@ impl Registry {
             if closed.contains(&session.id) {
                 session.open = false;
                 session.connection = None;
+                session.queue = Queue::default();
                 let in_turn = session.conversation.turn_open();
                 session.conversation.close();
                 session.note_end(in_turn);
