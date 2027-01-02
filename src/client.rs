@@ -156,7 +156,9 @@ pub fn pipe(directory: &Path, server: &mut Command) -> io::Result<()> {
         let _ = to.shutdown(Shutdown::Write);
     });
     let mut stdout = io::stdout().lock();
-    io::copy(&mut from, &mut stdout)?;
+    // Through a buffer of this process: for the types themselves Linux splices, which keeps a pipe
+    // locked while it waits on the socket, so that its reader gets nothing of what is in it.
+    io::copy(&mut (&mut from as &mut dyn io::Read), &mut stdout)?;
     stdout.flush()
 }
 
