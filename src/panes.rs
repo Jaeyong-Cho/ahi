@@ -38,17 +38,14 @@ impl Panes {
             Tab::Session(id) => parent(registry, id).map(|parent| (parent, id)),
             Tab::Terminal(_) => None,
         };
-        match child {
-            Some((parent, id)) => Self {
-                left: Tab::Session(parent),
-                pane: Some(id),
-                last: None,
-            },
-            None => Self {
-                left: tab,
-                pane: None,
-                last: None,
-            },
+        let (left, pane) = match child {
+            Some((parent, id)) => (Tab::Session(parent), Some(id)),
+            None => (tab, None),
+        };
+        Self {
+            left,
+            pane,
+            last: None,
         }
     }
 
