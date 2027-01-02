@@ -200,8 +200,8 @@ pub(crate) fn run_in_job(mut args: crate::cli::Args) -> std::process::ExitCode {
     let (Some(server), Some(program)) = (server, args.next()) else {
         return std::process::ExitCode::FAILURE;
     };
-    let status = end_with(server)
-        .and_then(|()| end_what_it_starts_with_it())
+    let _ = (server, end_with as fn(u32) -> std::io::Result<()>);
+    let status = end_what_it_starts_with_it()
         .and_then(|()| Command::new(&program).args(args).status());
     match status {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
