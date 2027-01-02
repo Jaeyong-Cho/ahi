@@ -54,6 +54,28 @@ pub enum AgentIcon {
     Bot,
 }
 
+/// How the window is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// As the system is.
+    System,
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// As `config.toml` writes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 /// A Markdown text of `config.toml`: one for both languages, or `{ en = "…", ko = "…" }`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -132,6 +154,7 @@ pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
     pub language: Option<Language>,
     pub thoughts: ThoughtLevel,
+    pub theme: ThemeChoice,
     /// The `name` of the machine that the window was last attached to. `None` is this computer.
     pub machine: Option<String>,
     /// Whether the window lists the machines under their heading.
@@ -159,6 +182,7 @@ impl Config {
         let mut config = Config {
             language: None,
             thoughts: ThoughtLevel::default(),
+            theme: ThemeChoice::default(),
             machine: None,
             machines_open: false,
             sidebar_width: FIRST_SIDEBAR_WIDTH,
@@ -189,6 +213,12 @@ impl Config {
             match ThoughtLevel::deserialize(level) {
                 Ok(level) => config.thoughts = level,
                 Err(error) => config.problems.push(format!("thoughts: {error}")),
+            }
+        }
+        if let Some(theme) = values.get("theme") {
+            match ThemeChoice::deserialize(theme) {
+                Ok(theme) => config.theme = theme,
+                Err(error) => config.problems.push(format!("theme: {error}")),
             }
         }
         if let Some(machine) = values.get("machine").and_then(Value::as_array) {
@@ -259,6 +289,10 @@ pub fn save_language(file: &Path, language: Language) -> io::Result<()> {
 
 pub fn save_thoughts(file: &Path, level: ThoughtLevel) -> io::Result<()> {
     save(file, "thoughts", Some(level.code().into()))
+}
+
+pub fn save_theme(file: &Path, theme: ThemeChoice) -> io::Result<()> {
+    save(file, "theme", Some(theme.code().into()))
 }
 
 /// Keeps the name of the machine that the window is attached to, `None` for this computer.

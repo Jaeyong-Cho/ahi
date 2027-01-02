@@ -83,6 +83,8 @@ pub enum Color {
     /// The color of a series of a chart, by its position.
     Series(usize),
     Rgb(u32),
+    /// The ink on a fill of this `Rgb` value, for a box that names none.
+    InkOn(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

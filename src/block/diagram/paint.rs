@@ -59,12 +59,19 @@ impl Paint {
                 _ => {}
             }
         }
+        // The ink of the theme may not be readable on a fill that is named.
+        if let (Color::Rgb(fill), Color::Foreground) = (paint.fill, paint.ink) {
+            paint.ink = Color::InkOn(fill);
+        }
         paint
     }
 
     /// For a box that has no fill: the focus then shows in its lines and text, as what is read on
     /// the fill alone would be lost.
     pub fn without_fill(mut self) -> Self {
+        if matches!(self.ink, Color::InkOn(_)) {
+            self.ink = Color::Foreground;
+        }
         if self.focus {
             for color in [&mut self.border, &mut self.ink] {
                 if *color == Color::PrimaryForeground {

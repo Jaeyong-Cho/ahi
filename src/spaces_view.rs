@@ -22,7 +22,7 @@ use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, T
 use ahi::shortcuts::CKeyDown;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -91,6 +91,8 @@ pub struct SpacesView {
     share: f32,
     /// The Session that the Server was last told has the focus of this window.
     told_shown: Option<SessionId>,
+    /// Whether the Server was last told that this window is dark.
+    told_dark: Option<bool>,
     /// The tab of each Space that this window last had in front.
     front: HashMap<SpaceId, Tab>,
     /// The Parents whose Children the sidebar leaves out.
@@ -159,6 +161,8 @@ impl SpacesView {
         let update = cx.new(|cx| UpdateButton::new(spaces_view, window, cx));
         // Every change of what has the focus notifies.
         cx.observe_self(|this, _| this.tell_shown()).detach();
+        cx.observe_global::<Theme>(|this, cx| this.tell_theme(cx))
+            .detach();
         let mut this = Self {
             machine,
             machines,
@@ -179,6 +183,7 @@ impl SpacesView {
             panes: None,
             share: FIRST_SHARE,
             told_shown: None,
+            told_dark: None,
             front: HashMap::new(),
             collapsed: HashSet::new(),
             collapsed_spaces: HashSet::new(),
@@ -275,6 +280,8 @@ impl SpacesView {
                 self.requests = client.requests();
                 // It knows of none from this client.
                 self.told_shown = None;
+                self.told_dark = None;
+                self.tell_theme(cx);
                 self.agents = snapshot.agents;
                 // Those of the same `config.toml` are there already.
                 for problem in snapshot.problems {
@@ -400,6 +407,15 @@ impl SpacesView {
         if shown != self.told_shown {
             self.told_shown = shown;
             self.send(Request::Showing { session: shown });
+        }
+    }
+
+    /// Tells the Server whether the window is dark, when that is other than it last told.
+    fn tell_theme(&mut self, cx: &App) {
+        let dark = cx.theme().is_dark();
+        if self.told_dark != Some(dark) {
+            self.told_dark = Some(dark);
+            self.send(Request::Theme { dark });
         }
     }
 
@@ -725,6 +741,7 @@ impl SpacesView {
                         .pr_2()
                         .gap_2()
                         .child(crate::language_button())
+                        .child(crate::theme::button())
                         // Names the machine of the Server, unless it is this one.
                         .children(
                             self.host()
