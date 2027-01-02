@@ -13,6 +13,7 @@
     "secondary.foreground": "#565141",
     "accent.background": "#f0efeb",
     "accent.foreground": "#323128",
+    "tab_bar.background": "#ecebe7",
     "popover.background": "#ecebe7",
     "popover.foreground": "#323128",
     "table.head.background": "#ecebe7",
