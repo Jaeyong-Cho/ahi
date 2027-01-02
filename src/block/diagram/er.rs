@@ -189,9 +189,10 @@ fn draw_entity(draft: &mut Draft, bounds: Rect, entity: &ErEntity, paint: Paint)
         height,
     } = bounds;
     // The focus fills the name alone, to keep the attributes easy to read.
-    let (fill, ink, border) = match paint.fill {
-        Color::Primary => (Color::Background, Color::Foreground, Color::Primary),
-        fill => (fill, paint.ink, paint.border),
+    let (fill, ink, border) = if paint.focus {
+        (Color::Background, Color::Foreground, Color::Primary)
+    } else {
+        (paint.fill, paint.ink, paint.border)
     };
     let name = match entity.alias.as_str() {
         "" => &entity.label,

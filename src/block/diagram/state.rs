@@ -169,7 +169,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &StateDiagramModel
                 // carries the focus.
                 let paint = paint(node);
                 let (fill, border, width, ink) = match paint.fill {
-                    Color::Primary => (Color::MutedBackground, Color::Primary, 3.0, Color::Muted),
+                    _ if paint.focus => (Color::MutedBackground, Color::Primary, 3.0, Color::Muted),
                     Color::Background => (Color::MutedBackground, Color::Border, 1.0, Color::Muted),
                     fill => (fill, paint.border, 1.0, paint.ink),
                 };
@@ -268,7 +268,7 @@ fn draw_state(draft: &mut Draft, node: &StateNode, bounds: Rect) {
         width,
         height,
     } = bounds;
-    let middle = (x + width / 2.0, y + height / 2.0);
+    let middle = bounds.middle();
     let paint = paint(node);
     let border = stroke(paint.border, 1.5);
     let label = node.label.as_ref().and_then(|l| l.as_str()).unwrap_or("");

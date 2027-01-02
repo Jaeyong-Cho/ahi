@@ -61,9 +61,7 @@ impl Paint {
         }
         paint
     }
-}
 
-impl Paint {
     /// For a box that has no fill: the focus then shows in its lines and text, as what is read on
     /// the fill alone would be lost.
     pub fn without_fill(mut self) -> Self {
