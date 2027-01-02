@@ -103,6 +103,8 @@ pub struct SessionView {
     interrupt: Interrupt,
     /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
     closing_hint: Option<Task<()>>,
+    /// Set while it is in a Pane, which is narrow and may be low.
+    in_pane: bool,
     /// Holds the keys of a read-only Session, which has no prompt to hold them.
     read_only_focus: FocusHandle,
     composer: Entity<Composer>,
@@ -191,6 +193,7 @@ impl SessionView {
             spinning: None,
             interrupt: Interrupt::new(c_down),
             closing_hint: None,
+            in_pane: false,
             read_only_focus: cx.focus_handle(),
             composer,
             scroll: ScrollHandle::new(),
@@ -291,6 +294,17 @@ impl SessionView {
             }
         });
         cx.notify();
+    }
+
+    /// Draws it for a Pane, or for the whole of the left.
+    pub fn set_in_pane(&mut self, in_pane: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.in_pane, in_pane) != in_pane {
+            self.composer.update(cx, |composer, cx| {
+                composer.compact = in_pane;
+                cx.notify();
+            });
+            cx.notify();
+        }
     }
 
     /// Another Session is shown in its place.
@@ -948,6 +962,7 @@ impl SessionView {
                 let entity = view.clone();
                 PermissionView {
                     permission: permission.clone(),
+                    compact: self.in_pane,
                     focus: keyed.then(|| self.permission_focus.clone()),
                     on_choose: Rc::new(move |choice, _, cx| view.read(cx).answer(request, choice)),
                     seen: Box::new(move |_, cx| {
@@ -987,6 +1002,8 @@ fn status_line(
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
     bars: bool,
+    // One row, which never wraps.
+    in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Div {
     let models = c
@@ -1030,7 +1047,13 @@ fn status_line(
             Button::new("model")
                 .ghost()
                 .xsmall()
-                .label(models)
+                .map(|button| {
+                    if in_pane {
+                        button.min_w_0().child(div().truncate().child(models))
+                    } else {
+                        button.label(models)
+                    }
+                })
                 .accessibility_label(tr("Model settings", "모델 설정")),
         )
         .content(move |_, window, cx| {
@@ -1047,18 +1070,35 @@ fn status_line(
             })
         });
     let mut line = v_flex()
-        .px_4()
+        .map(|line| if in_pane { line.px_2() } else { line.px_4() })
         .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(
             h_flex()
-                .flex_wrap()
                 .gap_1()
-                .child(model)
-                .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
-                .child(usage(c, matches!(panel, Some(Panel::Usage)), bars, cx)),
+                .map(|row| {
+                    if in_pane {
+                        // The model settings give way to the rest.
+                        row.whitespace_nowrap()
+                            .child(div().min_w_0().overflow_hidden().child(model))
+                    } else {
+                        row.flex_wrap().child(model)
+                    }
+                })
+                .child(thoughts(
+                    matches!(panel, Some(Panel::Thoughts)),
+                    in_pane,
+                    cx,
+                ))
+                .child(usage(
+                    c,
+                    matches!(panel, Some(Panel::Usage)),
+                    bars,
+                    in_pane,
+                    cx,
+                )),
         );
     if c.applying() && c.turn_open() {
         line = line.child(tr(
@@ -1093,7 +1133,7 @@ fn status_line(
 }
 
 /// The level of the Thoughts in the status line, and the popover above it that chooses it.
-fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
+fn thoughts(open: bool, short: bool, cx: &Context<SessionView>) -> Popover {
     use ThoughtLevel::*;
 
     let name = |level| match level {
@@ -1116,10 +1156,14 @@ fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
                 this.close_panel(window, cx);
             }
         }))
-        .trigger(Button::new("thoughts").ghost().xsmall().label(tr(
-            format!("Thoughts: {current} ▾"),
-            format!("추론: {current} ▾"),
-        )))
+        .trigger(Button::new("thoughts").ghost().xsmall().label(if short {
+            format!("{current} ▾")
+        } else {
+            tr(
+                format!("Thoughts: {current} ▾"),
+                format!("추론: {current} ▾"),
+            )
+        }))
         .content(move |_, _, _| {
             v_flex()
                 .gap_1()
@@ -1159,6 +1203,8 @@ fn usage(
     c: &ahi::conversation::Conversation,
     open: bool,
     bars: bool,
+    // The Session and Account Usage are left out where there is no room: the left shows its own.
+    context_only: bool,
     cx: &Context<SessionView>,
 ) -> Popover {
     let context = c
@@ -1174,11 +1220,14 @@ fn usage(
                 .child(tr("Context", "컨텍스트"))
                 .child(level("context-bar", context, bars, cx)),
         )
-        .child(tr(
-            format!("Session {total} tokens"),
-            format!("세션 {total} 토큰"),
-        ));
-    for (index, meter) in c.quota.iter().enumerate() {
+        .when(!context_only, |summary| {
+            summary.child(tr(
+                format!("Session {total} tokens"),
+                format!("세션 {total} 토큰"),
+            ))
+        });
+    let meters = if context_only { &[][..] } else { &c.quota };
+    for (index, meter) in meters.iter().enumerate() {
         summary = summary.child(h_flex().gap_1().child(meter.name.clone()).child(level(
             ("quota-bar", index),
             meter.percent,
@@ -1186,7 +1235,7 @@ fn usage(
             cx,
         )));
     }
-    if c.quota.is_empty() {
+    if c.quota.is_empty() && !context_only {
         summary = summary.child(tr("Account —", "계정 —"));
     }
     let tokens = c.tokens.clone();
@@ -1352,10 +1401,9 @@ impl Render for SessionView {
             self.anchor = self.anchor.or_else(|| self.top_item());
         }
         let pending = session.conversation.pending_permission().map(|p| p.id);
+        let new_card = std::mem::replace(&mut self.keyed, pending) != pending;
         // The next card takes the keys over.
-        if std::mem::replace(&mut self.keyed, pending) != pending
-            && self.permission_focus.is_focused(window)
-        {
+        if new_card && self.permission_focus.is_focused(window) {
             self.reveal = Some(Reveal::Permission);
         }
         // A new Question is read from its top, unless the user is reading something else.
@@ -1363,20 +1411,27 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
+        // So is a request in a Pane, which may be too low to show its command from the end.
+        if new_card && pending.is_some() && self.in_pane {
+            self.pinned = self.following;
+        }
         self.rows = tool_group::rows(session.conversation.items(), working, level);
-        let pinned_row = waiting
-            .first()
-            .filter(|_| self.pinned)
-            .and_then(|(index, ..)| tool_group::row_of(&self.rows, *index));
+        let waiting_card = || {
+            let mut items = session.conversation.items().iter();
+            items.position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
+        };
+        let pinned_row = self
+            .pinned
+            .then(|| {
+                let asked = waiting.first().map(|(index, ..)| *index);
+                asked.or_else(|| self.in_pane.then(waiting_card).flatten())
+            })
+            .flatten()
+            .and_then(|index| tool_group::row_of(&self.rows, index));
         // The row of the card, and whether it is a form.
         let reveal = self.reveal.take().and_then(|reveal| match reveal {
             Reveal::Form(index) => Some((index, true)),
-            Reveal::Permission => session
-                .conversation
-                .items()
-                .iter()
-                .position(|item| matches!(item, Item::Permission(p) if p.outcome.is_none()))
-                .map(|index| (index, false)),
+            Reveal::Permission => waiting_card().map(|index| (index, false)),
         });
         let reveal = reveal
             .and_then(|(index, form)| tool_group::row_of(&self.rows, index).map(|row| (row, form)));
@@ -1406,13 +1461,14 @@ impl Render for SessionView {
                 Row::Group(range) => self.tool_group(range.clone(), items, cx),
             })
             .collect();
-        let bars = window.viewport_size().width >= BARS_FROM;
+        let bars = !self.in_pane && window.viewport_size().width >= BARS_FROM;
         let line = status_line(
             &session.conversation,
             self.notice.as_ref().map(|(notice, _)| notice.as_str()),
             self.panel.as_ref(),
             &self.picker_focus,
             bars,
+            self.in_pane,
             cx,
         );
         if working {
@@ -1484,7 +1540,15 @@ impl Render for SessionView {
                         this.pinned = false;
                         this.anchor = None;
                     }))
-                    .p_4()
+                    .px_4()
+                    // A low Pane has little room for it.
+                    .map(|this| {
+                        if self.in_pane {
+                            this.py_2()
+                        } else {
+                            this.py_4()
+                        }
+                    })
                     .gap_4()
                     .children(rows)
                     .when(working, |this| {

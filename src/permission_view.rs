@@ -33,6 +33,8 @@ pub type Seen = Box<dyn Fn(&mut Window, &mut App) -> bool>;
 #[derive(IntoElement)]
 pub struct PermissionView {
     pub permission: Permission,
+    /// Set in a Pane, which may be low: less space between its parts.
+    pub compact: bool,
     /// The focus of the card that the keys answer: the oldest one that waits.
     pub focus: Option<FocusHandle>,
     pub on_choose: OnChoose,
@@ -46,6 +48,7 @@ impl RenderOnce for PermissionView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             permission,
+            compact,
             focus,
             on_choose,
             seen,
@@ -114,8 +117,13 @@ impl RenderOnce for PermissionView {
         v_flex()
             .id(id.clone())
             .px_3()
-            .py_2()
-            .gap_2()
+            .map(|this| {
+                if compact {
+                    this.py_1().gap_1()
+                } else {
+                    this.py_2().gap_2()
+                }
+            })
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(if focused {
@@ -160,7 +168,12 @@ impl RenderOnce for PermissionView {
                     .enumerate()
                     .map(|(index, content)| tool_call_view::body(&id, index, content.clone(), cx)),
             )
-            .child(h_flex().flex_wrap().gap_2().children(buttons))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .map(|row| if compact { row.gap_1() } else { row.gap_2() })
+                    .children(buttons),
+            )
             .children(hint.map(|hint| {
                 div()
                     .text_xs()
