@@ -38,6 +38,9 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
         "pie",
         "xychart-beta",
         "table",
+        // `ahi-cli` prints it on every system, with no Server.
+        "```layers",
+        "`ahi-cli diagram layers`",
         // What marks the part a diagram is about, a store and what is outside.
         "`:::focus`",
         "`[(name)]`",
@@ -86,8 +89,6 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "ahi-cli start",
             "ahi-cli send",
             "ahi-cli wait",
-            "```layers",
-            "`ahi-cli diagram layers`",
             "--model <value>",
             "--effort <value>",
             "--role <name>",
@@ -117,7 +118,6 @@ fn the_instructions_name_the_blocks_that_ahi_draws() {
             "ahi-cli start",
             "ahi-cli send",
             "ahi-cli wait",
-            "ahi-cli diagram",
         ] {
             assert!(!instructions.contains(part), "{part}: {instructions}");
         }

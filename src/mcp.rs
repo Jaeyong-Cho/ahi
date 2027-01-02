@@ -28,6 +28,9 @@ works in both.
 - Shares of a whole: pie chart. Numbers or a trend: xychart-beta (bar or line).
 - Items compared by several properties: a Markdown table.
 
+For the layers of a system, write a ```layers block, not a flowchart: run `ahi-cli diagram layers` \
+first for its syntax.
+
 One diagram answers one question: about 12 boxes at most, short labels. In a flowchart, put \
 `:::focus` on the box the reply is about; a store is `[(name)]`, an external system or user \
 `([name])`. No other mermaid type is drawn. Short facts need none.
@@ -46,11 +49,8 @@ Each node has a `type`:
 `tone` is success|warning|danger|info|muted. Icons are Lucide names, such as `folder`.
 ";
 
-/// What an Agent can run in its shell, which is nothing on Windows.
+/// What an Agent can ask of the Server in its shell, which is nothing on Windows.
 const COMMANDS: &str = "
-For the layers of a system, write a ```layers block, not a flowchart: run `ahi-cli diagram layers` \
-first for its syntax.
-
 To ask the user, run `ahi-cli ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
 can. It prints {\"answers\": [...]} in order; wait for them before dependent work.
 {\"body\": \"<markdown>\", \"questions\": [{\"prompt\": \"..\", \"kind\": \"single|multi|text|confirm\", \
