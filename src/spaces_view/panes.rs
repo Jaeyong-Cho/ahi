@@ -2,7 +2,7 @@
 //! its Children.
 
 use ahi::language::tr;
-use ahi::panes::Panes;
+use ahi::panes::{Panes, share_at};
 use ahi::protocol::Closing;
 use ahi::registry::{Session, SessionId, Tab};
 use gpui_kit::assets::IconName;
@@ -17,6 +17,15 @@ use gpui_kit::*;
 use super::{SpacesView, shown_title, status_text, status_word};
 use crate::session_view::SessionView;
 use crate::terminal_view::TerminalView;
+
+/// The border beside the Panes, while it is dragged. Nothing follows the pointer.
+struct Border;
+
+impl Render for Border {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
 
 /// A Session that has been on screen.
 pub(super) struct Shown {
@@ -172,7 +181,7 @@ impl SpacesView {
         true
     }
 
-    /// The left and, beside it, the Panes in a third of the width.
+    /// The left and, beside it, the Panes in their share of the width.
     pub(super) fn main_view(&self, panes: Panes, cx: &Context<Self>) -> AnyElement {
         let left = match panes.left() {
             Tab::Session(id) => self
@@ -190,8 +199,22 @@ impl SpacesView {
         if children.is_empty() {
             return left;
         }
+        // Over the border, and wider than it. It keeps the press from what it covers, which
+        // would select text or take the focus.
+        let handle = div()
+            .id("panes-border")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-4.))
+            .w(px(7.))
+            .occlude()
+            .cursor_col_resize()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_drag(Border, |_, _, _, cx| cx.new(|_| Border));
         let column = v_flex()
-            .w(relative(1. / 3.))
+            .relative()
+            .w(relative(self.share))
             .flex_none()
             .min_h_0()
             .border_l_1()
@@ -207,11 +230,17 @@ impl SpacesView {
                         pane.border_t_1().border_color(cx.theme().border)
                     });
                 Some(pane)
-            }));
+            }))
+            .child(handle);
         h_flex()
             .flex_1()
             .items_stretch()
             .min_h_0()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Border>, _, cx| {
+                let from_right = event.bounds.right() - event.event.position.x;
+                this.share = share_at(from_right.into(), event.bounds.size.width.into());
+                cx.notify();
+            }))
             .child(v_flex().flex_1().min_w_0().child(left))
             .child(column)
             .into_any_element()
