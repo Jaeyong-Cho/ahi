@@ -122,11 +122,9 @@ impl SpacesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let problems: Vec<String> = config.shown_problems().collect();
-        // Over `ssh`, which Windows has no socket to carry through.
-        let machines = match std::env::home_dir() {
-            Some(home) if cfg!(unix) => machines::list(&home, &config),
-            _ => Vec::new(),
-        };
+        let machines = std::env::home_dir()
+            .map(|home| machines::list(&home, &config))
+            .unwrap_or_default();
         let chosen = |name: &str| machines.iter().find(|m| m.name == name).cloned();
         let machine = match &host {
             Some(host) => Some(chosen(host).unwrap_or_else(|| Machine::of(host.clone()))),

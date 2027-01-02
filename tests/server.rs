@@ -15,7 +15,14 @@ use std::time::Instant;
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
+#[cfg(windows)]
+use ahi::config::Config;
 use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
+#[cfg(windows)]
+use ahi::language::Language;
+#[cfg(windows)]
+use ahi::machines;
+use ahi::machines::Machine;
 use ahi::picks::Picks;
 use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
 #[cfg(unix)]
@@ -94,14 +101,20 @@ impl Home {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ahi-cli"));
+        let mut command = self.program(env!("CARGO_BIN_EXE_ahi-cli"));
+        command.args(args);
+        command
+    }
+
+    /// `program`, run in this HOME.
+    fn program(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         let path = std::env::var_os("PATH").unwrap();
         // So that an Agent runs this `ahi-cli`, not one that is installed.
         let built = std::path::Path::new(env!("CARGO_BIN_EXE_ahi-cli"));
         let ahead = [self.0.path().join("bin"), built.parent().unwrap().into()];
         let path = ahead.into_iter().chain(std::env::split_paths(&path));
         command
-            .args(args)
             .env("HOME", self.0.path())
             .env("SHELL", "/bin/dash")
             .env("APPDATA", self.0.path())
@@ -1261,6 +1274,205 @@ fn a_window_through_ahi_connect_has_the_same_conversation_as_one_on_the_socket()
     remote.client.close();
 
     assert_eq!(connect().items(id), local.items(id));
+}
+
+/// What `ssh` is given to run, run by `sh` here as if on another machine: on Windows, by that of
+/// Git.
+fn stand_in_for_ssh(home: &Home) -> Command {
+    let ssh = Machine::of("box".into()).ssh();
+    let mut sh = home.program("sh");
+    sh.arg("-c").arg(ssh.get_args().last().unwrap());
+    sh
+}
+
+#[test]
+fn a_turn_on_a_machine_goes_on_once_the_window_has_left() {
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 500}, {"reply": "lo"}]"#);
+    let connect = || Window::of(client::through(stand_in_for_ssh(&home)).unwrap());
+    let mut window = connect();
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2);
+
+    window.client.close();
+
+    let mut back = connect();
+    back.until(id, done);
+    assert_eq!(back.items(id), [user("hi"), reply("Hello", true)]);
+}
+
+#[cfg(unix)] // Windows has no Terminal yet.
+#[test]
+fn a_terminal_on_a_machine_goes_on_once_the_window_has_left() {
+    let home = Home::new("[]");
+    let connect = || Window::of(client::through(stand_in_for_ssh(&home)).unwrap());
+    let mut window = connect();
+    let terminal = window.open_terminal(&home);
+    window.type_in(terminal, "sleep 0.5; echo do''ne\n");
+
+    window.client.close();
+
+    connect().until_screen(terminal, |screen| screen.contains("done"));
+}
+
+/// The `sshd` of Git, which the runners of Windows have, until it is dropped. Its sessions run
+/// what they are sent in the HOME of a test, and the `~/.ssh/config` of the user calls it
+/// `ahi-test`.
+#[cfg(windows)]
+struct Sshd {
+    child: std::process::Child,
+    files: tempfile::TempDir,
+    config: PathBuf,
+    before: Option<Vec<u8>>,
+}
+
+#[cfg(windows)]
+impl Sshd {
+    fn start(home: &Home) -> Self {
+        // An ASCII path, as those of the configuration of `sshd` are best.
+        let files = tempfile::tempdir().unwrap();
+        // With `/`, which `sshd` and its shell read too.
+        let slashed = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+        let file = |name: &str| slashed(&files.path().join(name));
+        for key in ["host_key", "user_key"] {
+            let status = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f", &file(key)])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+        }
+        let built = Path::new(env!("CARGO_BIN_EXE_ahi-cli")).parent().unwrap();
+        std::fs::write(
+            files.path().join("there.sh"),
+            format!(
+                "export APPDATA='{}' PATH=\"$(cygpath -u '{}'):$PATH\"\n\
+                 printf %s \"$SSH_ORIGINAL_COMMAND\" >'{}'\n\
+                 exec sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+                home.0.path().display(),
+                built.display(),
+                file("sent"),
+            ),
+        )
+        .unwrap();
+        // Free until `sshd` takes it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            files.path().join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
+                 PasswordAuthentication no\nStrictModes no\nPidFile {}\n\
+                 ForceCommand /bin/sh {}\n",
+                file("host_key"),
+                file("user_key.pub"),
+                file("sshd.pid"),
+                file("there.sh"),
+            ),
+        )
+        .unwrap();
+        let config = std::env::home_dir().unwrap().join(".ssh/config");
+        let before = std::fs::read(&config).ok();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let mut hosts = format!(
+            "Host ahi-test\n  HostName 127.0.0.1\n  Port {port}\n  User {}\n  IdentityFile {}\n  \
+             StrictHostKeyChecking no\n  UserKnownHostsFile NUL\n",
+            std::env::var("USERNAME").unwrap(),
+            file("user_key"),
+        )
+        .into_bytes();
+        hosts.extend(before.iter().flatten());
+        std::fs::write(&config, hosts).unwrap();
+        // `sshd` must be started by an absolute path of its own kind.
+        let git = std::env::var("ProgramFiles").unwrap() + r"\Git\bin\sh.exe";
+        let child = Command::new(git)
+            .args(["-c", "exec /usr/bin/sshd -D -e -f \"$0\""])
+            .arg(file("sshd_config"))
+            .spawn()
+            .unwrap();
+        let sshd = Self {
+            child,
+            files,
+            config,
+            before,
+        };
+        for _ in 0..500 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return sshd;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no sshd on port {port}")
+    }
+
+    /// The command of the last session, as it arrived.
+    fn sent(&self) -> String {
+        std::fs::read_to_string(self.files.path().join("sent")).unwrap()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let pid = self.child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid])
+            .status();
+        let _ = self.child.wait();
+        match &self.before {
+            Some(before) => drop(std::fs::write(&self.config, before)),
+            None => drop(std::fs::remove_file(&self.config)),
+        }
+    }
+}
+
+/// Waits until no `ssh.exe` runs.
+#[cfg(windows)]
+fn until_no_ssh() {
+    for _ in 0..100 {
+        let output = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq ssh.exe", "/NH"])
+            .output()
+            .unwrap();
+        if !String::from_utf8_lossy(&output.stdout).contains("ssh.exe") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("an ssh.exe is left")
+}
+
+/// The `ssh` of Windows, to a machine that the list of the sidebar names.
+#[cfg(windows)]
+#[ignore = "writes ~/.ssh/config of the user: CI runs it"]
+#[test]
+fn a_window_reaches_a_machine_by_the_ssh_of_windows() {
+    // So that what `ssh` is given holds more than ASCII, as well as double quotes.
+    Language::Korean.select();
+    let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 2000}, {"reply": "lo"}]"#);
+    // Started here, as `sshd` would end it with the session that did.
+    drop(home.window());
+    let sshd = Sshd::start(&home);
+    let config = Config::load(&home.directory().join("config.toml"));
+    let listed = machines::list(&std::env::home_dir().unwrap(), &config);
+    let machine = listed.into_iter().find(|m| m.name == "ahi-test").unwrap();
+    let connect = || Window::of(client::remote(&machine).unwrap());
+
+    let mut window = connect();
+    let script = machine.ssh().get_args().last().unwrap().to_owned();
+    assert_eq!(sshd.sent(), script.to_str().unwrap());
+    let id = window.open_session(&home);
+    window.prompt(id, "hi");
+    window.until(id, |s| s.conversation.items().len() == 2);
+    window.client.close();
+    // It ends by itself once the window has left.
+    until_no_ssh();
+
+    let mut back = connect();
+    back.until(id, done);
+    assert_eq!(back.items(id), [user("hi"), reply("Hello", true)]);
 }
 
 #[test]

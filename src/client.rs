@@ -107,15 +107,15 @@ pub fn connect(directory: &Path, server: &mut Command) -> io::Result<(Client, Sn
 
 /// Attaches to the Server of `machine`, over `ssh`.
 pub fn remote(machine: &Machine) -> io::Result<(Client, Snapshot)> {
-    if cfg!(not(unix)) {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
     through(machine.ssh())
 }
 
 /// Attaches to the Server that `command` carries on its standard input and output, as `ahi-cli
 /// connect` does.
 pub fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
+    // The window has no console, and one would flash up for `ssh`.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, crate::CREATE_NO_WINDOW);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
