@@ -1,4 +1,4 @@
-//! Below the title bar: the sidebar of Spaces and Sessions, and the tabs of one Space over the
+//! The sidebar of Spaces and Sessions, and the tabs of one Space over the
 //! Terminal or the Session that is selected.
 //! The Server owns them; this holds a copy of what it has, and asks it to change them.
 
@@ -20,7 +20,8 @@ use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, T
 use ahi::shortcuts::CKeyDown;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -34,7 +35,7 @@ use smol::channel::{self, Receiver, Sender};
 use crate::agent_icon::agent_icon;
 use crate::session_view::SessionView;
 use crate::terminal_view::TerminalView;
-use crate::update_button::{restart, warning};
+use crate::update_button::{UpdateButton, restart, warning};
 use shortcuts::Shortcuts;
 
 /// Whether the Server has Terminals: its shells need to outlive the window, which it does not yet
@@ -81,6 +82,8 @@ pub struct SpacesView {
     /// The Spaces whose Sessions are collapsed away.
     collapsed_spaces: HashSet<SpaceId>,
     shortcuts: Shortcuts,
+    /// Under the top of the sidebar.
+    update: Entity<UpdateButton>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -136,6 +139,8 @@ impl SpacesView {
                 });
             });
         });
+        let spaces_view = cx.weak_entity();
+        let update = cx.new(|cx| UpdateButton::new(spaces_view, window, cx));
         // Every change of what is selected notifies.
         cx.observe_self(|this, _| this.tell_shown()).detach();
         let mut this = Self {
@@ -160,6 +165,7 @@ impl SpacesView {
             collapsed: HashSet::new(),
             collapsed_spaces: HashSet::new(),
             shortcuts: Shortcuts::new(window, cx),
+            update,
             _subscriptions: [observed, activated],
         };
         this.attach(window, cx);
@@ -655,6 +661,9 @@ impl SpacesView {
             tab::Tab::new()
                 .aria_label(tr(format!("Tab {label}"), format!("탭 {label}")))
                 .label(label)
+                // So that Windows takes no press for one on its caption. Elsewhere the tab
+                // stops the press itself, and the block would take its hover fill.
+                .when(cfg!(windows), |tab| tab.block_mouse_except_scroll())
                 .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
         });
         Some(
@@ -665,6 +674,24 @@ impl SpacesView {
                 .when_some(selected, TabBar::selected_index)
                 .children(tabs),
         )
+    }
+
+    /// The top of the main column, which moves the window where it has no tab.
+    fn top_of_main(&self, cx: &Context<Self>) -> impl IntoElement {
+        let bar = TitleBar::new().pl_0().border_b_0();
+        let bar = match self.tab_bar(cx) {
+            // Out of the flow, so that many tabs scroll rather than widen the window.
+            Some(tabs) => bar.bg(cx.theme().tab_bar).child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .child(v_flex().absolute().inset_0().justify_end().child(tabs)),
+            ),
+            None => bar.bg(cx.theme().transparent),
+        };
+        // An id of its own, which keeps its state apart from that of the sidebar's.
+        div().id("main-title-bar").child(bar)
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -680,6 +707,27 @@ impl SpacesView {
                 std::iter::once(row).chain(self.session_rows(space, cx))
             })
             .collect();
+        // In place of a title bar: it moves the window, beside the traffic lights of macOS.
+        let top = TitleBar::new()
+            .window_controls(false)
+            .border_b_0()
+            .bg(cx.theme().transparent)
+            // Out of the flow, so that a long host name is cut off rather than widen the bar.
+            .child(
+                div().relative().flex_1().h_full().child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .pr_2()
+                        .gap_2()
+                        .child(crate::language_button())
+                        // Names the machine of the Server, unless it is this one.
+                        .children(
+                            self.host()
+                                .map(|host| div().min_w_0().truncate().child(host.to_owned())),
+                        ),
+                ),
+            );
         v_flex()
             .id("sidebar")
             .w(px(240.))
@@ -687,40 +735,47 @@ impl SpacesView {
             .min_h_0()
             .border_r_1()
             .border_color(cx.theme().border)
-            .p_2()
-            .gap_3()
-            .children(self.machine_list(cx))
+            .child(top)
+            .child(self.update.clone())
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(heading(tr("Spaces", "Space")))
-                            .child(
-                                Button::new("add-space")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .accessibility_label(tr("Add Space", "Space 추가"))
-                                    .tooltip(tr("Add Space", "Space 추가"))
-                                    .disabled(unattached)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_space(window, cx)
-                                    })),
-                            ),
-                    )
-                    // Only the rows scroll, so that the heading stays in view.
+                    .p_2()
+                    .gap_3()
+                    .children(self.machine_list(cx))
                     .child(
                         v_flex()
-                            .id("space-rows")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
                             .gap_1()
-                            .children(rows),
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(heading(tr("Spaces", "Space")))
+                                    .child(
+                                        Button::new("add-space")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .accessibility_label(tr("Add Space", "Space 추가"))
+                                            .tooltip(tr("Add Space", "Space 추가"))
+                                            .disabled(unattached)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.new_space(window, cx)
+                                            })),
+                                    ),
+                            )
+                            // Only the rows scroll, so that the heading stays in view.
+                            .child(
+                                v_flex()
+                                    .id("space-rows")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap_1()
+                                    .children(rows),
+                            ),
                     ),
             )
     }
@@ -1244,6 +1299,7 @@ impl Render for SpacesView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .child(self.top_of_main(cx))
                     .children(self.problems.iter().map(|problem| {
                         div()
                             .px_4()
@@ -1275,7 +1331,6 @@ impl Render for SpacesView {
                                 .child(empty),
                         )
                     })
-                    .children(self.tab_bar(cx))
                     .children(view),
             )
             .child(self.shortcut_layer(cx))
