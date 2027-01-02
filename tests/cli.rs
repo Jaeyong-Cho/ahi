@@ -89,6 +89,7 @@ fn a_command_asked_for_help_prints_its_usage_and_does_nothing_else() {
         ("start", "ahi-cli start <task> [--agent <name>]"),
         ("send", "ahi-cli send <session> <text>"),
         ("wait", "ahi-cli wait [<session>...]"),
+        ("diagram", "ahi-cli diagram layers"),
         ("mcp", "ahi-cli mcp"),
         ("server", "ahi-cli server [stop]"),
         ("connect", "ahi-cli connect"),
@@ -130,7 +131,9 @@ fn the_cli_lists_the_commands_that_a_user_types_also_without_an_argument() {
                 .filter(|line| !line.starts_with([' ', '-']))
                 .filter_map(|line| line.split_whitespace().next())
                 .collect();
-            let commands = ["ask", "start", "send", "wait", "mcp", "server", "connect"];
+            let commands = [
+                "ask", "start", "send", "wait", "diagram", "mcp", "server", "connect",
+            ];
             assert_eq!(listed, commands, "{args:?}");
             assert_eq!(ran.err, "", "{args:?}");
         }
@@ -196,6 +199,9 @@ fn the_cli_refuses_unknown_and_surplus_arguments_with_the_usage() {
             (&["send", "--bogus", "x"], "ahi-cli send <session> <text>"),
             (&["wait", "--nonsense"], "ahi-cli wait [<session>...]"),
             (&["wait", "-x"], "ahi-cli wait [<session>...]"),
+            (&["diagram"], "ahi-cli diagram layers"),
+            (&["diagram", "nonsense"], "ahi-cli diagram layers"),
+            (&["diagram", "layers", "x"], "ahi-cli diagram layers"),
         ],
     );
 }
@@ -222,6 +228,18 @@ fn the_app_refuses_every_argument_but_its_own_with_the_usage() {
             (&["--connect", "host", "x"], connect_to),
         ],
     );
+}
+
+#[test]
+fn the_syntax_of_layers_is_printed_with_no_server() {
+    for &(language, _) in LANGUAGES {
+        // `run` checks that no Server was started.
+        let ran = cli(language, &["diagram", "layers"]);
+
+        assert!(ran.success, "{}", ran.err);
+        assert_eq!(ran.out, format!("{}\n", ahi::block::layers::SYNTAX));
+        assert_eq!(ran.err, "");
+    }
 }
 
 #[test]

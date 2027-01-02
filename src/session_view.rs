@@ -38,6 +38,7 @@ use smol::channel::Sender;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::layers_view;
 use crate::mockup_view::Mockups;
 use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
@@ -752,6 +753,7 @@ impl SessionView {
     fn blocks(&self, index: usize, ended: bool) -> MarkdownExtensions {
         let markdown = MarkdownExtensions::default().raw_html(false);
         let markdown = self.diagrams.extend(markdown, ended);
+        let markdown = layers_view::extend(markdown, ended);
         self.mockups.extend(markdown, index, ended)
     }
 
