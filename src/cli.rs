@@ -104,7 +104,6 @@ const COMMANDS: &[Subcommand] = &[
         }),
         run: connect,
     },
-    #[cfg(unix)]
     Subcommand {
         name: "shim",
         usage: "ahi-cli shim <program> [<argument>...]",

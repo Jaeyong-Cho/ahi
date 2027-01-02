@@ -130,8 +130,17 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
         Err(TryLockError::Error(error)) => return Err(error),
     }
     #[cfg(windows)]
-    if let Err(error) = end_what_it_starts_with_it() {
-        eprintln!("what an Agent started may outlive the Server: {error}");
+    {
+        if let Err(error) = end_what_it_starts_with_it() {
+            eprintln!("what an Agent started may outlive the Server: {error}");
+        }
+        // A Server is started as a process group of its own, which ignores Ctrl+C, as then would
+        // all that it starts, the shells of its Terminals too.
+        // SAFETY: with no handler, it only says whether Ctrl+C is ignored.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
+        if let Err(error) = crate::shim::link_commands(&directory) {
+            eprintln!("could not set up the commands of a Terminal: {error}");
+        }
     }
     let socket = directory.join(crate::client::SOCKET);
     // Left by a Server that was killed.
@@ -1055,7 +1064,10 @@ impl Server {
             return self.tell(client, Message::Declined);
         };
         self.commands.insert(terminal, client);
-        // While the shell is still where the command was typed.
+        // While the shell is still where the command was typed. PowerShell has said nothing since
+        // its last prompt, which the line of the command may have moved it from.
+        #[cfg(windows)]
+        self.terminals[&terminal].shell.found_in(&directory);
         self.locate(terminal);
         let Start {
             past,

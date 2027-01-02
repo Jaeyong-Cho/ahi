@@ -62,6 +62,9 @@ struct Emulator {
     parser: ansi::Processor,
     /// The lines dropped from the scrollback so far.
     dropped: usize,
+    /// Where the shell last said that it is.
+    #[cfg(windows)]
+    told: process::Told,
 }
 
 impl Emulator {
@@ -110,15 +113,9 @@ impl Shell {
         let pty = native_pty_system()
             .openpty(pty_size(size))
             .map_err(io::Error::other)?;
-        // The one of `SHELL`, as a login shell: the Server may have been started with little
-        // of the environment of the user.
-        #[cfg(unix)]
+        // On Unix the one of `SHELL`, as a login shell: the Server may have been started with
+        // little of the environment of the user. On Windows PowerShell.
         let mut command = crate::shim::shell(ahi, terminal);
-        #[cfg(not(unix))]
-        let mut command = {
-            let _ = (ahi, terminal);
-            portable_pty::CommandBuilder::new_default_prog()
-        };
         command.cwd(directory);
         // As the user named it, where that is through a link: the shell keeps to it.
         command.env("PWD", directory);
@@ -127,9 +124,10 @@ impl Shell {
         command.env("TERM_PROGRAM", "ahi");
         // That of a Server that an Agent started is not of this shell.
         command.env_remove(crate::mcp::SESSION);
-        if ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .all(|name| std::env::var_os(name).is_none())
+        if cfg!(unix)
+            && ["LC_ALL", "LC_CTYPE", "LANG"]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none())
         {
             let utf8 = if cfg!(target_os = "macos") {
                 "en_US.UTF-8"
@@ -165,14 +163,21 @@ impl Shell {
             ),
             parser: ansi::Processor::new(),
             dropped: 0,
+            #[cfg(windows)]
+            told: process::Told::default(),
         }));
         let dirty = Arc::new(AtomicBool::new(false));
         // Emulated as it is read, so that a flood of it waits in the pty and nowhere else.
         let (read_into, marked) = (emulator.clone(), dirty.clone());
         thread::spawn(move || {
             let mut bytes = [0; 4096];
+            // Beside the emulator, which makes nothing of the sequence that tells a directory.
+            #[cfg(windows)]
+            let mut osc = alacritty_terminal::vte::Parser::new();
             while let Ok(read @ 1..) = reader.read(&mut bytes) {
                 let mut emulator = lock(&read_into);
+                #[cfg(windows)]
+                osc.advance(&mut emulator.told, &bytes[..read]);
                 let Emulator { term, parser, .. } = &mut *emulator;
                 parser.advance(term, &bytes[..read]);
                 emulator.trim();
@@ -198,8 +203,21 @@ impl Shell {
     }
 
     /// The directory that the shell is in, where the system tells.
+    #[cfg(unix)]
     pub fn directory(&self) -> Option<PathBuf> {
         process::directory(self.pid?)
+    }
+
+    /// The directory that the shell last said it is in, as PowerShell does at each prompt.
+    #[cfg(windows)]
+    pub fn directory(&self) -> Option<PathBuf> {
+        lock(&self.emulator).told.0.clone()
+    }
+
+    /// Notes where a command found the shell, which itself says so only at its next prompt.
+    #[cfg(windows)]
+    pub fn found_in(&self, directory: &Path) {
+        lock(&self.emulator).told.0 = Some(directory.to_owned());
     }
 
     /// Whether a program of the user runs in it: in front of the shell, behind it or stopped.
@@ -213,7 +231,19 @@ impl Shell {
             return (!command && front.is_some())
                 || process::jobs(shell).any(|group| !(command && Some(group) == front));
         }
-        let _ = command;
+        #[cfg(windows)]
+        if let Some(shell) = self.pid {
+            // The one command that waits for its Session.
+            let mut waiting = command;
+            return process::children(shell).iter().any(|name| {
+                if waiting && crate::shim::is_command(name) {
+                    waiting = false;
+                    return false;
+                }
+                // Which only shows a console.
+                !name.eq_ignore_ascii_case("conhost.exe")
+            });
+        }
         false
     }
 
@@ -292,6 +322,7 @@ impl Shell {
             term,
             parser,
             dropped,
+            ..
         } = &mut *emulator;
         let drawing = parser.sync_timeout().sync_timeout().is_some();
         let grid = term.grid();
@@ -353,6 +384,7 @@ impl Drop for Shell {
 
 /// What the system tells of the process of a shell.
 mod process {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::path::PathBuf;
 
     /// The process group of each child of the shell that is not in that of the shell itself:
@@ -426,9 +458,69 @@ mod process {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn directory(_: u32) -> Option<PathBuf> {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    pub(super) fn directory(_: u32) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// The names of the programs that the process of `pid` started and that still run.
+    #[cfg(windows)]
+    pub(super) fn children(pid: u32) -> Vec<String> {
+        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let mut names = Vec::new();
+        // SAFETY: it takes no pointer.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        // SAFETY: a handle that was just opened, and that is closed only here.
+        let _closed = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `entry` says its size, and both only fill it.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while more != 0 {
+            if entry.th32ParentProcessID == pid {
+                let name = entry
+                    .szExeFile
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or_default();
+                names.push(String::from_utf16_lossy(name));
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        names
+    }
+
+    /// The directory of the last OSC 9;9 that the shell printed.
+    #[cfg(windows)]
+    #[derive(Default)]
+    pub(super) struct Told(pub(super) Option<std::path::PathBuf>);
+
+    #[cfg(windows)]
+    impl alacritty_terminal::vte::Perform for Told {
+        fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+            let [b"9", b"9", path @ ..] = params else {
+                return;
+            };
+            // A `;` of the path split it. Some prompts put it in quotes.
+            let path = path.join(&b';');
+            let path = std::path::PathBuf::from(String::from_utf8_lossy(&path).trim_matches('"'));
+            if path.is_absolute() {
+                self.0 = Some(path);
+            }
+        }
     }
 }
 
