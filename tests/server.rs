@@ -233,7 +233,9 @@ impl Window {
     /// What is typed before the shell has its prompt shows ahead of it, and shifts the output
     /// onto the line of the prompt in a shell that does not edit lines, such as `dash`.
     fn until_prompt(&mut self, terminal: TerminalId) {
-        self.until_screen(terminal, |screen| screen.contains('$'));
+        // `cmd`, the shell of Windows, ends its own with `>`.
+        let prompt = if cfg!(windows) { '>' } else { '$' };
+        self.until_screen(terminal, |screen| screen.contains(prompt));
     }
 
     fn type_in(&self, terminal: TerminalId, text: &str) {
@@ -1279,7 +1281,13 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     let mut window = Window::of((client, snapshot));
     let project = home.0.path().join("proj");
 
-    let typed = window.space(Path::new("~/proj/"));
+    // The home of Windows is that of the user, whatever the environment says.
+    let typed = if cfg!(windows) {
+        project.clone()
+    } else {
+        "~/proj/".into()
+    };
+    let typed = window.space(&typed);
     assert_eq!(window.registry.space(typed).unwrap().directory, project);
     window.client.send(Request::AddSpace {
         directory: "~/porj".into(),
@@ -1591,6 +1599,7 @@ fn children_of_children_are_restored_as_the_same_tree() {
     let work = home.0.path().join("work");
     std::fs::create_dir(&work).unwrap();
     // As the Agent sees it: `/tmp` of macOS is a link.
+    #[cfg(unix)]
     let work = work.canonicalize().unwrap();
     let mut window = home.window();
     let parent = window.open_session(&home);
@@ -1695,7 +1704,7 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
     let said = window.reply_of(parent);
     for why in [
         "Nobody",
-        "/nowhere is not a directory",
+        "nowhere is not a directory",
         "ahi-cli start <task>",
     ] {
         assert!(said.contains(why), "no {why:?}: {said}");
@@ -1811,7 +1820,12 @@ fn ahi_start_with_choices_says_why_the_child_did_not_start() {
     let items = turn(&mut window, parent, "go");
 
     let said = replied(&items);
-    for why in ["No such file or directory", "Authentication required"] {
+    let no_program = if cfg!(windows) {
+        "program not found"
+    } else {
+        "No such file or directory"
+    };
+    for why in [no_program, "Authentication required"] {
         assert!(said.contains(why), "no {why:?}: {said}");
     }
     assert!(!said.contains("\"session\""), "{said}");
@@ -2914,8 +2928,10 @@ fn ahi_wait_says_failed_for_a_child_whose_agent_died_during_background_work() {
     let printed = last_printed(window.reply_of(parent));
     let child = &printed["sessions"][0];
     assert_eq!(child["outcome"], "failed", "{printed}");
+    let exit = if cfg!(windows) { "code" } else { "status" };
     assert_eq!(
-        child["error"], "Process exited with exit status: 3",
+        child["error"],
+        format!("Process exited with exit {exit}: 3"),
         "{printed}"
     );
 }
