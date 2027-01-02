@@ -5,6 +5,7 @@ mod agent_icon;
 mod composer;
 mod diagram_view;
 mod image_view;
+mod layers_view;
 mod mockup_view;
 mod model_picker;
 mod permission_view;

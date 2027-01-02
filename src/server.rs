@@ -1666,6 +1666,10 @@ impl Server {
         if !asking.conversation.turn_open() {
             return self.tell(client, Message::Refused(question_cancelled()));
         }
+        // Checked here too: `ahi-cli` may be of an earlier ahi than this Server.
+        if let Err(why) = question.drawable() {
+            return self.tell(client, Message::Refused(why));
+        }
         let session = asking.id;
         self.asked += 1;
         let id = self.asked;
@@ -1994,14 +1998,14 @@ impl Server {
         // The prompt of a command, which waited for the history to be read.
         if let Some(prompt) = self.awaiting_history.remove(&id) {
             self.start_turn(id, prompt.into());
-        } else if !(matches!(ended, Event::TurnEnded) && self.correct(id))
-            && !self.change_queue(id, |server| server.send_queued(id))
+        } else if !self.change_queue(id, |server| server.send_queued(id))
+            && !(matches!(ended, Event::TurnEnded) && self.correct(id))
         {
             self.deliver(id);
         }
     }
 
-    /// Has the Agent of `id`, whose turn just ended, correct the Mockups that cannot be read, once
+    /// Has the Agent of `id`, whose turn just ended, correct the Blocks that cannot be drawn, once
     /// for each prompt of the user. Whether there was one to correct.
     fn correct(&mut self, id: SessionId) -> bool {
         let Some(session) = self.registry.session(id) else {
