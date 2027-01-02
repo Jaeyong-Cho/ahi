@@ -11,6 +11,7 @@ use crate::block::unreadable_blocks;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 use crate::language::tr;
+use crate::prompt::Prompt;
 use crate::question::{Answer, Question};
 
 /// How every prompt starts that ahi itself writes to have a Block corrected. By it a replayed
@@ -25,7 +26,7 @@ const MOCKUP_CORRECTION: &str = "[ahi mockup correction]";
 #[serde(rename_all = "snake_case")]
 pub enum Item {
     /// What the user sent.
-    User(String),
+    User(Prompt),
     /// What ahi sent to have the Agent correct a Block that cannot be drawn.
     Correction(String),
     /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
@@ -227,6 +228,9 @@ pub struct Conversation {
     pub defaults_feedback: Option<String>,
     #[serde(default)]
     pub default_failures: Vec<String>,
+    /// Whether the Agent said that it takes images. `None` until it has.
+    #[serde(default)]
+    pub takes_images: Option<bool>,
     pub context: Option<(u64, u64)>,
     pub tokens: Option<crate::connection::Tokens>,
     cumulative: bool,
@@ -439,8 +443,9 @@ impl Conversation {
             Event::CallTokens(_) => {}
             Event::Quota(q) => self.quota = q,
             Event::Commands(commands) => self.commands = commands,
-            // The Registry's to keep.
-            Event::Started(_) => {}
+            // The Registry's to keep, and an image the Server's, which records it as `Recalled`.
+            Event::Started(_) | Event::RecalledImage(_) => {}
+            Event::TakesImages(takes) => self.takes_images = Some(takes),
             Event::Seen => self.unseen = false,
             Event::BackgroundWork(there) => {
                 self.background = there;
@@ -457,20 +462,17 @@ impl Conversation {
                 self.turn_started = None;
                 self.loading = true;
             }
-            Event::Recalled(text)
+            Event::Recalled(part)
                 if [CORRECTION, MOCKUP_CORRECTION]
                     .iter()
-                    .any(|marker| text.starts_with(marker)) =>
+                    .any(|marker| part.text.starts_with(marker)) =>
             {
-                self.push(Item::Correction(text));
+                self.push(Item::Correction(part.text));
             }
-            Event::Recalled(text) => match self.items.last_mut() {
+            Event::Recalled(part) => match self.items.last_mut() {
                 // The blocks of one message.
-                Some(Item::User(sent)) => {
-                    sent.push('\n');
-                    sent.push_str(&text);
-                }
-                _ => self.push(Item::User(text)),
+                Some(Item::User(sent)) => sent.join(part, "\n"),
+                _ => self.push(Item::User(part)),
             },
             // What waits for the Agent that read it still does.
             Event::Loaded => {
@@ -478,7 +480,7 @@ impl Conversation {
                 self.close();
                 self.applying = applying;
             }
-            Event::Prompted(text) => self.start_turn(Item::User(text)),
+            Event::Prompted(prompt) => self.start_turn(Item::User(prompt)),
             Event::Corrected(text) => self.start_turn(Item::Correction(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),

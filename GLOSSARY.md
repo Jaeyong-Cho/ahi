@@ -75,7 +75,7 @@ What an **Agent** lists as runnable by a prompt that starts with `/` and its nam
 _Avoid_: slash command, action
 
 **Queued Prompt**:
-A prompt that the user gave a **Session** whose **Agent** was working, and that waits for a later turn. It is held until the user sends it on when a turn was cancelled or failed, or the **Server** restarted. A message from another **Agent** is never one.
+A prompt that the user gave a **Session** whose **Agent** was working, and that waits for a later turn. It is held when a turn was cancelled or failed, the **Server** restarted, or the **Agent** could not take it (it takes no images, or did not start), until the user sends it on, also with a new prompt. A message from another **Agent** is never one.
 _Avoid_: Pending message, draft, letter
 
 **Status**:
