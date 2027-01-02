@@ -4,6 +4,7 @@ mod flowchart;
 mod paint;
 mod pie;
 mod sequence;
+mod state;
 mod xychart;
 
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -32,14 +33,14 @@ pub struct Rect {
     pub height: f64,
 }
 
-/// A node of a flowchart, or a participant of a sequence diagram.
+/// A node of a flowchart or a state diagram, or a participant of a sequence diagram.
 #[derive(Clone, Debug)]
 pub struct Node {
     pub id: String,
     pub bounds: Rect,
 }
 
-/// An edge of a flowchart, or a message of a sequence diagram.
+/// An edge of a flowchart, a transition of a state diagram, or a message of a sequence diagram.
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub from: String,
@@ -131,8 +132,8 @@ pub struct Scene {
     pub marks: Vec<Mark>,
 }
 
-/// The Scene of a mermaid flowchart, sequence diagram, pie chart or XY chart, or why there is
-/// none.
+/// The Scene of a mermaid flowchart, sequence diagram, state diagram, pie chart or XY chart, or
+/// why there is none.
 pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
     let site = SourcePresentationConfig::from_value(serde_json::json!({
@@ -159,6 +160,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
             model.nodes.is_empty() && model.subgraphs.is_empty()
         }
         SemanticDiagramModel::Sequence(model) => model.actor_order.is_empty(),
+        SemanticDiagramModel::State(model) => model.nodes.is_empty(),
         SemanticDiagramModel::Pie(model) => model.sections.is_empty(),
         SemanticDiagramModel::XyChart(model) => model.plots.is_empty(),
         _ => false,
@@ -194,6 +196,9 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::SequenceDiagram(layout), SemanticDiagramModel::Sequence(model)) => {
             sequence::draw(&mut draft, layout, model)
         }
+        (Layout::StateDiagramV2(layout), SemanticDiagramModel::State(model)) => {
+            state::draw(&mut draft, layout, model)
+        }
         (Layout::PieDiagram(layout), SemanticDiagramModel::Pie(model)) => {
             pie::draw(&mut draft, layout, model)
         }
@@ -202,7 +207,9 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         }
         _ => {
             return Err(
-                "only flowcharts, sequence diagrams, pie charts and XY charts are drawn".into(),
+                "only flowcharts, sequence diagrams, state diagrams, pie charts and XY charts are \
+                 drawn"
+                    .into(),
             );
         }
     }
@@ -210,6 +217,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
 }
 
 const TEXT: f64 = 16.0;
+const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 struct Output {
@@ -220,6 +228,7 @@ struct Output {
 enum Layout {
     FlowchartV2(flowchart::Layout),
     SequenceDiagram(sequence::Layout),
+    StateDiagramV2(state::Layout),
     PieDiagram(pie::Layout),
     XyChartDiagram(xychart::Layout),
 }
@@ -372,6 +381,18 @@ impl Draft {
         let lines = self.wrap(text, width);
         let above = (lines.len() as f64 - 1.0) / 2.0 * line_height;
         self.paragraph(&lines, (middle.0, middle.1 - above), line_height, color);
+    }
+
+    /// The label of an edge, over what it crosses.
+    fn edge_label(&mut self, at: Placed, text: &str) {
+        let behind = Rect {
+            x: at.x - at.width / 2.0 - 2.0,
+            y: at.y - at.height / 2.0,
+            width: at.width + 4.0,
+            height: at.height,
+        };
+        self.rect(behind, 2.0, Some(Color::Background), None);
+        self.label((at.x, at.y), text, at.width, LINE_HEIGHT, Color::Muted);
     }
 
     /// The lines of `text`, broken where it says to and between words where it is wider than
@@ -549,6 +570,20 @@ fn through(points: &[Point]) -> Vec<Command> {
             _ => Command::Line(point),
         })
         .collect()
+}
+
+/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
+fn smooth(points: &[Point]) -> Vec<Command> {
+    let mut commands = vec![Command::Move(points[0])];
+    for pair in points[1..].windows(2) {
+        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+        commands.push(Command::Quad {
+            control: pair[0],
+            to: middle,
+        });
+    }
+    commands.push(Command::Line(points[points.len() - 1]));
+    commands
 }
 
 fn rounded(rect: Rect, radius: f64) -> Vec<Command> {

@@ -7,10 +7,9 @@ use serde::Deserialize;
 
 use super::paint::{Paint, Role};
 use super::{
-    Color, Command, Draft, Edge, Head, Node, Placed, Point, Rect, Stroke, TEXT, Xy, rounded, stroke,
+    Color, Command, Draft, Edge, Head, LINE_HEIGHT, Node, Placed, Point, Rect, Stroke, Xy, rounded,
+    smooth, stroke,
 };
-
-const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 pub(super) struct Layout {
@@ -229,14 +228,7 @@ pub(super) fn draw(draft: &mut Draft, layout: &Layout, model: &FlowchartModel) {
 
     // Over the nodes, as mermaid has them.
     for (at, text) in labels {
-        let behind = Rect {
-            x: at.x - at.width / 2.0 - 2.0,
-            y: at.y - at.height / 2.0,
-            width: at.width + 4.0,
-            height: at.height,
-        };
-        draft.rect(behind, 2.0, Some(Color::Background), None);
-        draft.label((at.x, at.y), text, at.width, LINE_HEIGHT, Color::Muted);
+        draft.edge_label(at, text);
     }
 }
 
@@ -403,18 +395,4 @@ impl Outline {
             }
         }
     }
-}
-
-/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
-fn smooth(points: &[Point]) -> Vec<Command> {
-    let mut commands = vec![Command::Move(points[0])];
-    for pair in points[1..].windows(2) {
-        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
-        commands.push(Command::Quad {
-            control: pair[0],
-            to: middle,
-        });
-    }
-    commands.push(Command::Line(points[points.len() - 1]));
-    commands
 }
