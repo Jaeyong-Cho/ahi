@@ -36,12 +36,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::channel::Sender;
 
-use crate::composer::{Composer, ComposerEvent};
+use crate::composer::{Composer, ComposerEvent, OnEnter};
 use crate::diagram_view::Diagrams;
 use crate::mockup_view::Mockups;
 use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
+use crate::queue_view;
 use crate::spaces_view::{at_work, confirm_end};
 use crate::tool_call_view::ToolCallView;
 use crate::tool_group_view::ToolGroupView;
@@ -309,8 +310,8 @@ impl SessionView {
     }
 
     /// `/exit`, `/clear` and `/new` are taken at any time. `/model` and `/effort` are for ahi where
-    /// the Agent offers the setting, and work while it does. `/resume` and a prompt take one turn at
-    /// a time: what is typed while the Agent works stays in the input.
+    /// the Agent offers the setting, and work while it does. A prompt that is sent while the Agent
+    /// works is queued. `/resume` then stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.trim().strip_prefix('/') == Some(EXIT) {
             self.composer
@@ -329,7 +330,9 @@ impl SessionView {
         if text.trim().strip_prefix('/') == Some(RESUME) {
             // It fails once the Server is gone, and the text stays.
             let request = Request::Conversations { session: self.id };
-            if session.conversation.turn_open() || self.requests.try_send(request).is_err() {
+            if matches!(on_enter(text, &session.conversation), OnEnter::Keep)
+                || self.requests.try_send(request).is_err()
+            {
                 return;
             }
             self.composer.update(cx, |composer, cx| {
@@ -344,9 +347,6 @@ impl SessionView {
         let settings = conversation.offered_settings();
         match model_command::interpret(text, settings, conversation.applying()) {
             ModelCommand::Pass => {
-                if session.conversation.turn_open() {
-                    return;
-                }
                 let prompt = Request::Prompt {
                     session: self.id,
                     text: text.to_string(),
@@ -521,7 +521,7 @@ impl SessionView {
         });
     }
 
-    /// Puts a prompt that the Server did not take back into the input.
+    /// Puts a prompt that the Server gave back into the input.
     pub fn take_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |composer, cx| composer.put_back(text, window, cx));
@@ -977,6 +977,22 @@ fn reply_style() -> TextViewStyle {
     TextViewStyle::default().table(table)
 }
 
+/// What [`SessionView::send`] is to do with `text` in a Session with `conversation`.
+fn on_enter(text: &str, conversation: &ahi::conversation::Conversation) -> OnEnter {
+    match text.trim().strip_prefix('/') {
+        Some(EXIT | CLEAR | NEW) => OnEnter::Act,
+        Some(RESUME) if conversation.turn_open() => OnEnter::Keep,
+        Some(RESUME) => OnEnter::Act,
+        _ => {
+            let settings = conversation.offered_settings();
+            match model_command::interpret(text, settings, conversation.applying()) {
+                ModelCommand::Pass => OnEnter::Prompt,
+                _ => OnEnter::Act,
+            }
+        }
+    }
+}
+
 /// The model settings and the level of the Thoughts, for the row of the composer's box.
 fn controls(
     c: &ahi::conversation::Conversation,
@@ -1425,13 +1441,15 @@ impl Render for SessionView {
         )
         .into_any_element();
         let turn_open = session.conversation.turn_open();
+        let on_enter = on_enter(&self.composer.read(cx).value(cx), &session.conversation);
+        let queue = queue_view::view(&session.queue, cx);
         if working {
             self.spin(cx);
         }
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             composer.set_commands(&commands, cx);
-            composer.set_row(controls, turn_open);
+            composer.set_row(controls, turn_open, on_enter);
             if answered {
                 composer.focus(window, cx);
             }
@@ -1509,7 +1527,10 @@ impl Render for SessionView {
                         .text_color(cx.theme().muted_foreground)
                         .child(why),
                 ),
-                None => this.child(self.composer.clone()).child(line),
+                None => this
+                    .children(queue)
+                    .child(self.composer.clone())
+                    .child(line),
             })
             .when(self.closing_hint.is_some(), |this| {
                 this.child(
