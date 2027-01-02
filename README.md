@@ -55,6 +55,10 @@ give it to the shell or the prompt.
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
 
+While Child Sessions show in Panes on the right, `Ctrl` (on macOS too) with `H` goes to the
+conversation on the left and with `L` back to the Pane last in use. `J` and `K` go to the Pane below
+and above. The prompt and the shell do not get these four then.
+
 In a conversation, `Ctrl+C` (Ctrl on macOS too) does the first of these that applies:
 
 1. On Linux and Windows, copies the selected text.

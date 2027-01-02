@@ -1,5 +1,5 @@
-//! What the chords and the `Ctrl+A` prefix of `ahi::shortcuts` do to the window, and the list or
-//! the input that some of them put over it.
+//! What the keys of `ahi::shortcuts` do to the window, and the list or the input that some of them
+//! put over it.
 
 use ahi::keys::Key;
 use ahi::language::tr;
@@ -90,7 +90,12 @@ impl SpacesView {
             platform: stroke.modifiers.platform,
             ..Key::default()
         };
-        match self.shortcuts.prefix.press(&key, cfg!(target_os = "macos")) {
+        let registry = self.registry.read(cx);
+        let panes = self
+            .panes
+            .is_some_and(|panes| !panes.children(registry).is_empty());
+        let mac = cfg!(target_os = "macos");
+        match self.shortcuts.prefix.press(&key, mac, panes) {
             Press::Pass => return,
             Press::Arm => {
                 self.shortcuts.back = window.focused(cx);
@@ -184,6 +189,13 @@ impl SpacesView {
             }
             Command::RenameTab => self.rename(window, cx),
             Command::CloseWindow => window.remove_window(),
+            Command::FocusPane(toward) => {
+                let registry = self.registry.read(cx);
+                let tab = self.panes.and_then(|panes| panes.toward(toward, registry));
+                if let Some(tab) = tab {
+                    self.select(tab, window, cx);
+                }
+            }
         }
     }
 
