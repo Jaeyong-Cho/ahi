@@ -7425,3 +7425,40 @@ fn the_command_of_the_agent_of_ahi_is_not_offered() {
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["compact"]);
 }
+
+/// A sandbox of an Agent refuses the socket as the system does a file without the permission.
+#[test]
+fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server() {
+    let home = Home::new(START);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    // One that nothing listens on will do, as the permission is checked first.
+    let socket = home.directory().join("server.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0)).unwrap();
+
+    for args in [&["ask"][..], &["start", "task"], &["wait"]] {
+        let mut command = home.command(args);
+        command
+            .env("AHI_SESSION", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let question = r#"{"questions": [{"prompt": "?", "kind": "text"}]}"#;
+        let mut stdin = child.stdin.take().unwrap();
+        // Only `ask` reads it.
+        let _ = stdin.write_all(question.as_bytes());
+        drop(stdin);
+        let output = over(child);
+
+        assert!(!output.status.success(), "{args:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            said.contains("sandbox of this Agent blocks the Server of ahi"),
+            "{args:?}: {said}"
+        );
+    }
+    // So that dropping `home` does not wait on it.
+    std::fs::remove_file(socket).unwrap();
+}
