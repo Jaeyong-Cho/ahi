@@ -13,6 +13,7 @@
 - `src/prompt.rs` holds what a prompt is, its text and images, and the limits of those images.
   `src/queue.rs` holds the Queued Prompts of a Session and which of them the next turn takes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` and `Queue` hold.
+- `src/font_size.rs` holds how big the text is, which the window keeps in its theme alone.
 - `src/panes.rs` says what the main column shows and which part of it has the focus, which the
   window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its

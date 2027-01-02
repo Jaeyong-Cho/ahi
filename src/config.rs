@@ -9,6 +9,7 @@ use serde_json::Value;
 use toml_edit::{DocumentMut, Item};
 
 use crate::conversation::ThoughtLevel;
+use crate::font_size::FontSize;
 use crate::language::{Language, tr};
 use crate::machines::Machine;
 use crate::panes::FIRST_SIDEBAR_WIDTH;
@@ -138,6 +139,7 @@ pub struct Config {
     pub machines_open: bool,
     /// As chosen: the window may show it narrower.
     pub sidebar_width: f32,
+    pub font_size: FontSize,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
     /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
@@ -162,6 +164,7 @@ impl Config {
             machine: None,
             machines_open: false,
             sidebar_width: FIRST_SIDEBAR_WIDTH,
+            font_size: FontSize::default(),
             machines: Vec::new(),
             agents: Vec::new(),
             problems: Vec::new(),
@@ -223,6 +226,12 @@ impl Config {
                 None => config.problems.push("sidebar_width: not a number".into()),
             }
         }
+        if let Some(size) = values.get("font_size") {
+            match size.as_f64() {
+                Some(size) => config.font_size = FontSize::new(size as f32),
+                None => config.problems.push("font_size: not a number".into()),
+            }
+        }
         match values.get("agents").map(Vec::<Value>::deserialize) {
             Some(Ok(entries)) if !entries.is_empty() => {
                 for mut entry in entries {
@@ -274,6 +283,11 @@ pub fn save_machines_open(file: &Path, open: bool) -> io::Result<()> {
 /// Keeps the width of the sidebar, in whole pixels.
 pub fn save_sidebar_width(file: &Path, width: f32) -> io::Result<()> {
     save(file, "sidebar_width", Some((width.round() as i64).into()))
+}
+
+/// Keeps how big the text is.
+pub fn save_font_size(file: &Path, size: FontSize) -> io::Result<()> {
+    save(file, "font_size", Some((size.pixels() as i64).into()))
 }
 
 /// Sets `key` in `file`, or removes it, and keeps everything else in it, comments included. A file

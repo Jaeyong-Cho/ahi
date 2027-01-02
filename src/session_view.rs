@@ -1093,10 +1093,13 @@ impl SessionView {
 }
 
 /// A table with more columns than fit scrolls sideways. Wrapped, its last ones are cut off.
-fn reply_style() -> TextViewStyle {
+pub(crate) fn reply_style() -> TextViewStyle {
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
-    TextViewStyle::default().table(table)
+    // The default, said here so that the columns are measured with it: they count 12px otherwise,
+    // whatever the size of the text, and break their words when it is big.
+    let cell = StyleRefinement::default().px_3();
+    TextViewStyle::default().table(table).table_cell(cell)
 }
 
 /// What a submitted text asks of [`SessionView`].
