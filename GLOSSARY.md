@@ -70,6 +70,10 @@ _Avoid_: subagent type, persona
 What an **Agent** lists as runnable by a prompt that starts with `/` and its name, such as one of its own or a skill. A skill that the **Agent** names `$name` is the **Command** `name`, or `$name` when another **Command** has that name.
 _Avoid_: slash command, action
 
+**Queued Prompt**:
+A prompt that the user gave a **Session** whose **Agent** was working, and that waits for a later turn. It is held until the user sends it on when a turn was cancelled or failed, or the **Server** restarted. A message from another **Agent** is never one.
+_Avoid_: Pending message, draft, letter
+
 **Status**:
 Where a **Session** stands: working (the **Agent** is busy, or that of a **Child Session** has work in the background), needs you (the **Agent** waits on the user), done (the **Agent** finished its turn and the user has not seen it), or idle (the user has).
 _Avoid_: State, activity
