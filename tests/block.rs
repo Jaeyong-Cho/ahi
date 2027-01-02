@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use ahi::block::diagram::{self, Color, Command, Edge, Mark, Measure, Node, Point, Scene};
+use ahi::block::layers::{self, Item as Chip, Layer, Layers};
 use ahi::block::mockup::{self, Button, Item, Mockup, Node as Part, Tab, Tone};
 use ahi::block::{Block, blocks, unreadable_mockups};
 
@@ -948,4 +949,85 @@ fn the_mockups_that_cannot_be_read_are_listed_in_order() {
     // The Agent never closed this one.
     assert!(found[2].starts_with("Mockup 4: "), "{found:?}");
     assert!(unreadable_mockups(["```mockup\n{}"]).is_empty());
+}
+
+#[test]
+fn a_reply_has_a_block_for_each_layers_fence() {
+    assert_eq!(
+        blocks("```layers\n{}\n```\n\n```layers\n{\"layers\""),
+        [
+            Block::Layers {
+                source: "{}".into(),
+                closed: true
+            },
+            Block::Layers {
+                source: "{\"layers\"".into(),
+                closed: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn layers_are_read_from_the_top_with_their_notes_items_and_focus() {
+    let read = layers::parse(
+        r#"{"title": "ignored", "layers": [
+            {"label": "UI", "note": "GPUI", "color": "red",
+             "items": ["Window", {"label": "Pane", "focus": true}, {"label": "Tab"}]},
+            {"label": "Store"}
+        ]}"#,
+    );
+    let part = |label: &str, focus| Chip {
+        label: label.into(),
+        focus,
+    };
+    assert_eq!(
+        read,
+        Ok(Layers {
+            layers: vec![
+                Layer {
+                    label: "UI".into(),
+                    note: Some("GPUI".into()),
+                    items: vec![
+                        part("Window", false),
+                        part("Pane", true),
+                        part("Tab", false)
+                    ],
+                },
+                Layer {
+                    label: "Store".into(),
+                    note: None,
+                    items: Vec::new(),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn layers_that_cannot_be_read_say_where() {
+    for (json, why) in [
+        ("{\n  \"layers\": x\n}", "line 2 column 13"),
+        ("{}", "`layers`"),
+        (r#"{"layers": []}"#, "`layers`"),
+        (r#"{"layers": [{"items": ["a"]}]}"#, "missing field `label`"),
+        (r#"{"layers": [{"label": "a", "items": [3]}]}"#, "line 1"),
+    ] {
+        let error = layers::parse(json).unwrap_err();
+        assert!(error.contains(why), "{json}: {error}");
+    }
+}
+
+#[test]
+fn the_example_of_the_syntax_of_layers_can_be_read() {
+    let [
+        Block::Layers {
+            source,
+            closed: true,
+        },
+    ] = &blocks(layers::SYNTAX)[..]
+    else {
+        panic!("no example: {}", layers::SYNTAX);
+    };
+    layers::parse(source).unwrap();
 }
