@@ -6,6 +6,8 @@ mod common;
 use std::io::{BufRead as _, BufReader, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
@@ -17,7 +19,7 @@ use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
 #[cfg(windows)]
 use ahi::config::Config;
-use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
+use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus, TurnEnd};
 #[cfg(windows)]
 use ahi::language::Language;
 #[cfg(windows)]
@@ -137,6 +139,9 @@ impl Home {
         let path = ahead.into_iter().chain(std::env::split_paths(&path));
         command
             .env("HOME", self.0.path())
+            // The fake Kiro and ahi then use `.kiro` of this HOME, also on Windows, which takes the
+            // home directory from no variable.
+            .env("KIRO_HOME", self.0.path().join(".kiro"))
             .env("SHELL", "/bin/dash")
             .env("APPDATA", self.0.path())
             .env("PATH", std::env::join_paths(path).unwrap());
@@ -422,6 +427,35 @@ fn is_running(pid: &str) -> bool {
 }
 
 #[test]
+#[cfg(unix)] // Windows has no signal to block.
+fn the_commands_of_an_agent_end_though_the_server_was_started_with_signals_blocked() {
+    const RUNS: usize = 20;
+    let home = Home::new(&format!(
+        "[{}]",
+        [r#"{"ahi": ["--version"]}"#; RUNS].join(", ")
+    ));
+    let mut server = home.command(&["server"]);
+    // As the thread of the window that starts it on macOS, whose mask it inherits.
+    // SAFETY: only calls what may be called between fork and exec.
+    unsafe {
+        server.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut window = Window::of(client::connect(&home.directory(), &mut server).unwrap());
+    let id = window.open_session(&home);
+
+    window.prompt(id, "go");
+
+    window.until(id, done);
+    let version = format!("ahi-cli {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(window.reply_of(id), version.repeat(RUNS));
+}
+
+#[test]
 fn a_session_goes_on_while_its_window_is_closed() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 1000}, {"reply": "lo"}]"#);
     let mut window = home.window();
@@ -515,6 +549,31 @@ fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
     let printed = last_printed(window.reply_of(parent));
     assert_eq!(printed["reason"], "timeout", "{printed}");
     assert_eq!(told(&window, parent).len(), 1, "{printed}");
+}
+
+#[test]
+fn ahi_wait_gives_the_reply_of_a_child_that_closed_before_a_restart() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "task"]}]]},
+            {"when": ["task", [{"reply": "quick"}]]},
+            {"when": ["all", [{"ahi": ["wait"]}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until_closed(child);
+    window.until(parent, done);
+    home.stop();
+    let mut window = home.window();
+    let parent = window.registry.latest().unwrap();
+
+    turn_of(&mut window, parent, "all");
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], "quick", "{printed}");
 }
 
 #[test]
@@ -851,6 +910,118 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
             .iter()
             .any(|argument| argument.contains("watched"))
     );
+}
+
+impl Window {
+    /// The next turn that the Server tells is over: of which Session, and whether it failed.
+    fn turn_over(&mut self) -> (SessionId, bool) {
+        loop {
+            if let Change::TurnOver { session, failed } = self.next() {
+                return (session, failed);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)] // Windows has no notifier for the Server.
+fn the_server_notifies_of_a_turn_that_is_over_only_while_no_window_is_attached() {
+    let home = Home::new(
+        r#"[
+            {"when": ["watched broken", [{"fail": "boom"}]]},
+            {"when": ["fine", [{"await_file": "fine"}, {"wait": 500}]]},
+            {"when": ["broken", [{"await_file": "broken"}, {"fail": "boom"}]]}
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+
+    // The window tells of these itself.
+    let mut window = home.window();
+    for (text, failed) in [("watched", false), ("watched broken", true)] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        assert_eq!(window.turn_over(), (session, failed));
+    }
+
+    for text in ["fine", "broken"] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        window.until(session, |s| s.conversation.items().len() == 1);
+    }
+    window.client.close();
+
+    std::fs::write(home.0.path().join("fine"), "").unwrap();
+    let arguments = home.notified("완료: fine");
+    // The Space is at home.
+    assert!(arguments.ends_with(&["~".into(), "완료: fine".into()]));
+
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    std::fs::write(home.0.path().join("broken"), "").unwrap();
+    let arguments = home.notified("Failed: broken");
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument.contains("watched"))
+    );
+}
+
+#[test]
+fn a_turn_with_queued_prompts_after_it_is_not_told_of_as_over() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("two", true)));
+    // Told once: the next is that of a later turn.
+    window.prompt(id, "three");
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("three", true)));
+}
+
+#[test]
+fn a_cancelled_turn_a_child_and_a_loaded_history_are_not_told_of_as_over() {
+    let home = Home::new(
+        r#"[
+            {"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}]},
+            {"when": ["stop", [{"wait": 60000}]]},
+            {"when": ["quit", ["cancelled"]]},
+            {"when": ["go", [{"ahi": ["start", "child"]}, {"ahi": ["wait"]}]]},
+            {"when": ["fine", [{"reply": "ok"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let ok = reply("ok", true);
+
+    // By the user, then by the Agent itself.
+    for text in ["stop", "quit"] {
+        window.prompt(id, text);
+        if text == "stop" {
+            window.client.send(Request::Cancel { session: id });
+        }
+        window.until(id, |s| s.conversation.turn_end == Some(TurnEnd::Cancelled));
+        window.prompt(id, "fine");
+        assert_eq!(window.turn_over(), (id, false));
+        assert_eq!(window.items(id).last(), Some(&ok), "after {text}");
+    }
+
+    // The turn of the Child is over before that of its Parent.
+    window.prompt(id, "go");
+    assert_eq!(window.turn_over(), (id, false));
+
+    let resumed = resume_in_place(&mut window, id, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+    window.prompt(resumed, "fine");
+    assert_eq!(window.turn_over(), (resumed, false));
+    assert_eq!(window.items(resumed).last(), Some(&ok));
 }
 
 #[test]
@@ -4623,6 +4794,24 @@ fn ctrl_c_stops_the_program_in_front_of_a_terminal() {
 }
 
 #[test]
+#[cfg(unix)] // What it types is of `sh`, and ConPTY keeps such a query to itself.
+fn a_shell_that_asks_for_the_background_is_told_that_of_the_theme() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // The answer is 24 bytes, which come as what is typed does.
+    let ask = "stty raw -echo; printf '\\033]11;?\\007'; \
+               a=$(dd bs=1 count=24 2>/dev/null | tr -d '\\007'); stty sane; echo \"bg=${a#*:}\"\r";
+
+    window.type_in(id, ask);
+    window.until_line(id, "bg=ffff/ffff/ffff");
+
+    window.client.send(Request::Theme { dark: true });
+    window.type_in(id, ask);
+    window.until_line(id, "bg=2626/2626/2424");
+}
+
+#[test]
 fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
     let home = Home::new("[]");
     let mut window = home.window();
@@ -5037,6 +5226,42 @@ fn an_agent_that_cannot_list_gives_only_what_ahi_stored() {
 
     let listed: Vec<_> = listed.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(listed, [acp.as_str()]);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_read_is_told_of_and_the_session_stays_open() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let closed = window.open_session(&home);
+    turn_of(&mut window, closed, "session");
+    let past = window.session(closed).conversation.latest_reply().unwrap();
+    window.close(closed);
+    home.stop();
+    let sessions = home.directory().join("sessions");
+    let session = std::fs::read_dir(sessions).unwrap().next().unwrap();
+    // A directory in its place fails to read.
+    let transcript = session.unwrap().path().join("transcript.jsonl");
+    std::fs::remove_file(&transcript).unwrap();
+    std::fs::create_dir(&transcript).unwrap();
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: past,
+    });
+
+    let problem = loop {
+        if let Change::Problem(problem) = window.next() {
+            break problem;
+        }
+    };
+    assert!(problem.contains("transcript.jsonl"), "{problem}");
+    window.settled(&home);
+    assert_eq!(
+        window.sessions().map(|s| s.id).collect::<Vec<_>>(),
+        [current]
+    );
 }
 
 /// Chooses `conversation` in place of the Session, and returns what the window is then to show.
@@ -5764,12 +5989,12 @@ const COMMANDS: &str = r#"[{"load_session": [{"said": "Earlier"}, {"reply": "Yes
     {"when": ["model", ["model"]]},
     {"when": ["session", ["session"]]}]"#;
 
-/// A HOME with the Agents that `claude` and `codex` open, programs of those names that say how
-/// they were run, and on Unix shell files that put those first on `PATH`.
+/// A HOME with the Agents that `claude`, `codex` and `kiro-cli` open, programs of those names that
+/// say how they were run, and on Unix shell files that put those first on `PATH`.
 fn home_with_commands(scenario: &str) -> Home {
     let home = Home::new(scenario);
     let agent = fake(&home.directory(), scenario);
-    let config: String = ["Claude Code", "Codex"]
+    let config: String = ["Claude Code", "Codex", "Kiro"]
         .map(|name| {
             format!(
                 "[[agents]]\nname = {name:?}\ncommand = {:?}\nargs = {:?}\n",
@@ -5780,7 +6005,7 @@ fn home_with_commands(scenario: &str) -> Home {
     std::fs::write(home.directory().join("config.toml"), config).unwrap();
     let own = home.0.path().join("own");
     std::fs::create_dir(&own).unwrap();
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "kiro-cli"] {
         write_own(&own, name);
     }
     let rc = "PS1='$ '\nexport PATH=\"$HOME/own:$PATH\"\n";
@@ -5961,6 +6186,9 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
         ("codex model", "Codex", "a"),
         ("codex -m b model", "Codex", "b"),
         ("codex --model=b model", "Codex", "b"),
+        ("kiro-cli chat model", "Kiro", "a"),
+        ("kiro-cli chat --model b model", "Kiro", "b"),
+        ("kiro-cli chat model --model=b", "Kiro", "b"),
     ] {
         let (_, session) = typed(&mut window, &home, command);
         assert_eq!(answered(&mut window, session, "model"), model, "{command}");
@@ -5969,9 +6197,17 @@ fn the_prompt_and_the_model_of_a_command_are_those_of_its_session() {
     }
 
     // With nothing, it waits for its first prompt.
-    let (_, session) = typed(&mut window, &home, "claude");
-    assert_eq!(window.items(session), []);
-    assert!(!window.session(session).picks);
+    for command in ["claude", "kiro-cli", "kiro-cli chat"] {
+        let (_, session) = typed(&mut window, &home, command);
+        assert_eq!(window.items(session), [], "{command}");
+        assert!(!window.session(session).picks, "{command}");
+        window.close(session);
+    }
+
+    // After `chat`, the name of a command of Kiro is a prompt.
+    let (_, session) = typed(&mut window, &home, "kiro-cli chat update");
+    window.until(session, |s| !s.conversation.items().is_empty() && done(s));
+    assert_eq!(window.items(session)[0], user("update"));
 }
 
 #[test]
@@ -6031,6 +6267,36 @@ fn a_command_resumes_the_conversation_that_it_names_or_continues_the_last_one() 
 }
 
 #[test]
+fn kiro_cli_resumes_the_conversation_that_it_names_or_continues_the_last_one() {
+    let home = home_with_commands(COMMANDS);
+    let mut window = home.window_running("/bin/sh");
+    let (_, session) = typed(&mut window, &home, "kiro-cli chat session");
+    let acp = answered(&mut window, session, "session");
+    window.close(session);
+
+    for command in [
+        "kiro-cli -r".into(),
+        "kiro-cli --resume".into(),
+        "kiro-cli chat -r".into(),
+        format!("kiro-cli --resume-id {acp}"),
+        format!("kiro-cli chat --resume-id={acp}"),
+    ] {
+        let (_, session) = typed(&mut window, &home, &command);
+        assert_eq!(window.items(session)[0], user("session"), "{command}");
+        assert_eq!(window.session(session).agent, "Kiro", "{command}");
+        window.close(session);
+    }
+
+    let (_, session) = typed(
+        &mut window,
+        &home,
+        "kiro-cli chat --resume-id outside-1 session",
+    );
+    window.until(session, |s| s.conversation.items().len() == 4 && done(s));
+    assert_eq!(window.items(session)[0], user("Earlier"));
+}
+
+#[test]
 fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     let home = home_with_commands(COMMANDS);
     let mut window = home.window_running("/bin/sh");
@@ -6038,7 +6304,14 @@ fn a_command_that_resumes_no_named_conversation_has_the_user_pick_one() {
     answered(&mut window, session, "session");
     window.close(session);
 
-    for command in ["claude --resume", "claude -r", "codex resume"] {
+    for command in [
+        "claude --resume",
+        "claude -r",
+        "codex resume",
+        "kiro-cli --resume-picker",
+        "kiro-cli --list",
+        "kiro-cli chat --resume-picker",
+    ] {
         let (_, session) = typed(&mut window, &home, command);
         assert!(window.session(session).picks, "{command}");
         assert_eq!(window.items(session), []);
@@ -6130,6 +6403,33 @@ fn a_command_that_a_session_cannot_stand_for_runs_the_program_of_the_user() {
             ("claude --model", "own claude [--model]"),
             ("codex exec hi", "own codex [exec] [hi]"),
             ("codex resume --all", "own codex [resume] [--all]"),
+            ("kiro-cli whoami", "own kiro-cli [whoami]"),
+            ("kiro-cli --version", "own kiro-cli [--version]"),
+            // Without `chat`, a word is no prompt.
+            ("kiro-cli hi", "own kiro-cli [hi]"),
+            ("kiro-cli --model b", "own kiro-cli [--model] [b]"),
+            ("kiro-cli -r chat", "own kiro-cli [-r] [chat]"),
+            ("kiro-cli chat one two", "own kiro-cli [chat] [one] [two]"),
+            ("kiro-cli chat chat hi", "own kiro-cli [chat] [chat] [hi]"),
+            ("kiro-cli chat --list", "own kiro-cli [chat] [--list]"),
+            (
+                "kiro-cli chat --agent x",
+                "own kiro-cli [chat] [--agent] [x]",
+            ),
+            (
+                "kiro-cli chat --resume=x",
+                "own kiro-cli [chat] [--resume=x]",
+            ),
+            (
+                "kiro-cli chat --resume-id",
+                "own kiro-cli [chat] [--resume-id]",
+            ),
+            (
+                "kiro-cli -r --resume-picker",
+                "own kiro-cli [-r] [--resume-picker]",
+            ),
+            ("kiro-cli chat -a hi", "own kiro-cli [chat] [-a] [hi]"),
+            ("echo x | kiro-cli chat hi", "own kiro-cli [chat] [hi]"),
             ("echo x | claude hi", "own claude [hi]"),
             (
                 in_shell("claude hi | cat", "claude hi | Write-Output"),
@@ -7935,4 +8235,497 @@ fn ahi_wait_ends_when_the_waiting_prompt_is_deleted() {
 
     let over = waited_of(waiting);
     assert_eq!(over, serde_json::json!(["done", "done", "completed", null]));
+}
+
+/// A HOME whose Agent is Kiro, and the file of the agent that ahi writes there.
+fn kiro_home(scenario: &str) -> (Home, PathBuf) {
+    let home = Home::new(&format!(
+        r#"["kiro", "status", {{"load_session": []}}{scenario}]"#
+    ));
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    let file = home.0.path().join(".kiro").join("agents").join("ahi.md");
+    (home, file)
+}
+
+fn error_of(items: &[Item]) -> &str {
+    let failed = items.iter().find_map(|item| match item {
+        Item::Error(why) => Some(why),
+        _ => None,
+    });
+    failed.unwrap_or_else(|| panic!("no failure: {items:?}"))
+}
+
+/// Prompts a Session whose Agent cannot start, and returns what it says.
+fn unstarted(window: &mut Window, id: SessionId, text: &str) -> Vec<Item> {
+    let before = window.items(id).len();
+    window.prompt(id, text);
+    window.until(id, |s| {
+        let items = &s.conversation.items()[before..];
+        items.iter().any(|item| matches!(item, Item::Error(_)))
+    });
+    window.items(id)[before..].to_vec()
+}
+
+#[test]
+fn kiro_runs_the_agent_of_ahi_and_gets_no_mcp_server() {
+    let (home, file) =
+        kiro_home(r#", {"when": ["meta", ["meta"]]}, {"when": ["mcp", ["mcp_servers"]]}"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let meta = replied(&turn(&mut window, id, "meta")).to_owned();
+    let servers = replied(&turn(&mut window, id, "mcp")).to_owned();
+
+    assert!(meta.contains(r#""modeId":"ahi""#), "{meta}");
+    assert_eq!(servers, "[]");
+    let agent = std::fs::read_to_string(file).unwrap();
+    for part in [
+        "name: ahi\n",
+        r#"tools: ["read", "write", "shell", "web", "@mcp"]"#,
+        // What the MCP server would have said.
+        "a ```mermaid block",
+        "ahi-cli ask",
+    ] {
+        assert!(agent.contains(part), "no {part:?} in {agent}");
+    }
+}
+
+#[test]
+fn the_agent_file_of_the_user_is_left_as_it_is_until_they_move_it() {
+    let (home, file) = kiro_home(r#", "session""#);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "mine").unwrap();
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    let items = unstarted(&mut window, id, "one");
+
+    let why = error_of(&items);
+    assert!(why.contains(file.to_str().unwrap()), "{why}");
+    assert!(
+        !items.iter().any(|item| matches!(item, Item::Guidance(_))),
+        "{items:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+    std::fs::remove_file(&file).unwrap();
+    let items = turn(&mut window, id, "two");
+
+    assert!(replied(&items).starts_with("session-"), "{items:?}");
+}
+
+#[test]
+fn an_agent_file_that_ahi_wrote_is_brought_up_to_date() {
+    let (home, file) = kiro_home(r#", "session""#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    turn(&mut window, id, "one");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let older = format!("{written}older\n");
+    std::fs::write(&file, older).unwrap();
+
+    let second = window.open_session(&home);
+    turn(&mut window, second, "one");
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+}
+
+#[test]
+fn kiro_without_the_agent_of_ahi_gets_no_prompt_and_says_why() {
+    for (scenario, workspace, why) in [
+        (r#", "keeps_mode""#, false, "did not apply the agent `ahi`"),
+        (
+            "",
+            true,
+            "change its `name:` line, or move the file out of `agents`",
+        ),
+    ] {
+        let (home, _) = kiro_home(&format!(r#"{scenario}, "session""#));
+        if workspace {
+            let own = home.0.path().join(".kiro-of-workspace");
+            std::fs::create_dir_all(own.join(".kiro/agents")).unwrap();
+            let theirs = "---\nname: ahi\n---\n";
+            std::fs::write(own.join(".kiro/agents/theirs.md"), theirs).unwrap();
+        }
+        let mut window = home.window();
+        let directory = match workspace {
+            true => home.0.path().join(".kiro-of-workspace"),
+            false => home.0.path().to_owned(),
+        };
+        let space = window.space(&directory);
+        window.client.send(Request::OpenSession {
+            space,
+            agent: "Fake".into(),
+            from: None,
+        });
+        let id = loop {
+            if let Change::SessionOpened { session, .. } = window.next() {
+                break session;
+            }
+        };
+
+        let items = unstarted(&mut window, id, "one");
+
+        let said = error_of(&items);
+        assert!(said.contains(why), "no {why:?}: {said}");
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
+            "{items:?}"
+        );
+    }
+}
+
+#[test]
+fn another_agent_of_the_user_named_ahi_gets_no_prompt_until_it_is_named_otherwise() {
+    // Kiro runs the later of two files that say `name: ahi`, whatever the files are called.
+    for other in ["mine.md", "zz-mine.md"] {
+        let (home, file) = kiro_home(r#", "session""#);
+        let theirs = file.with_file_name(other);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "---\nname: ahi\ndescription: my own\n---\n").unwrap();
+        let mut window = home.window();
+        let id = window.open_session(&home);
+
+        let items = unstarted(&mut window, id, "one");
+
+        let why = error_of(&items);
+        assert!(
+            why.contains("change its `name:` line, or move the file out of `agents`"),
+            "{why}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
+            "{items:?}"
+        );
+
+        std::fs::write(&theirs, "---\nname: mine\ndescription: my own\n---\n").unwrap();
+        let items = turn(&mut window, id, "two");
+
+        assert!(replied(&items).starts_with("session-"), "{items:?}");
+    }
+}
+
+#[test]
+fn a_kiro_conversation_made_outside_ahi_is_switched_to_the_agent_of_ahi() {
+    let (home, _) =
+        kiro_home(r#", {"listed": [["outside", "Earlier", "2000-01-01T00:00:00Z"]]}, "session""#);
+    let mut window = home.window();
+    let current = window.open_session(&home);
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: "outside".into(),
+    });
+    let id = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+
+    let items = turn(&mut window, id, "one");
+
+    assert_eq!(replied(&items), "outside");
+}
+
+#[test]
+fn a_child_of_kiro_has_the_model_and_effort_it_is_started_with() {
+    // Also when Kiro tells of its models only after it has the session.
+    for later in ["", r#", "models_later""#] {
+        let (home, _) = kiro_home(&format!(
+            r#"{later},
+            {{"when": ["go", [
+                {{"ahi": ["start", "settings", "--model", "b", "--effort", "High"]}},
+                {{"ahi": ["wait"]}}
+            ]]}},
+            {{"when": ["settings", ["model_settings"]]}}"#
+        ));
+        let mut window = home.window();
+        let parent = window.open_session(&home);
+
+        let items = turn(&mut window, parent, "go");
+
+        let said = replied(&items);
+        assert!(said.contains("b/High/32K"), "{said}");
+    }
+}
+
+#[test]
+fn ahi_start_with_a_role_is_refused_by_kiro_which_has_none() {
+    let (home, _) =
+        kiro_home(r#", {"when": ["go", [{"ahi": ["start", "task", "--role", "reviewer"]}]]}"#);
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+
+    let items = turn(&mut window, parent, "go");
+
+    let said = replied(&items);
+    assert!(
+        said.contains("This Agent offers no Role to choose."),
+        "{said}"
+    );
+    assert_eq!(window.sessions().count(), 1);
+}
+
+#[test]
+fn the_command_of_the_agent_of_ahi_is_not_offered() {
+    let (home, _) = kiro_home(r#", {"commands": [["compact", "Compact"]]}"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "one");
+    window.until(id, |s| !s.conversation.commands().is_empty());
+
+    let commands = &window.session(id).conversation.commands();
+    let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["compact"]);
+}
+
+/// Usage as Kiro 3.14.0 tells of it.
+fn kiro_context(percent: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "context_usage", "usagePercentage": {percent},
+            "contextUsage": {{"usagePercentage": {percent}}}}}}}"#
+    )
+}
+
+fn kiro_credits(usage: f64) -> String {
+    format!(
+        r#"{{"info": {{"kind": "session_usage",
+            "credits": [{{"usage": {usage}, "unit": "credit", "unitPlural": "credits"}}]}}}}"#
+    )
+}
+
+fn kiro_account(used: f64) -> String {
+    format!(
+        r#"{{"success": true, "message": "Plan: KIRO FREE | 1 usage breakdowns",
+            "data": {{"planName": "KIRO FREE", "billingCycleReset": "2027-02-01",
+            "usageBreakdowns": [{{"resourceType": "CREDIT", "displayName": "Credits",
+            "used": {used}, "limit": 50, "percentage": 1, "hasLimit": true}}]}}}}"#
+    )
+}
+
+fn credits_meter(session: &Session) -> (&str, Option<f64>, Option<&str>) {
+    let [meter] = &session.conversation.quota[..] else {
+        panic!("{:?}", session.conversation.quota);
+    };
+    (&meter.name, meter.percent, meter.reset.as_deref())
+}
+
+#[test]
+fn kiro_tells_context_and_session_credit_apart_and_both_stay() {
+    let turn_of_kiro = [
+        kiro_context(0.4768),
+        kiro_credits(0.03483676865671642),
+        r#"{"info": {"kind": "turn_completion", "status": "success"}}"#.into(),
+        kiro_context(0.48),
+        r#"{"when": ["more", [
+            {"info": {"kind": "session_usage", "credits": [
+                {"usage": 1.25, "unit": "credit", "unitPlural": "credits"}]}}]]}"#
+            .into(),
+        r#"{"when": ["less", [
+            {"info": {"kind": "context_usage"}},
+            {"info": {"kind": "session_usage"}},
+            {"info": {"kind": "something_new"}}]]}"#
+            .into(),
+    ];
+    let home = Home::new(&format!(r#"["kiro", {}]"#, turn_of_kiro.join(",")));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+    assert_eq!(window.session(id).conversation.context, Some(0.48));
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("0.03 credits")
+    );
+
+    // The total of the session, which takes the place of the one before it.
+    turn(&mut window, id, "more");
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("1.25 credits")
+    );
+
+    // What lacks its value changes nothing.
+    turn(&mut window, id, "less");
+    assert_eq!(window.session(id).conversation.context, Some(0.48));
+    assert!(window.session(id).conversation.cost.is_some());
+}
+
+#[test]
+fn a_small_credit_of_kiro_does_not_read_as_none() {
+    let home = Home::new(&format!(r#"["kiro", {}]"#, kiro_credits(0.0004)));
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("<0.01 credits")
+    );
+    assert_eq!(window.session(id).conversation.context, None);
+}
+
+#[test]
+fn a_loaded_session_of_kiro_has_the_usage_it_replays() {
+    let history = [kiro_context(0.5946), kiro_credits(0.02961137247097844)].join(",");
+    let home = Home::new(&format!(
+        r#"["kiro", {{"listed": [["outside", "Earlier", "2000-01-01T00:00:00Z"]]}},
+            {{"load_session": [{history}]}}]"#
+    ));
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: "outside".into(),
+    });
+    let id = loop {
+        if let Change::SessionOpened { session, .. } = window.next() {
+            break session;
+        }
+    };
+    window.until(id, |s| {
+        s.conversation.cost.is_some() && s.conversation.context.is_some()
+    });
+
+    assert_eq!(window.session(id).conversation.context, Some(0.5946));
+    assert_eq!(
+        window.session(id).conversation.cost.as_deref(),
+        Some("0.03 credits")
+    );
+}
+
+#[test]
+fn the_account_of_kiro_is_asked_once_ready_and_after_each_turn() {
+    let answers = [kiro_account(0.69), kiro_account(20.)].join(",");
+    let scenario = format!(r#"["kiro", {{"account_usage": [{answers}]}}]"#);
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    window.until(id, |s| !s.conversation.quota.is_empty());
+    assert_eq!(
+        credits_meter(window.session(id)),
+        ("Credits", Some(1.38), Some("2027-02-01T00:00:00Z"))
+    );
+
+    turn(&mut window, id, "hi");
+    window.until(id, |s| s.conversation.quota[0].percent == Some(40.));
+}
+
+#[test]
+fn a_usage_of_the_account_that_kiro_cannot_tell_changes_nothing() {
+    let unknown = [
+        "null".into(),
+        r#"{"success": false, "message": "no"}"#.into(),
+        r#"{"success": true}"#.into(),
+        r#"{"success": true, "data": {"usageBreakdowns": [
+            {"displayName": "Credits", "hasLimit": false, "used": 3}, {"hasLimit": true}]}}"#
+            .to_owned(),
+    ];
+    let answers = [kiro_account(10.), unknown.join(","), kiro_account(30.)];
+    let scenario = format!(
+        r#"["kiro", {{"account_usage": [{}]}}, {{"reply": "ok"}}]"#,
+        answers.join(",")
+    );
+    let home = Home::new(&scenario);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.until(id, |s| !s.conversation.quota.is_empty());
+
+    for _ in 0..4 {
+        turn(&mut window, id, "hi");
+        assert_eq!(credits_meter(window.session(id)).1, Some(20.));
+    }
+    turn(&mut window, id, "hi");
+    window.until(id, |s| {
+        s.conversation
+            .quota
+            .first()
+            .is_some_and(|meter| meter.percent == Some(60.))
+    });
+}
+
+#[test]
+fn a_session_of_kiro_goes_on_when_it_cannot_tell_its_account() {
+    let home = Home::new(r#"["kiro", {"reply": "ok"}]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+
+    turn(&mut window, id, "hi");
+    turn(&mut window, id, "again");
+
+    assert!(window.session(id).conversation.quota.is_empty());
+    assert_eq!(window.status(id), Status::Done);
+}
+
+/// A sandbox of an Agent refuses the socket as the system does a file without the permission.
+#[test]
+#[cfg(unix)] // Windows has no mode to take the permission away with.
+fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server() {
+    let home = Home::new(START);
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    // One that nothing listens on will do, as the permission is checked first.
+    let socket = home.directory().join("server.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    for args in [&["ask"][..], &["start", "task"], &["wait"]] {
+        let mut command = home.command(args);
+        command
+            .env("AHI_SESSION", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let question = r#"{"questions": [{"prompt": "?", "kind": "text"}]}"#;
+        let mut stdin = child.stdin.take().unwrap();
+        // Only `ask` reads it.
+        let _ = stdin.write_all(question.as_bytes());
+        drop(stdin);
+        let output = over(child);
+
+        assert!(!output.status.success(), "{args:?}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            said.contains("sandbox of this Agent blocks the Server of ahi"),
+            "{args:?}: {said}"
+        );
+    }
+    // So that dropping `home` does not wait on it.
+    std::fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn a_server_that_starts_removes_the_records_of_long_closed_sessions() {
+    let home = Home::new("[]");
+    let [old, recent] = [("old", 8), ("recent", 6)].map(|(key, days)| {
+        let session = home.directory().join("sessions").join(key);
+        std::fs::create_dir_all(&session).unwrap();
+        let record = serde_json::json!({
+            "space": 1, "directory": home.0.path(), "agent": "Fake", "acp": null,
+            "title": "hi", "status": "Done", "open": false, "created": 1, "changed": 1
+        });
+        let file = session.join("session.json");
+        std::fs::write(&file, record.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        let age = Duration::from_secs(days * 24 * 60 * 60);
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        session
+    });
+
+    // It has loaded and removed before it answers a window.
+    let _window = home.window();
+
+    assert!(!old.exists());
+    assert!(recent.is_dir());
 }

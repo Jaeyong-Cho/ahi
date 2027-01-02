@@ -65,8 +65,8 @@ pub enum Request {
         /// As of [`Request::OpenSession`].
         from: Option<Tab>,
     },
-    /// `claude` or `codex`, typed in the Terminal that the Server named `terminal` to it: a
-    /// Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
+    /// `claude`, `codex` or `kiro-cli`, typed in the Terminal that the Server named `terminal` to
+    /// it: a Session takes the tab of that. Answered with [`Message::Ended`] once the Session is
     /// closed, which is also what the client going away does to it, with [`Message::Declined`]
     /// when the program of the user is to run instead, or with why neither.
     Run {
@@ -158,6 +158,11 @@ pub enum Request {
     /// Session stays open while it has the focus of a window.
     Showing {
         session: Option<SessionId>,
+    },
+    /// Whether the window is dark, for the shells that ask for the colors of their Terminal. The
+    /// window that told last wins.
+    Theme {
+        dark: bool,
     },
     /// The past conversations of the Agent of the Session in its directory, which `/resume`
     /// offers. Answered with [`Message::Conversations`].
@@ -308,6 +313,11 @@ pub enum Message {
     Event {
         session: SessionId,
         event: Event,
+    },
+    /// A turn of the Session completed or failed, and no other follows it by itself.
+    TurnOver {
+        session: SessionId,
+        failed: bool,
     },
     /// The Queued Prompts of the Session are now these.
     Queue {

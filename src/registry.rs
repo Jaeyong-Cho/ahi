@@ -1,9 +1,10 @@
 //! The Spaces and the Sessions in each of them. Independent of GPUI.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ use crate::screen::{Screen, ScreenUpdate};
 use crate::store::{
     AcpSession, AgentDefaults, ModelDefaults, Record, SavedTab, SpaceEntry, SpaceLayout, Store,
 };
+
+/// How long the record of a closed Session is kept.
+const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Tells a Session apart from every other one of a [`Registry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,11 +69,23 @@ pub enum Tab {
     Session(SessionId),
 }
 
+/// What stands in memory for the items of a Session that only the Store has.
+struct Released {
+    /// The title of the Session.
+    title: Option<String>,
+    /// Whether there are any.
+    any: bool,
+}
+
 pub struct Session {
     pub id: SessionId,
     /// The name of the Agent in `config.toml`.
     pub agent: String,
+    /// Without its items while they are `released`.
     pub conversation: Conversation,
+    /// Set for a closed Session from its last save until [`Registry::recall`]. Saving it then
+    /// leaves the transcript alone.
+    released: Option<Released>,
     pub queue: Queue,
     /// Where its Agent works, which need not be the directory of its Space.
     pub directory: PathBuf,
@@ -124,6 +140,7 @@ impl Session {
             id,
             agent,
             conversation: Conversation::default(),
+            released: None,
             queue: Queue::default(),
             directory,
             parent: None,
@@ -169,7 +186,24 @@ impl Session {
 
     /// Whether it holds anything to store, or has a record that is to follow it.
     fn worth_saving(&self) -> bool {
-        self.recorded || !self.conversation.items().is_empty() || !self.queue.prompts.is_empty()
+        self.recorded || self.has_items() || !self.queue.prompts.is_empty()
+    }
+
+    /// Whether anything is in its conversation, in memory or only in the Store.
+    fn has_items(&self) -> bool {
+        match &self.released {
+            Some(released) => released.any,
+            None => !self.conversation.items().is_empty(),
+        }
+    }
+
+    /// Leaves its items to the Store, which has them all.
+    fn release(&mut self) {
+        self.released = Some(Released {
+            title: self.title().map(str::to_owned),
+            any: self.has_items(),
+        });
+        self.conversation.release();
     }
 
     /// Whether it has no Agent running and one can be started to go on with it: to load its
@@ -225,6 +259,9 @@ impl Session {
     /// either.
     pub fn title(&self) -> Option<&str> {
         self.name.as_deref().or_else(|| {
+            if let Some(released) = &self.released {
+                return released.title.as_deref();
+            }
             self.conversation
                 .items()
                 .iter()
@@ -283,6 +320,11 @@ pub enum Change {
     Resumed(SessionId),
     /// The Session came to need the user.
     NeedsYou(SessionId),
+    /// See [`Message::TurnOver`].
+    TurnOver {
+        session: SessionId,
+        failed: bool,
+    },
     Problem(String),
     /// A prompt for the input of this window: one that the Server did not take, or a Queued Prompt
     /// to edit.
@@ -462,6 +504,8 @@ pub struct Registry {
     spaces_unsaved: bool,
     /// The tabs as the Store last took them.
     saved_layout: Vec<SpaceLayout>,
+    /// What could not be read of the items taken from the Store since the last save, which tells.
+    damaged: Vec<String>,
     /// Of a mirror: see [`Registry::refused`].
     refused: Option<String>,
 }
@@ -501,11 +545,16 @@ impl Registry {
             // Also that of a Server that was killed in a turn: nothing goes out by itself.
             let mut queue = record.queue;
             queue.hold();
+            let released = session.items.is_none().then(|| Released {
+                title: record.title,
+                any: store.has_items(&session.key),
+            });
             registry.spaces[space].sessions.push(Session {
                 queue,
                 recorded: true,
+                released,
                 conversation: {
-                    let mut c = Conversation::restored(session.items);
+                    let mut c = Conversation::restored(session.items.unwrap_or_default());
                     c.tokens = record.tokens;
                     c.takes_images = record.takes_images;
                     c.set_unseen(record.status == Status::Done);
@@ -733,6 +782,7 @@ impl Registry {
                     Change::Nothing
                 }
             }
+            Message::TurnOver { session, failed } => Change::TurnOver { session, failed },
             Message::Queue { session, queue } => {
                 if let Some(session) = self.session_mut(session) {
                     session.queue = queue;
@@ -814,9 +864,9 @@ impl Registry {
     }
 
     /// Writes what changed since the last save, and returns what went wrong. A Session that holds
-    /// nothing is not written.
+    /// nothing is not written. A closed one that is written keeps its items in the Store alone.
     pub fn save(&mut self) -> Vec<String> {
-        let mut problems = Vec::new();
+        let mut problems = std::mem::take(&mut self.damaged);
         let Some(store) = &self.store else {
             return problems;
         };
@@ -857,10 +907,19 @@ impl Registry {
                     created: session.created,
                     changed: session.changed,
                 };
-                match store.save_session(&session.key, &record, session.conversation.items()) {
+                let saved = if session.released.is_some() {
+                    store.save_record(&session.key, &record)
+                } else {
+                    let (items, saved) = session.conversation.to_save();
+                    store.save_session(&session.key, &record, items, saved)
+                };
+                match saved {
                     Ok(()) => {
                         session.unsaved = false;
                         session.recorded = true;
+                        if !session.open && session.released.is_none() {
+                            session.release();
+                        }
                     }
                     Err(error) => problems.push(error.to_string()),
                 }
@@ -872,6 +931,62 @@ impl Registry {
             match store.save_layout(&layout) {
                 Ok(()) => self.saved_layout = layout,
                 Err(error) => problems.push(error.to_string()),
+            }
+        }
+        problems
+    }
+
+    /// Removes, with its records, every tree of a Session and all below it in which each was
+    /// closed and last saved more than [`KEPT`] before `now`, and returns what went wrong. The
+    /// conversation that the Agent keeps is not touched.
+    pub fn remove_long_closed(&mut self, now: SystemTime) -> Vec<String> {
+        let mut problems = Vec::new();
+        let Some(store) = &self.store else {
+            return problems;
+        };
+        // Not by `changed`, which closing leaves as it was.
+        let long_closed = |session: &Session| {
+            let saved = store.saved_at(&session.key).ok();
+            let age = saved.and_then(|saved| now.duration_since(saved).ok());
+            !session.open && !session.unsaved && age.is_some_and(|age| age > KEPT)
+        };
+        // How many Parents the Session is under, and the topmost of them.
+        let above = |id| {
+            let held = self
+                .ancestors(id)
+                .take_while(|&id| self.session(id).is_some());
+            held.fold((0, id), |(depth, _), parent| (depth + 1, parent))
+        };
+        let mut kept: HashSet<SessionId> = self
+            .sessions()
+            .filter(|session| !long_closed(session))
+            .map(|session| above(session.id).1)
+            .collect();
+        let mut old: Vec<(usize, SessionId, SessionId, String)> = self
+            .sessions()
+            .map(|session| {
+                let (depth, top) = above(session.id);
+                (depth, top, session.id, session.key.clone())
+            })
+            .filter(|(_, top, ..)| !kept.contains(top))
+            .collect();
+        // Children before their Parent.
+        old.sort_by_key(|&(depth, ..)| Reverse(depth));
+        for (_, top, id, key) in old {
+            // One that stays keeps what is above it.
+            if kept.contains(&top) {
+                continue;
+            }
+            match store.remove_session(&key) {
+                Ok(()) => {
+                    for space in &mut self.spaces {
+                        space.sessions.retain(|session| session.id != id);
+                    }
+                }
+                Err(error) => {
+                    problems.push(error.to_string());
+                    kept.insert(top);
+                }
             }
         }
         problems
@@ -901,6 +1016,7 @@ impl Registry {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         self.store.is_some()
             && (self.spaces_unsaved
+                || !self.damaged.is_empty()
                 || sessions.any(|s| s.unsaved && s.worth_saving())
                 || self.layout() != self.saved_layout)
     }
@@ -1197,12 +1313,49 @@ impl Registry {
         self.spaces[to].sessions.last_mut()
     }
 
-    /// Marks a closed Child open again, where it was. Its Agent has yet to be started.
-    pub(crate) fn reopen_child(&mut self, id: SessionId) {
+    /// Takes the items of a closed Session back from the Store, for it to be opened again. Fails,
+    /// and leaves them there, when they cannot be read.
+    pub fn recall(&mut self, id: SessionId) -> Result<(), String> {
+        let released = self.session(id).filter(|s| s.released.is_some());
+        if let Some((session, store)) = released.zip(self.store.as_ref()) {
+            let mut damaged = Vec::new();
+            let items = store.read_items(&session.key, &mut damaged)?;
+            self.damaged.append(&mut damaged);
+            let session = self.session_mut(id).expect("found above");
+            session.conversation.restore(items);
+            session.released = None;
+        }
+        Ok(())
+    }
+
+    /// As [`Conversation::latest_reply`] of `session`, whose items stay where they are. Adds to
+    /// `problems` what of them could not be read.
+    pub(crate) fn latest_reply(
+        &self,
+        session: &Session,
+        problems: &mut Vec<String>,
+    ) -> Option<String> {
+        let Some(store) = self.store.as_ref().filter(|_| session.released.is_some()) else {
+            return session.conversation.latest_reply();
+        };
+        match store.read_items(&session.key, problems) {
+            Ok(items) => Conversation::restored(items).latest_reply(),
+            Err(why) => {
+                problems.push(why);
+                None
+            }
+        }
+    }
+
+    /// Marks a closed Child open again, where it was. Its Agent has yet to be started. Fails as
+    /// [`Registry::recall`].
+    pub(crate) fn reopen_child(&mut self, id: SessionId) -> Result<(), String> {
+        self.recall(id)?;
         if let Some(session) = self.session_mut(id) {
             session.open = true;
             session.unsaved = true;
         }
+        Ok(())
     }
 
     /// Has a closed Session that is reopened for a command work in `directory`, with `model` if it
@@ -1326,7 +1479,7 @@ impl Registry {
             session.agent == agent
                 && session.directory == directory
                 // One with nothing in it is no conversation to go back to.
-                && !session.conversation.items().is_empty()
+                && session.has_items()
         });
         for session in stored {
             let Some(acp) = &session.acp else {
@@ -1356,7 +1509,7 @@ impl Registry {
 
     /// Opens the Session of `conversation` again, or else a new one for one that ahi does not
     /// have, which [`Registry::resume`] then reads from the Agent. Either is in the Space of
-    /// `space`, in a tab of its own at `place`, and no Child.
+    /// `space`, in a tab of its own at `place`, and no Child. Fails as [`Registry::recall`].
     pub fn reopen(
         &mut self,
         agent: &str,
@@ -1364,9 +1517,10 @@ impl Registry {
         space: SpaceId,
         directory: PathBuf,
         place: u64,
-    ) -> SessionId {
+    ) -> Result<SessionId, String> {
         let known = self.sessions().find(|s| s.is_of(agent, conversation));
         if let Some(id) = known.map(|session| session.id) {
+            self.recall(id)?;
             let session = self.move_to(id, space).expect("found above");
             session.parent = None;
             session.parent_key = None;
@@ -1376,7 +1530,7 @@ impl Registry {
             session.place = place;
             session.changed = now();
             session.unsaved = true;
-            return session.id;
+            return Ok(session.id);
         }
         let (id, now, key) = self.next_session();
         let space = self.index(space).expect("it is there");
@@ -1392,7 +1546,7 @@ impl Registry {
             place,
             ..Session::new(id, agent.to_owned(), directory)
         });
-        id
+        Ok(id)
     }
 
     /// Takes out a Session that holds nothing, and so was never saved, and ends its Agent.
@@ -1586,10 +1740,27 @@ impl Registry {
 
     /// The title and body of the OS notification that the Session needs the user.
     pub fn needs_you_notice(&self, id: SessionId) -> Option<(String, String)> {
+        let (space, title) = self.notice_of(id)?;
+        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
+        Some((space, body))
+    }
+
+    /// The title and body of the OS notification that a turn of the Session is over.
+    pub fn turn_over_notice(&self, id: SessionId, failed: bool) -> Option<(String, String)> {
+        let (space, title) = self.notice_of(id)?;
+        let body = if failed {
+            tr(format!("Failed: {title}"), format!("실패: {title}"))
+        } else {
+            tr(format!("Done: {title}"), format!("완료: {title}"))
+        };
+        Some((space, body))
+    }
+
+    /// The names of the Space and of the Session, which a notification of it tells.
+    fn notice_of(&self, id: SessionId) -> Option<(String, &str)> {
         let space = self.space_of(id)?;
         let title = self.session(id).and_then(Session::title).unwrap_or("");
-        let body = tr(format!("Needs you: {title}"), format!("확인 필요: {title}"));
-        Some((space.name(), body))
+        Some((space.name(), title))
     }
 
     /// Why the Server refused the directory of a new Space, until it adds one that was asked for, or

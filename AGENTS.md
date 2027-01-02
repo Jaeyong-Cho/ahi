@@ -13,6 +13,7 @@
 - `src/prompt.rs` holds what a prompt is, its text and images, and the limits of those images.
   `src/queue.rs` holds the Queued Prompts of a Session and which of them the next turn takes.
 - Only `src/connection.rs` speaks ACP. The UI draws what `Conversation` and `Queue` hold.
+- `src/font_size.rs` holds how big the text is, which the window keeps in its theme alone.
 - `src/panes.rs` says what the main column shows and which part of it has the focus, which the
   window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its
@@ -22,12 +23,15 @@
   reads only the arguments of the window. `cli::program()` alone says where `ahi-cli` is: beside
   the running program. `ahi-cli start` and the others that an Agent runs in its
   shell ask the Server over its socket; the Agent's `AHI_SESSION` names its Session.
-- `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
-  the Server writes for its shells, and which arguments open a Session. On Windows they are
-  `ahi-cli` under those names, and an Agent runs through `ahi-cli job`, which ends what it started.
+- `src/shim.rs` is `claude`, `codex` and `kiro-cli` as typed in a Terminal: the programs of those
+  names that the Server writes for its shells, and which arguments open a Session. On Windows they
+  are `ahi-cli` under those names, and an Agent runs through `ahi-cli job`, which ends what it
+  started.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi-cli mcp`. Its instructions name the
   Blocks that ahi draws and the commands of `src/cli.rs`: keep them in step with those. Codex does
   not read them there, so `src/connection.rs` also sends them as its system prompt.
+- `src/kiro.rs` is what is Kiro's alone: the custom agent that it runs in place of that MCP server,
+  whose system prompt has the same instructions (ADR 0011).
 - `src/store.rs` keeps Spaces and Sessions in the directory of ahi. An `Item` of a new kind is
   stored as soon as it derives serde.
 - `examples/fake_agent.rs` is an Agent that plays a scenario file, for `tests/conversation.rs` and

@@ -5,7 +5,7 @@ visually. It is in early development. You open as many conversations as you like
 directories, each with an Agent of its own, running at once. The sidebar lists the directories that
 have an open conversation or terminal, and below them the open conversations of all of them. A
 conversation stays open until you close it, which ends its Agent and those it started, and keeps its
-record.
+record for 7 days.
 
 ## Terminals
 
@@ -27,14 +27,15 @@ order and with their names, each terminal with a new shell in the directory that
 in, and each conversation in its place, idle until you prompt it. What ran in a shell is not started
 again. Where a directory is gone, a shell starts in your home directory.
 
-Type `claude` or `codex` in a terminal, and a conversation with that Agent takes the place of the
-terminal, working in the directory of the shell. `/exit` or closing it returns to the same shell.
-A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`, `resume` and
-`resume --last` with `codex`. With any other argument, or in a pipe, your own program runs as you
-typed it. The same happens when `config.toml` lists no Agent named `Claude Code` or `Codex`. zsh,
-bash, POSIX `sh` and PowerShell keep finding the two after your shell files or profile change
-`PATH`; in another shell, in
-a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
+Type `claude`, `codex` or `kiro-cli` in a terminal, and a conversation with that Agent takes the
+place of the terminal, working in the directory of the shell. `/exit` or closing it returns to the
+same shell. A prompt, `--model`, `--resume` and `--continue` go with `claude`; a prompt, `-m`,
+`resume` and `resume --last` with `codex`. `kiro-cli` and `kiro-cli chat` take `--resume`,
+`--resume-picker` and `--resume-id`; a prompt and `--model` go only with `kiro-cli chat`. With any
+other argument, or in a pipe, your own program runs as you typed it. The same happens when
+`config.toml` lists no Agent named `Claude Code`, `Codex` or `Kiro`. zsh, bash, POSIX `sh` and
+PowerShell keep finding the three after your shell files or profile change `PATH`; in another shell,
+in a shell started inside a Terminal, or with a prompt hook that puts its own directory first again,
 your own program can win. An alias to the path of a program always runs it.
 
 ## Keys
@@ -55,6 +56,9 @@ give it to the shell or the prompt.
 | | `s` | Lists the Spaces to pick from |
 | | `,` | Renames the tab |
 | | `d` | Closes the window; shells and Agents go on |
+| `=` or `+` | | Makes the text of the window bigger |
+| `-` | | Makes the text smaller |
+| `0` | | Brings the text back to its first size |
 
 In a list, pick with the arrows or `j` and `k` and Enter, or by number. Esc closes it.
 
@@ -73,25 +77,27 @@ In a terminal it goes to the shell.
 
 Closing asks first only when it would stop something: an Agent at work, of the conversation or of one
 that it started, or a program in a shell, also one behind the prompt or stopped. The last tab of a
-Space takes the Space off the list. Closing only a conversation that `claude` or `codex` opened,
-by `/exit` or its close button, returns to its shell; closing its tab ends both.
+Space takes the Space off the list. Closing only a conversation that `claude`, `codex` or `kiro-cli`
+opened, by `/exit` or its close button, returns to its shell; closing its tab ends both.
 
 ## Agent
 
 ahi talks to an Agent over the [Agent Client Protocol](https://agentclientprotocol.com). With nothing
-configured, the menu beside the `+` of a Space offers two:
+configured, the menu beside the `+` of a Space offers three:
 
 - Claude Code, through [`claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp).
   It needs Node.js 22 or later and a signed-in Claude Code.
 - Codex, through [`codex-acp`](https://github.com/agentclientprotocol/codex-acp). It needs Node.js 20
   or later and a signed-in Codex.
+- Kiro, through `kiro-cli acp` with its V3 engine. It needs the [Kiro CLI](https://kiro.dev/docs/getting-started/installation/)
+  and `kiro-cli login`. On macOS and Linux it is also found in `~/.local/bin`.
 
-The first start of each downloads it and takes a while.
+The first start of Claude Code and of Codex downloads the adapter and takes a while.
 
 To run other Agents, list them in `config.toml`, under `~/.ahi` on macOS and Linux and
-`%APPDATA%\ahi` on Windows. The list replaces the two above, and the menu offers those. `icon` is what
-the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when left
-out:
+`%APPDATA%\ahi` on Windows. The list replaces the three above, and the menu offers those. `icon` is
+what the rows of an Agent's conversations show: `"claude"`, `"codex"` or `"bot"`, which it is when
+left out:
 
 ```toml
 [[agents]]
@@ -104,6 +110,13 @@ icon = "bot"
 ahi gives each conversation an MCP server of its own, `ahi-cli mcp`, whose instructions have the Agent
 explain with diagrams, charts and tables. It adds nothing to the files of your project.
 
+Kiro gets no MCP server, as a company can turn MCP off in it. ahi instead writes the custom agent
+`ahi` to `~/.kiro/agents/ahi.md`, with the same instructions, and runs each Kiro conversation with it,
+also one that you began outside ahi. Kiro names an agent by the `name:` line in its file, not by the
+file name. ahi does not change an `ahi.md` that it did not write, and a conversation does not start,
+and says why, when there is such a file or another agent of yours or of the workspace is also named
+`ahi`. `/ahi` is not among the commands, and `--role` does not apply to Kiro.
+
 An Agent that ahi runs can also use these commands in its shell.
 
 - `ahi-cli ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
@@ -112,6 +125,10 @@ An Agent that ahi runs can also use these commands in its shell.
 - `ahi-cli send`: says something to another Session.
 - `ahi-cli wait`: waits for the Sessions it started, and says whether each one's turn failed or was
   cancelled.
+
+A sandbox of Kiro that does not let commands use the network also keeps them from the Server of ahi.
+`ahi-cli` then says so at once. The conversation and what it draws go on. Let the sandbox use the
+network, or turn it off, to have Questions and Child Sessions.
 
 A Session that an Agent started closes by itself once its turn is over, also when it failed or was
 cancelled, and `/resume` opens its conversation again. It stays open while a message waits for it,
@@ -226,6 +243,12 @@ And the width of the sidebar, which you change by dragging the border beside it:
 
 ```toml
 sidebar_width = 240 # pixels, 180 to 480
+```
+
+And the size of the text, which you change with [the keys](#keys):
+
+```toml
+font_size = 16 # pixels, 10 to 28
 ```
 
 ## Build from source

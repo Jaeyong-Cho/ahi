@@ -23,29 +23,31 @@ use crate::screen::{
 
 /// What is typed into it and what the emulator answers with, in the order to write them.
 #[derive(Clone)]
-struct Input(Sender<String>);
+struct Input {
+    typed: Sender<String>,
+    /// Whether the window is dark.
+    dark: Arc<AtomicBool>,
+}
 
 impl EventListener for Input {
     /// The emulator answers what the program asked of the terminal.
     fn send_event(&self, event: Event) {
         let answer = match event {
             Event::PtyWrite(text) => text,
-            // The window is light: black on white.
+            // Black on white in a light window, and the colors of the theme in a dark one.
             Event::ColorRequest(index, format) => {
-                let shade = if index == ansi::NamedColor::Background as usize {
-                    255
-                } else {
-                    0
+                let background = index == ansi::NamedColor::Background as usize;
+                let [r, g, b] = match (self.dark.load(Ordering::Relaxed), background) {
+                    (false, true) => [255; 3],
+                    (false, false) => [0; 3],
+                    (true, true) => [0x26, 0x26, 0x24],
+                    (true, false) => [0xc3, 0xc0, 0xb8],
                 };
-                format(Rgb {
-                    r: shade,
-                    g: shade,
-                    b: shade,
-                })
+                format(Rgb { r, g, b })
             }
             _ => return,
         };
-        let _ = self.0.try_send(answer);
+        let _ = self.typed.try_send(answer);
     }
 }
 
@@ -106,6 +108,7 @@ impl Shell {
         directory: &Path,
         ahi: &Path,
         terminal: &str,
+        dark: Arc<AtomicBool>,
         printed: impl Fn() + Send + 'static,
         exited: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
@@ -144,7 +147,7 @@ impl Shell {
 
         // Written on a thread of its own: a program that does not read would hold the Server up.
         let (input, typed) = channel::unbounded::<String>();
-        let input = Input(input);
+        let input = Input { typed: input, dark };
         thread::spawn(move || {
             while let Ok(text) = typed.recv_blocking() {
                 if writer.write_all(text.as_bytes()).is_err() {
@@ -221,8 +224,8 @@ impl Shell {
     }
 
     /// Whether a program of the user runs in it: in front of the shell, behind it or stopped.
-    /// With `command`, the one in front is the `claude` or `codex` that waits for its Session,
-    /// which is none.
+    /// With `command`, the one in front is the `claude`, `codex` or `kiro-cli` that waits for its
+    /// Session, which is none.
     pub fn running(&self, command: bool) -> bool {
         #[cfg(unix)]
         if let Some(shell) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
@@ -248,7 +251,7 @@ impl Shell {
     }
 
     pub fn write(&self, text: String) {
-        let _ = self.input.0.try_send(text);
+        let _ = self.input.typed.try_send(text);
     }
 
     /// Whether that changed its size.

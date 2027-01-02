@@ -1,6 +1,6 @@
-//! `claude` and `codex` as a Terminal of ahi has them: a program of each name, ahead of that of the
-//! user on `PATH`, that has the Server open a Session in place of the Terminal. Independent of
-//! GPUI.
+//! `claude`, `codex` and `kiro-cli` as a Terminal of ahi has them: a program of each name, ahead
+//! of that of the user on `PATH`, that has the Server open a Session in place of the Terminal.
+//! Independent of GPUI.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _};
@@ -19,16 +19,18 @@ use crate::socket::UnixStream;
 pub enum Program {
     Claude,
     Codex,
+    Kiro,
 }
 
 impl Program {
-    const ALL: [Program; 2] = [Program::Claude, Program::Codex];
+    const ALL: [Program; 3] = [Program::Claude, Program::Codex, Program::Kiro];
 
     /// As the user types it.
     fn name(self) -> &'static str {
         match self {
             Program::Claude => "claude",
             Program::Codex => "codex",
+            Program::Kiro => "kiro-cli",
         }
     }
 
@@ -37,6 +39,7 @@ impl Program {
         match self {
             Program::Claude => "Claude Code",
             Program::Codex => "Codex",
+            Program::Kiro => "Kiro",
         }
     }
 
@@ -53,6 +56,8 @@ impl Program {
                  exec-server features fork help login logout mcp mcp-server plugin \
                  remote-control review sandbox unarchive update"
             }
+            // None to tell from a prompt, which `kiro-cli` takes only after `chat`.
+            Program::Kiro => "",
         }
     }
 }
@@ -86,13 +91,16 @@ fn parse(program: Program, args: &[OsString]) -> Option<Start> {
     let mut args = args?.into_iter().peekable();
     let mut start = Start::default();
     let mut resuming = false;
+    let chat = matches!(program, Program::Kiro) && args.next_if_eq(&"chat").is_some();
     while let Some(arg) = args.next() {
         let (option, mut value) = match arg.split_once('=') {
             Some((option, value)) if option.starts_with("--") => (option, Some(value)),
             _ => (arg, None),
         };
         let past = match (program, option) {
-            (Program::Claude, "--model") | (Program::Codex, "--model" | "-m") => {
+            // Only `kiro-cli chat` takes a model.
+            (Program::Kiro, "--model") if !chat => return None,
+            (Program::Claude | Program::Kiro, "--model") | (Program::Codex, "--model" | "-m") => {
                 let model = value.or_else(|| args.next())?;
                 if model.starts_with('-') || start.model.replace(model.to_owned()).is_some() {
                     return None;
@@ -105,7 +113,19 @@ fn parse(program: Program, args: &[OsString]) -> Option<Start> {
             }
             (Program::Claude, "-c" | "--continue") if value.is_none() => Past::Continue,
             (Program::Codex, "--last") if resuming && value.is_none() => Past::Continue,
+            (Program::Kiro, "-r" | "--resume") if value.is_none() => Past::Continue,
+            (Program::Kiro, "--resume-picker") if value.is_none() => Past::Pick,
+            // Its other name, which `chat` does not take.
+            (Program::Kiro, "--list") if !chat && value.is_none() => Past::Pick,
+            (Program::Kiro, "--resume-id") => {
+                let id = value.or_else(|| args.next())?;
+                if id.starts_with('-') {
+                    return None;
+                }
+                Past::Resume(id.to_owned())
+            }
             _ if arg.starts_with('-') || arg.trim().is_empty() => return None,
+            (Program::Kiro, _) if !chat => return None,
             (Program::Codex, "resume") if !resuming && start.prompt.is_none() => {
                 resuming = true;
                 continue;

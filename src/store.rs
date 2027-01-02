@@ -5,15 +5,17 @@
 //! - `agent-model-defaults.json`: the confirmed settings for new Sessions, by Agent name.
 //! - `sessions/<key>/session.json`: the [`Record`] of a Session, one file each, so that together
 //!   they are the index and a damaged one costs only its Session.
-//! - `sessions/<key>/transcript.jsonl`: its items, one on a line.
+//! - `sessions/<key>/transcript.jsonl`: its items, one on a line. A later line may say what an item
+//!   before it became, as a [`Changed`].
 //! - `sessions/<key>/images/<file>`: the images of its prompts, which its items and queue name.
 //!
 //! A file is written beside itself and then renamed over itself, so that it is whole whenever the
-//! app dies.
+//! app dies. A transcript also has lines added to it, so that a save costs what changed and not the
+//! length of the conversation. One that is cut off then is left out, which leaves what was there.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{Item, Status, TurnEnd};
+use crate::conversation::{Item, Saved, Status, TurnEnd};
 use crate::prompt::{Image, ImageKind};
 use crate::queue::Queue;
 use crate::registry::SpaceId;
@@ -152,11 +154,20 @@ pub enum SavedTab {
     Session(String),
 }
 
+/// The line of a transcript that says what the item of this index, counting the lines of items from
+/// 0, became.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Changed<T> {
+    Changed(usize, T),
+}
+
 pub struct StoredSession {
     /// The name of its directory.
     pub key: String,
     pub record: Record,
-    pub items: Vec<Item>,
+    /// `None` for a closed one, whose items only [`Store::read_items`] reads.
+    pub items: Option<Vec<Item>>,
 }
 
 #[derive(Default)]
@@ -206,23 +217,41 @@ impl Store {
         };
         for entry in entries.flatten() {
             let directory = entry.path();
-            let Some(record) = read_json(&directory.join(RECORD), &mut stored.problems) else {
+            let record = read_json::<Record>(&directory.join(RECORD), &mut stored.problems);
+            let Some(record) = record else {
                 continue;
             };
-            let transcript = directory.join(TRANSCRIPT);
-            let Some(items) = read_transcript(&transcript, &mut stored.problems) else {
-                continue;
+            let key = entry.file_name().to_string_lossy().into_owned();
+            let items = record
+                .open
+                .then(|| self.read_items(&key, &mut stored.problems));
+            let items = match items.transpose() {
+                Ok(items) => items,
+                Err(why) => {
+                    stored.problems.push(why);
+                    continue;
+                }
             };
-            stored.sessions.push(StoredSession {
-                key: entry.file_name().to_string_lossy().into_owned(),
-                record,
-                items,
-            });
+            stored.sessions.push(StoredSession { key, record, items });
         }
         stored
             .sessions
             .sort_by(|a, b| (a.record.created, &a.key).cmp(&(b.record.created, &b.key)));
         stored
+    }
+
+    /// The items of the Session, with what of them could not be read added to `problems`. Fails
+    /// when the transcript is there and cannot be read: a Session shown without them would be
+    /// saved over them.
+    pub fn read_items(&self, key: &str, problems: &mut Vec<String>) -> Result<Vec<Item>, String> {
+        let file = self.directory.join("sessions").join(key).join(TRANSCRIPT);
+        read_transcript(&file, problems).map_err(|error| format!("{}: {error}", file.display()))
+    }
+
+    /// Whether the transcript of the Session has anything in it.
+    pub fn has_items(&self, key: &str) -> bool {
+        let file = self.directory.join("sessions").join(key).join(TRANSCRIPT);
+        fs::metadata(file).is_ok_and(|file| file.len() > 0)
     }
 
     pub fn save_spaces(&self, spaces: &[SpaceEntry]) -> io::Result<()> {
@@ -240,16 +269,40 @@ impl Store {
         )
     }
 
-    pub fn save_session(&self, key: &str, record: &Record, items: &[Item]) -> io::Result<()> {
+    /// `saved` is what the transcript has of `items`, and then what it has come to have.
+    pub fn save_session(
+        &self,
+        key: &str,
+        record: &Record,
+        items: &[Item],
+        saved: &mut Saved,
+    ) -> io::Result<()> {
         let directory = self.directory.join("sessions").join(key);
-        let mut transcript = Vec::new();
-        for item in items {
-            serde_json::to_writer(&mut transcript, item)?;
-            transcript.push(b'\n');
-        }
+        // When it fails, it is as if nothing was saved, and the next save writes it whole.
+        *saved = save_transcript(&directory.join(TRANSCRIPT), items, std::mem::take(saved))?;
         // The record last: a Session is there once it has one.
-        write(&directory.join(TRANSCRIPT), &transcript)?;
+        self.save_record(key, record)
+    }
+
+    /// Saves the Session but for its items, which stay as the transcript has them.
+    pub fn save_record(&self, key: &str, record: &Record) -> io::Result<()> {
+        let directory = self.directory.join("sessions").join(key);
         write(&directory.join(RECORD), &serde_json::to_vec(record)?)
+    }
+
+    /// When the record of the Session was last saved.
+    pub fn saved_at(&self, key: &str) -> io::Result<SystemTime> {
+        let directory = self.directory.join("sessions").join(key);
+        fs::metadata(directory.join(RECORD))?.modified()
+    }
+
+    /// Removes the directory of the Session. The record goes last, so that a removal cut off
+    /// midway leaves a closed one for the next to remove, never files without a record.
+    pub fn remove_session(&self, key: &str) -> io::Result<()> {
+        let directory = self.directory.join("sessions").join(key);
+        gone(fs::remove_dir_all(directory.join(IMAGES)))?;
+        gone(fs::remove_file(directory.join(TRANSCRIPT)))?;
+        gone(fs::remove_dir_all(directory))
     }
 
     /// Writes an image of a prompt of the Session, under a name of its own.
@@ -292,6 +345,14 @@ impl Store {
     }
 }
 
+/// What was already gone is removed.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    removed.or_else(|error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    })
+}
+
 /// Reports `error` unless it says that there is no such file.
 fn report(file: &Path, error: &io::Error, problems: &mut Vec<String>) {
     if error.kind() != io::ErrorKind::NotFound {
@@ -315,27 +376,74 @@ fn read_json<T: DeserializeOwned>(file: &Path, problems: &mut Vec<String>) -> Op
         .ok()
 }
 
-/// The items of the lines that can be read. `None` when the file is there and cannot be: a Session
-/// shown without them would be saved over them.
-fn read_transcript(file: &Path, problems: &mut Vec<String>) -> Option<Vec<Item>> {
+/// Adds to the transcript what it lacks of `items`, or writes it whole when it has none of them or
+/// has doubled since it last was, so that what was replaced does not pile up.
+fn save_transcript(file: &Path, items: &[Item], saved: Saved) -> io::Result<Saved> {
+    let mut lines = Vec::new();
+    if saved.items > 0
+        && let Ok(mut transcript) = fs::OpenOptions::new().append(true).open(file)
+        && transcript.metadata()?.len() < saved.whole * 2
+    {
+        for index in saved.changed {
+            add_line(&mut lines, &Changed::Changed(index, &items[index]))?;
+        }
+        for item in &items[saved.items..] {
+            add_line(&mut lines, item)?;
+        }
+        transcript.write_all(&lines)?;
+        return Ok(Saved {
+            items: items.len(),
+            whole: saved.whole,
+            ..Saved::default()
+        });
+    }
+    for item in items {
+        add_line(&mut lines, item)?;
+    }
+    write(file, &lines)?;
+    Ok(Saved {
+        items: items.len(),
+        whole: lines.len() as u64,
+        ..Saved::default()
+    })
+}
+
+fn add_line(lines: &mut Vec<u8>, line: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *lines, line)?;
+    lines.push(b'\n');
+    Ok(())
+}
+
+/// The items of the lines that can be read. There are none without a file.
+fn read_transcript(file: &Path, problems: &mut Vec<String>) -> io::Result<Vec<Item>> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(error) => {
-            report(file, &error, problems);
-            return None;
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     let mut unread = 0;
-    let items = bytes
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_slice(line).map_err(|_| unread += 1).ok())
-        .collect();
+    // With a place for an item that cannot be read, which a change after it counts.
+    let mut items: Vec<Option<Item>> = Vec::new();
+    for line in bytes.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_slice(line) {
+            items.push(Some(item));
+        } else if let Ok(Changed::Changed(index, item)) = serde_json::from_slice(line) {
+            match items.get_mut(index) {
+                Some(place) => *place = Some(item),
+                None => unread += 1,
+            }
+        } else {
+            unread += 1;
+            items.push(None);
+        }
+    }
     if unread > 0 {
         keep_aside(file, format!("{unread} unreadable line(s)"), problems);
     }
-    Some(items)
+    Ok(items.into_iter().flatten().collect())
 }
 
 fn write(file: &Path, contents: &[u8]) -> io::Result<()> {

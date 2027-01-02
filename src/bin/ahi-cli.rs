@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     // with.
     if args.first().is_none_or(|name| name != "shim") {
         // SAFETY: no other thread has started yet.
-        unsafe { ahi::search_path::add_homebrew() };
+        unsafe { ahi::search_path::add_install_dirs() };
     }
     ahi::cli::run(args)
 }

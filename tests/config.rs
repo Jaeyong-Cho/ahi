@@ -3,10 +3,11 @@
 use std::fs;
 
 use ahi::config::{
-    Agent, AgentIcon, Config, Hint, save_language, save_machines_open, save_sidebar_width,
-    save_thoughts,
+    Agent, AgentIcon, Config, Hint, ThemeChoice, save_font_size, save_language, save_machines_open,
+    save_sidebar_width, save_theme, save_thoughts,
 };
 use ahi::conversation::ThoughtLevel;
+use ahi::font_size::FontSize;
 use ahi::language::Language;
 
 #[test]
@@ -126,6 +127,33 @@ fn a_bad_sidebar_width_is_a_problem_and_gives_the_first_one() {
 }
 
 #[test]
+fn the_text_is_as_big_as_was_saved_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).font_size, FontSize::default());
+
+    save_font_size(&file, FontSize::new(20.)).unwrap();
+
+    assert_eq!(Config::load(&file).font_size, FontSize::new(20.));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\nfont_size = 20\n"
+    );
+    assert_eq!(load("font_size = 99\n").font_size, FontSize::new(28.));
+}
+
+#[test]
+fn a_bad_font_size_is_a_problem_and_gives_the_first_one() {
+    for size in ["\"big\"", "true", "nan", "inf", "-inf"] {
+        let config = load(&format!("font_size = {size}\n"));
+
+        assert_eq!(config.font_size, FontSize::default(), "{size}");
+        assert_eq!(config.problems, ["font_size: not a number"], "{size}");
+    }
+}
+
+#[test]
 fn a_thought_is_one_line_until_another_level_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
@@ -158,6 +186,42 @@ fn a_bad_level_of_thoughts_is_a_problem_and_shows_one_line() {
             panic!("{value}: {:?}", config.problems);
         };
         assert!(problem.contains("thoughts"), "{problem}");
+    }
+}
+
+#[test]
+fn the_theme_is_light_until_another_one_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    assert_eq!(Config::load(&file).theme, ThemeChoice::Light);
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).theme, ThemeChoice::Light);
+
+    for (theme, written) in [
+        (ThemeChoice::System, "system"),
+        (ThemeChoice::Dark, "dark"),
+        (ThemeChoice::Light, "light"),
+    ] {
+        save_theme(&file, theme).unwrap();
+
+        assert_eq!(Config::load(&file).theme, theme);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("# mine\nlanguage = \"ko\"\ntheme = \"{written}\"\n")
+        );
+    }
+}
+
+#[test]
+fn a_bad_theme_is_a_problem_and_shows_light() {
+    for value in ["\"black\"", "\"Dark\"", "true"] {
+        let config = load(&format!("theme = {value}\n"));
+
+        assert_eq!(config.theme, ThemeChoice::Light, "{value}");
+        let [problem] = &config.problems[..] else {
+            panic!("{value}: {:?}", config.problems);
+        };
+        assert!(problem.contains("theme"), "{problem}");
     }
 }
 
@@ -200,10 +264,10 @@ fn reads_the_agents_in_their_order() {
 }
 
 #[test]
-fn claude_code_and_codex_are_the_agents_when_none_is_listed() {
+fn claude_code_codex_and_kiro_are_the_agents_when_none_is_listed() {
     let missing = Config::load(&tempfile::tempdir().unwrap().path().join("config.toml"));
     for config in [missing, load("language = \"ko\"\n"), load("agents = []\n")] {
-        assert_eq!(names(&config), ["Claude Code", "Codex"]);
+        assert_eq!(names(&config), ["Claude Code", "Codex", "Kiro"]);
         assert_eq!(
             config.agents[0].args,
             ["-y", "@agentclientprotocol/claude-agent-acp"]
@@ -212,6 +276,10 @@ fn claude_code_and_codex_are_the_agents_when_none_is_listed() {
             config.agents[1].args,
             ["-y", "@agentclientprotocol/codex-acp"]
         );
+        let kiro = &config.agents[2];
+        assert_eq!(kiro.command, "kiro-cli");
+        assert_eq!(kiro.args, ["acp", "--agent-engine", "v3"]);
+        assert_eq!(kiro.icon, AgentIcon::Bot);
         assert!(config.problems.is_empty(), "{:?}", config.problems);
     }
 }
@@ -258,7 +326,11 @@ fn an_agent_has_the_icon_that_the_file_gives_it_or_else_the_bot() {
         ]
     );
     assert!(listed.problems.is_empty(), "{:?}", listed.problems);
-    assert_eq!(icons(&load("")), [AgentIcon::Claude, AgentIcon::Codex]);
+    let defaults = icons(&load(""));
+    assert_eq!(
+        defaults,
+        [AgentIcon::Claude, AgentIcon::Codex, AgentIcon::Bot]
+    );
 }
 
 #[test]

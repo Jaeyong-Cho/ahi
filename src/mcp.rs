@@ -1,5 +1,6 @@
 //! The MCP server of ahi: `ahi-cli mcp`, which an Agent runs over stdio. Its instructions tell the
-//! Agent how to write Blocks, so that the files of the user's project need not (ADR 0002).
+//! Agent how to write Blocks, so that the files of the user's project need not (ADR 0002). Kiro
+//! gets the same instructions from its custom agent instead (ADR 0011).
 
 use std::error::Error;
 

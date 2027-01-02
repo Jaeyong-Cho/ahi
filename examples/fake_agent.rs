@@ -115,6 +115,102 @@ enum Step {
     Sdk(serde_json::Value),
     /// Answers the prompt. The steps after it are work in the background, played with no turn open.
     EndTurn,
+    /// Is Kiro: says so in `_meta` of `initialize`, and offers its custom agents as the setting
+    /// `mode`, those of the files in `agents` of its folder and of the workspace. A mode that it
+    /// does not have is accepted and not applied. Also the command `ahi`, and the effort. Not in a
+    /// turn.
+    Kiro,
+    /// Of Kiro: takes a `mode` and does not apply it. Not in a turn.
+    KeepsMode,
+    /// Of Kiro: a new session tells of its models only some time later. Not in a turn.
+    ModelsLater,
+    /// Of Kiro: a `session_info_update` with this `_meta.kiro`, in a turn or in the history.
+    Info(serde_json::Value),
+    /// Of Kiro: what the requests for the usage of the account get, one each and then the last one
+    /// again. A `null` fails its request. Not in a turn.
+    AccountUsage(Vec<serde_json::Value>),
+}
+
+fn info(kiro: serde_json::Value) -> SessionUpdate {
+    let meta = Meta::from_iter([("kiro".into(), kiro)]);
+    SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta))
+}
+
+/// The `mode` setting of Kiro, with `wanted` current if it has that agent.
+fn modes(directory: &std::path::Path, wanted: Option<&str>) -> SessionConfigOption {
+    let agent = |value: &str, origin: &str, description: Option<String>| {
+        let resource = serde_json::json!({"source": {"origin": origin}});
+        SessionConfigSelectOption::new(value.to_owned(), value.to_owned())
+            .description(description)
+            .meta(Meta::from_iter([(
+                "kiro".into(),
+                serde_json::json!({"resource": resource}),
+            )]))
+    };
+    let home = std::env::var_os("KIRO_HOME").map(PathBuf::from);
+    let home = home.unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".kiro")
+    });
+    let mut agents = vec![agent("vibe", "bundled", None)];
+    // One of the workspace takes the place of one of the same name.
+    if let Some(description) = described(&directory.join(".kiro/agents")) {
+        agents.push(agent("ahi", "workspace", Some(description)));
+    } else if let Some(description) = described(&home.join("agents")) {
+        agents.push(agent("ahi", "user", Some(description)));
+    }
+    let current = wanted
+        .filter(|wanted| agents.iter().any(|a| &*a.value.0 == *wanted))
+        .unwrap_or("vibe");
+    SessionConfigOption::new(
+        "mode",
+        "Agent",
+        SessionConfigKind::Select(SessionConfigSelect::new(current.to_owned(), agents)),
+    )
+    .category(SessionConfigOptionCategory::Mode)
+}
+
+/// The description of the agent `ahi` of `folder`. Kiro names an agent by its `name:` line, and of
+/// two of a name the later file wins.
+fn described(folder: &std::path::Path) -> Option<String> {
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|file| file.extension().is_some_and(|e| e == "md"))
+        .collect();
+    files.sort();
+    files.iter().rev().find_map(|file| {
+        let text = std::fs::read_to_string(file).ok()?;
+        let line = |key| text.lines().find_map(|l| l.strip_prefix(key));
+        (line("name: ") == Some("ahi"))
+            .then(|| line("description: ").unwrap_or_default().to_owned())
+    })
+}
+
+/// The settings of Kiro: its model, its effort and `mode`.
+fn kiro_options(
+    model_id: &str,
+    current: &ModelSettings,
+    mode: SessionConfigOption,
+) -> Vec<SessionConfigOption> {
+    let mut options = models(model_id, current, false, false);
+    options.truncate(1);
+    options.extend([effort(&current.effort), mode]);
+    options
+}
+
+/// The effort of Kiro.
+fn effort(current: &str) -> SessionConfigOption {
+    SessionConfigOption::new(
+        "effortLevel",
+        "Effort",
+        SessionConfigKind::Select(SessionConfigSelect::new(
+            current.to_owned(),
+            ["Medium", "High"]
+                .map(|v| SessionConfigSelectOption::new(v, v))
+                .to_vec(),
+        )),
+    )
+    .category(SessionConfigOptionCategory::ThoughtLevel)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -234,6 +330,12 @@ fn main() -> Result<()> {
         })
         .flatten()
         .map(|(name, description)| AvailableCommand::new(name.clone(), description.clone()))
+        .chain(steps.iter().filter(|s| matches!(s, Step::Kiro)).map(|_| {
+            AvailableCommand::new("ahi", "ahi").meta(Meta::from_iter([(
+                "kiro".into(),
+                serde_json::json!({"type": "custom-agent"}),
+            )]))
+        }))
         .collect();
     let commands_after = steps.iter().find_map(|step| match step {
         Step::CommandsAfter(milliseconds) => Some(Duration::from_millis(*milliseconds)),
@@ -273,6 +375,20 @@ fn main() -> Result<()> {
         _ => None,
     });
     let signed_out = steps.iter().any(|step| matches!(step, Step::SignedOut));
+    let kiro = steps.iter().any(|step| matches!(step, Step::Kiro));
+    let keeps_mode = steps.iter().any(|step| matches!(step, Step::KeepsMode));
+    let models_later = steps.iter().any(|step| matches!(step, Step::ModelsLater));
+    let mut account = steps
+        .iter()
+        .find_map(|step| match step {
+            Step::AccountUsage(answers) => Some(answers.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter();
+    let mut last_account = serde_json::Value::Null;
+    // The mode that Kiro has applied.
+    let mode = Arc::new(Mutex::new(String::from("vibe")));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
     let images = !steps.iter().any(|step| matches!(step, Step::NoImages));
     let slow_start = steps.iter().find_map(|step| match step {
@@ -296,13 +412,26 @@ fn main() -> Result<()> {
                     let model = model.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
+                    let mode = mode.clone();
+                    let directory = directory.clone();
                     async move |r: SetSessionConfigOptionRequest, responder, _| {
                         if let Some(delay) = delay {
                             smol::Timer::after(delay).await;
                         }
                         let id = r.config_id.to_string();
                         let mut current = model.lock().unwrap();
+                        let mut mode = mode.lock().unwrap();
                         match r.value {
+                            SessionConfigOptionValue::ValueId { value } if kiro && id == "mode" => {
+                                if !keeps_mode {
+                                    *mode = value.to_string();
+                                }
+                            }
+                            SessionConfigOptionValue::ValueId { value }
+                                if kiro && id == "effortLevel" =>
+                            {
+                                current.effort = value.to_string();
+                            }
                             SessionConfigOptionValue::Boolean { value } if id == "fast" => {
                                 current.fast = value;
                             }
@@ -338,9 +467,12 @@ fn main() -> Result<()> {
                             }
                         }
                         let toggle = toggle.load(Ordering::Relaxed);
-                        responder.respond(SetSessionConfigOptionResponse::new(models(
-                            &model_id, &current, toggle, roles,
-                        )))
+                        let mut options = models(&model_id, &current, toggle, roles);
+                        if kiro {
+                            let mode = modes(&directory.lock().unwrap(), Some(&mode));
+                            options = kiro_options(&model_id, &current, mode);
+                        }
+                        responder.respond(SetSessionConfigOptionResponse::new(options))
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -372,6 +504,10 @@ fn main() -> Result<()> {
                             response = response.agent_info(Implementation::new(name, "0"));
                         }
                         capabilities = capabilities.session_capabilities(sessions);
+                        if kiro {
+                            capabilities = capabilities
+                                .meta(Meta::from_iter([("kiro".into(), serde_json::json!({}))]));
+                        }
                         responder.respond(response.agent_capabilities(capabilities))
                     }
                 },
@@ -402,6 +538,7 @@ fn main() -> Result<()> {
                     let meta = meta.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
+                    let mode = mode.clone();
                     async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                         if signed_out {
                             return responder.respond_with_error(Error::auth_required());
@@ -422,6 +559,33 @@ fn main() -> Result<()> {
                                 roles,
                             ));
                         }
+                        if kiro {
+                            let wanted = request.meta.as_ref();
+                            let wanted = wanted.and_then(|m| m["kiro"]["modeId"].as_str());
+                            let wanted = wanted.filter(|_| !keeps_mode);
+                            let option = modes(&directory.lock().unwrap(), wanted);
+                            let SessionConfigKind::Select(select) = &option.kind else {
+                                unreachable!()
+                            };
+                            *mode.lock().unwrap() = select.current_value.to_string();
+                            let current = ModelSettings::default();
+                            let options = kiro_options(&model_id, &current, option.clone());
+                            if models_later {
+                                response = response.config_options(vec![option]);
+                                let (cx, id) = (cx.clone(), session.clone());
+                                cx.clone().spawn(async move {
+                                    smol::Timer::after(Duration::from_millis(300)).await;
+                                    cx.send_notification(SessionNotification::new(
+                                        id,
+                                        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                            options,
+                                        )),
+                                    ))
+                                })?;
+                            } else {
+                                response = response.config_options(options);
+                            }
+                        }
                         responder.respond(response)?;
                         announce(&cx, session, &commands, commands_after)
                     }
@@ -437,6 +601,7 @@ fn main() -> Result<()> {
                     let model = model.clone();
                     let model_id = model_id.clone();
                     let toggle = toggle.clone();
+                    let mode = mode.clone();
                     async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
                         *directory.lock().unwrap() = request.cwd;
                         *servers.lock().unwrap() = serde_json::to_string(&request.mcp_servers)?;
@@ -461,6 +626,7 @@ fn main() -> Result<()> {
                                     ))
                                 }
                                 Step::Tool(call) => SessionUpdate::ToolCall(call),
+                                Step::Info(kiro) => info(kiro),
                                 // A session that takes this long to load.
                                 Step::Wait(milliseconds) => {
                                     let wait = Duration::from_millis(milliseconds);
@@ -494,6 +660,14 @@ fn main() -> Result<()> {
                             } else {
                                 response = response.config_options(options);
                             }
+                        }
+                        if kiro {
+                            let current = model.lock().unwrap().clone();
+                            // The mode that the session had.
+                            let mode = mode.lock().unwrap().clone();
+                            let mode = modes(&directory.lock().unwrap(), Some(&mode));
+                            let options = kiro_options(&model_id, &current, mode);
+                            response = response.config_options(options);
                         }
                         responder.respond(response)?;
                         announce(&cx, id, &commands, commands_after)
@@ -608,6 +782,7 @@ fn main() -> Result<()> {
                                     )?;
                                 }
                                 Step::Reply(text) => reply(text)?,
+                                Step::Info(kiro) => update(info(kiro))?,
                                 Step::Thought(text) => update(SessionUpdate::AgentThoughtChunk(
                                     ContentChunk::new(text.into()),
                                 ))?,
@@ -673,6 +848,10 @@ fn main() -> Result<()> {
                                 | Step::LoadOptionsByUpdate
                                 | Step::SignedOut
                                 | Step::Roles
+                                | Step::Kiro
+                                | Step::KeepsMode
+                                | Step::ModelsLater
+                                | Step::AccountUsage(_)
                                 | Step::When(..) => {}
                                 Step::Model => reply(model.model.clone())?,
                                 Step::Role => {
@@ -747,6 +926,24 @@ fn main() -> Result<()> {
                         }
                         answer(responder, StopReason::EndTurn)
                     })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            // Last, as it takes any request.
+            .on_receive_request(
+                async move |request: UntypedMessage,
+                            responder: Responder<serde_json::Value, V1>,
+                            _| {
+                    if request.method() != "_kiro/account/getUsage" {
+                        return responder.respond_with_error(Error::method_not_found());
+                    }
+                    last_account = account.next().unwrap_or_else(|| last_account.clone());
+                    match &last_account {
+                        serde_json::Value::Null => {
+                            responder.respond_with_error(Error::method_not_found())
+                        }
+                        answer => responder.respond(answer.clone()),
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )

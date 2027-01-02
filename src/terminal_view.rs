@@ -37,6 +37,12 @@ const PALETTE: [u32; 16] = [
     0xa40e26, 0x1a7f37, 0x9a6700, 0x0969da, 0x6639ba, 0x1b7c83, 0x8c959f,
 ];
 
+/// Those on a dark background, as Token Dark has them.
+const DARK_PALETTE: [u32; 16] = [
+    0x1d1d1c, 0xd68585, 0x8fb78c, 0xb99d4a, 0x81a5c4, 0xb195ca, 0x7dbbba, 0xb3aea5, 0x8a8884,
+    0xf4906f, 0xa0c89d, 0xf7c699, 0x8fb1cb, 0xbea5d4, 0x88c0c0, 0xc3c0b8,
+];
+
 /// What the buttons that are down are doing.
 enum Held {
     /// Selecting from this cell.
@@ -574,9 +580,10 @@ fn cell_size(window: &mut Window, cx: &App) -> gpui_kit::Size<Pixels> {
     gpui_kit::size(line.width, (size * 1.4).round())
 }
 
-fn indexed(index: u8) -> Hsla {
+fn indexed(index: u8, dark: bool) -> Hsla {
     // Past the named ones: a cube of 6 levels a channel, then 24 grays.
     let value = match index {
+        0..16 if dark => DARK_PALETTE[usize::from(index)],
         0..16 => PALETTE[usize::from(index)],
         16..232 => {
             let index = u32::from(index - 16);
@@ -592,7 +599,7 @@ fn indexed(index: u8) -> Hsla {
 fn colors(span: &Span, cx: &App) -> (Hsla, Option<Hsla>) {
     let themed = |color: Color| match color {
         Color::Default => None,
-        Color::Indexed(index) => Some(indexed(index)),
+        Color::Indexed(index) => Some(indexed(index, cx.theme().is_dark())),
         Color::Rgb(r, g, b) => {
             Some(rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into())
         }

@@ -8,9 +8,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use smol::channel::{self, Receiver, Sender};
 
@@ -38,6 +39,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How long what a shell prints waits for more of it before the windows are told: one frame.
 const FRAME: Duration = Duration::from_millis(16);
 
+/// How often the records of long-closed Sessions are removed.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How many messages a window may have yet to take before its screens are held back.
 const BACKLOG: usize = 8;
 
@@ -57,6 +61,8 @@ enum Input {
     Flush(TerminalId),
     /// The shell of the Terminal is over.
     Exited(TerminalId),
+    /// A day has passed since the records of long-closed Sessions were last removed.
+    DayPassed,
     /// What an Agent listed, for the [`Request::Conversations`] of this client about the Session.
     Listed(ClientId, SessionId, Result<Vec<Listed>, String>),
     /// What an Agent listed, to continue the last conversation for the command of this client.
@@ -115,6 +121,16 @@ impl Handle {
 /// Returns at once when another one already runs.
 pub fn run(directory: PathBuf) -> std::io::Result<()> {
     use std::fs::{self, File, TryLockError};
+
+    // On macOS the window starts this from a thread that blocks signals, which a process inherits.
+    // Without SIGCHLD neither the Server nor an Agent is told that a child of theirs ended.
+    // SAFETY: the set is initialized before it is read. No other thread has started yet.
+    #[cfg(unix)]
+    unsafe {
+        let mut none = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
 
     fs::create_dir_all(&directory)?;
     // Held until the process ends. Only its holder touches the socket.
@@ -274,6 +290,8 @@ struct Server {
     /// The id of the latest Queued Prompt.
     last_queued: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
+    /// Whether the window that told last is dark, which every shell reads.
+    dark: Arc<AtomicBool>,
     /// The windows that a screen was held back from, which are owed the whole of it.
     behind: HashSet<(ClientId, TerminalId)>,
     clients: HashMap<ClientId, AttachedClient>,
@@ -315,10 +333,20 @@ async fn serve(
         stopping: HashSet::new(),
         last_queued,
         terminals: HashMap::new(),
+        dark: Arc::default(),
         behind: HashSet::new(),
         clients: HashMap::new(),
         inputs,
     };
+    server.remove_long_closed();
+    let inputs = server.inputs.clone();
+    // Ends when it is dropped, with the Server.
+    let _daily = smol::spawn(async move {
+        loop {
+            smol::Timer::after(DAY).await;
+            let _ = inputs.try_send(Input::DayPassed);
+        }
+    });
     server.restore_terminals();
     let mut save_at = None;
     loop {
@@ -416,6 +444,7 @@ impl Server {
                 self.flush(terminal);
             }
             Input::Exited(terminal) => self.close_terminal(terminal),
+            Input::DayPassed => self.remove_long_closed(),
             Input::TimedOut(client) => {
                 if let Some(waiter) = self.waiters.remove(&client) {
                     self.waited(client, &waiter, Reason::Timeout);
@@ -686,6 +715,7 @@ impl Server {
                     self.record(session, Event::Seen);
                 }
             }
+            Request::Theme { dark } => self.dark.store(dark, Ordering::Relaxed),
             Request::Showing { session } => {
                 if let Some(window) = self.clients.get_mut(&client) {
                     window.shows = session;
@@ -836,14 +866,19 @@ impl Server {
             let session = open.id;
             return self.tell(client, Message::Resumed { session });
         }
+        let known = known.map(|session| session.id);
         // Before anything is closed for it.
         if self.agent(client, &name).is_none() {
             return;
+        }
+        if let Some(Err(why)) = known.map(|id| self.registry.recall(id)) {
+            return self.tell(client, Message::Problem(why));
         }
         let space = self.registry.space_of(current).expect("found above").id;
         self.replace(client, current, |server, model| {
             let registry = &mut server.registry;
             let id = registry.reopen(&name, conversation, space, directory.clone(), place);
+            let id = id.expect("recalled above");
             if model.is_some() {
                 registry.direct(id, directory, model);
             }
@@ -1171,6 +1206,10 @@ impl Server {
         let id = self
             .registry
             .reopen(name, conversation, space, directory.clone(), 0);
+        let id = match id {
+            Ok(id) => id,
+            Err(why) => return self.refuse_command(client, command.terminal, why),
+        };
         self.registry.take_over(id, command.terminal);
         self.registry.direct(id, directory, command.model);
         if self.registry.session(id).is_some_and(Session::unread) {
@@ -1301,6 +1340,7 @@ impl Server {
             directory,
             &self.directory,
             &terminal_name(id),
+            self.dark.clone(),
             move || {
                 let _ = printed.try_send(Input::Printed(id));
             },
@@ -1511,7 +1551,9 @@ impl Server {
         let Some(agent) = agents.into_iter().find(|agent| agent.name == name) else {
             return self.tell(client, Message::Refused(no_agent(&name)));
         };
-        self.registry.reopen_child(id);
+        if let Err(why) = self.registry.reopen_child(id) {
+            return self.tell(client, Message::Refused(why));
+        }
         let Some(events) = self.registry.resume(id, &agent) else {
             self.registry.close(id);
             let why = tr(
@@ -1678,11 +1720,13 @@ impl Server {
     }
 
     fn waited(&mut self, client: ClientId, waiter: &Waiter, reason: Reason) {
+        let mut problems = Vec::new();
         let sessions = waiter.awaited.iter().filter_map(|&id| {
             let session = self.registry.session(id)?;
             // What an earlier turn came to is not what is waited for.
             let earlier = self.turn_to_come(session);
-            let reply = session.conversation.latest_reply().filter(|_| !earlier);
+            let reply = self.registry.latest_reply(session, &mut problems);
+            let reply = reply.filter(|_| !earlier);
             let end = session.conversation.turn_end.as_ref().filter(|_| !earlier);
             let (outcome, error) = match end {
                 Some(TurnEnd::Completed) => (Some(TurnOutcome::Completed), None),
@@ -1699,6 +1743,7 @@ impl Server {
             })
         });
         let sessions = sessions.collect();
+        self.report(problems);
         self.tell(client, Message::Waited(Waited { reason, sessions }));
         for &id in &waiter.awaited {
             // Only its Parent, and only of a turn that is over.
@@ -2149,13 +2194,8 @@ impl Server {
             session,
             event: event.clone(),
         });
-        // A window that got the event notifies of it itself.
-        if needs_you && !self.clients.values().any(|client| client.greeted) {
-            // In the language that `config.toml` now says.
-            self.config();
-            if let Some((title, body)) = self.registry.needs_you_notice(session) {
-                notify(&title, &body);
-            }
+        if needs_you {
+            self.notify_unwatched(|registry| registry.needs_you_notice(session));
         }
         // However the turn ended.
         if was_open && !open(&self.registry) {
@@ -2172,6 +2212,9 @@ impl Server {
                 self.hold_queue(session);
             }
             self.follow_turn(session, &event);
+            if matches!(event, Event::TurnEnded | Event::Failed(_)) {
+                self.turn_over(session, matches!(event, Event::Failed(_)));
+            }
         } else if matches!(event, Event::Failed(_)) {
             // An Agent that could not start took none of the prompts that waited for it.
             self.hold_queue(session);
@@ -2185,6 +2228,35 @@ impl Server {
         self.settle();
     }
 
+    /// Tells that a turn of `id` completed or failed, unless it is a Child or another turn
+    /// follows by itself.
+    fn turn_over(&self, id: SessionId, failed: bool) {
+        let over = self.registry.session(id).is_some_and(|session| {
+            session.parent.is_none()
+                && !session.conversation.turn_open()
+                && !self.turn_to_come(session)
+        });
+        if over {
+            self.broadcast(|_| Message::TurnOver {
+                session: id,
+                failed,
+            });
+            self.notify_unwatched(|registry| registry.turn_over_notice(id, failed));
+        }
+    }
+
+    /// Notifies of `notice` with no window attached. One that is notifies of it itself.
+    fn notify_unwatched(&self, notice: impl FnOnce(&Registry) -> Option<(String, String)>) {
+        if self.clients.values().any(|client| client.greeted) {
+            return;
+        }
+        // In the language that `config.toml` now says.
+        self.config();
+        if let Some((title, body)) = notice(&self.registry) {
+            notify(&title, &body);
+        }
+    }
+
     fn broadcast(&self, message: impl Fn(ClientId) -> Message) {
         for (&id, client) in &self.clients {
             if client.greeted {
@@ -2195,7 +2267,17 @@ impl Server {
     }
 
     fn save(&mut self) {
-        for problem in self.registry.save() {
+        let problems = self.registry.save();
+        self.report(problems);
+    }
+
+    fn remove_long_closed(&mut self) {
+        let problems = self.registry.remove_long_closed(SystemTime::now());
+        self.report(problems);
+    }
+
+    fn report(&mut self, problems: Vec<String>) {
+        for problem in problems {
             if !self.problems.contains(&problem) {
                 self.problems.push(problem.clone());
                 self.broadcast(|_| Message::Problem(problem.clone()));

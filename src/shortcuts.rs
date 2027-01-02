@@ -24,6 +24,9 @@ pub enum Command {
     RenameTab,
     CloseWindow,
     FocusPane(Toward),
+    BiggerText,
+    SmallerText,
+    FirstTextSize,
 }
 
 /// What a key press comes to.
@@ -44,12 +47,17 @@ pub enum Press {
 
 /// Held with Cmd on macOS and with Ctrl+Shift elsewhere. Shift is what each entry says, as it
 /// tells the digits and brackets from what they type.
-const CHORDS: [(&str, bool, Command); 5] = [
+const CHORDS: [(&str, bool, Command); 9] = [
     ("n", false, Command::NewSpace),
     ("t", false, Command::NewTab),
     ("w", false, Command::CloseTab),
     ("[", true, Command::PreviousTab),
     ("]", true, Command::NextTab),
+    ("=", false, Command::BiggerText),
+    // Cmd++ on macOS.
+    ("=", true, Command::BiggerText),
+    ("-", false, Command::SmallerText),
+    ("0", false, Command::FirstTextSize),
 ];
 
 /// After `Ctrl+A`, as tmux has them.
@@ -78,6 +86,9 @@ fn unshifted<'a>(key: &Key<'a>) -> (&'a str, bool) {
         "&" => "7",
         "*" => "8",
         "(" => "9",
+        ")" => "0",
+        "_" => "-",
+        "+" => "=",
         "{" => "[",
         "}" => "]",
         name => return (name, key.shift),

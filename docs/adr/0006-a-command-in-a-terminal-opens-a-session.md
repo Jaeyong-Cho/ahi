@@ -11,10 +11,10 @@ The sidebar listed every stored Session, and an Agent started from a button, awa
 
 ## Consequences
 
-- A closed Session leaves the window but not the Store. It comes back by `--resume` or `/resume`, which also list the conversations that the Agent had outside ahi.
+- A closed Session leaves the window but not the Store, which keeps it for 7 days (ADR 0003). It comes back by `--resume` or `/resume`, which also list the conversations that the Agent had outside ahi.
 - A Space is listed while it has a tab: closing the last one closes the Space.
 - Closing a Parent closes its Children, which have no Terminal of their own.
 - No shell survives a restart of the Server. The tabs come back with new shells in their last directories, and their Sessions as idle.
-- An Agent of `config.toml` other than Claude Code and Codex has no command yet, and starts from a menu beside the button for a new Terminal.
+- An Agent of `config.toml` other than Claude Code, Codex and Kiro has no command yet, and starts from a menu beside the button for a new Terminal.
 - The prefix `Ctrl+A` is taken from the shell and from the prompt. Pressed twice, it reaches them.
-- On Windows the shell is PowerShell. The commands there are `ahi-cli` itself, as `claude.exe` and `codex.exe`: the default execution policy refuses a `.ps1`, a `.cmd` breaks the quotes and newlines of a prompt, and a function of PowerShell takes the `--`.
+- On Windows the shell is PowerShell. The commands there are `ahi-cli` itself, as `claude.exe`, `codex.exe` and `kiro-cli.exe`: the default execution policy refuses a `.ps1`, a `.cmd` breaks the quotes and newlines of a prompt, and a function of PowerShell takes the `--`.
