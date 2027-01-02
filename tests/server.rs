@@ -473,6 +473,31 @@ fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
 }
 
 #[test]
+fn ahi_wait_gives_the_reply_of_a_child_that_closed_before_a_restart() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "task"]}]]},
+            {"when": ["task", [{"reply": "quick"}]]},
+            {"when": ["all", [{"ahi": ["wait"]}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until_closed(child);
+    window.until(parent, done);
+    home.stop();
+    let mut window = home.window();
+    let parent = window.registry.latest().unwrap();
+
+    turn_of(&mut window, parent, "all");
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], "quick", "{printed}");
+}
+
+#[test]
 fn a_wait_by_id_of_another_session_leaves_a_child_for_its_parent_to_be_told_of() {
     let home = Home::new(&format!(
         r#"[{START},
@@ -4683,6 +4708,42 @@ fn an_agent_that_cannot_list_gives_only_what_ahi_stored() {
 
     let listed: Vec<_> = listed.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(listed, [acp.as_str()]);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_read_is_told_of_and_the_session_stays_open() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let closed = window.open_session(&home);
+    turn_of(&mut window, closed, "session");
+    let past = window.session(closed).conversation.latest_reply().unwrap();
+    window.close(closed);
+    home.stop();
+    let sessions = home.directory().join("sessions");
+    let session = std::fs::read_dir(sessions).unwrap().next().unwrap();
+    // A directory in its place fails to read.
+    let transcript = session.unwrap().path().join("transcript.jsonl");
+    std::fs::remove_file(&transcript).unwrap();
+    std::fs::create_dir(&transcript).unwrap();
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: past,
+    });
+
+    let problem = loop {
+        if let Change::Problem(problem) = window.next() {
+            break problem;
+        }
+    };
+    assert!(problem.contains("transcript.jsonl"), "{problem}");
+    window.settled(&home);
+    assert_eq!(
+        window.sessions().map(|s| s.id).collect::<Vec<_>>(),
+        [current]
+    );
 }
 
 /// Chooses `conversation` in place of the Session, and returns what the window is then to show.
