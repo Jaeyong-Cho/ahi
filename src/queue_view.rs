@@ -1,0 +1,78 @@
+//! The Queued Prompts of a Session, listed above the composer's box, each with a button to edit it
+//! and one to delete it.
+
+use ahi::language::tr;
+use ahi::protocol::Request;
+use ahi::queue::Queue;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use gpui_kit::*;
+
+use crate::session_view::SessionView;
+
+/// `None` without any.
+pub fn view(queue: &Queue, cx: &Context<SessionView>) -> Option<impl IntoElement + use<>> {
+    let rows = queue.prompts.iter().map(|queued| {
+        let prompt = queued.id;
+        let button = |name, icon: IconName, label, edit| {
+            Button::new((name, prompt))
+                .ghost()
+                .xsmall()
+                .icon(icon)
+                .accessibility_label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.send_request(|session| Request::Unqueue {
+                        session,
+                        prompt,
+                        edit,
+                    });
+                    // The button took the focus.
+                    this.focus(window, cx);
+                }))
+        };
+        h_flex()
+            .items_start()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(queued.text.clone()),
+            )
+            .child(button(
+                "edit-queued",
+                IconName::Pencil,
+                tr("Edit queued prompt", "대기 중인 프롬프트 수정"),
+                true,
+            ))
+            .child(button(
+                "delete-queued",
+                IconName::X,
+                tr("Delete queued prompt", "대기 중인 프롬프트 삭제"),
+                false,
+            ))
+    });
+    (!queue.prompts.is_empty()).then(|| {
+        v_flex()
+            .id("queue")
+            .mx_4()
+            .mb_2()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .children(rows)
+    })
+}

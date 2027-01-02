@@ -23,6 +23,7 @@ use crate::protocol::{
     TurnOutcome, VERSION, Waited, child_not_cleared,
 };
 use crate::question::{Answer, Question};
+use crate::queue::{Queue, QueuedPrompt};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
 use crate::screen::Size;
 use crate::shim::{Past, Program, Start};
@@ -205,6 +206,10 @@ struct Server {
     held: HashMap<SessionId, Held>,
     /// The id of the latest Question.
     asked: u64,
+    /// The Sessions whose open turn the user cancelled.
+    stopping: HashSet<SessionId>,
+    /// The id of the latest Queued Prompt.
+    last_queued: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
     /// The windows that a screen was held back from, which are owed the whole of it.
     behind: HashSet<(ClientId, TerminalId)>,
@@ -241,6 +246,8 @@ async fn serve(
         queued: HashMap::new(),
         held: HashMap::new(),
         asked: 0,
+        stopping: HashSet::new(),
+        last_queued: 0,
         terminals: HashMap::new(),
         behind: HashSet::new(),
         clients: HashMap::new(),
@@ -531,9 +538,17 @@ impl Server {
             Request::ClearAgentDefaults { session } => self.clear_agent_defaults(client, session),
             Request::Prompt { session, text } => {
                 self.held.remove(&session);
-                if self.prompt(client, session, &text) {
-                    self.registry.prompted(session);
-                } else {
+                self.take_prompt(client, session, text);
+            }
+            Request::Unqueue {
+                session,
+                prompt,
+                edit,
+            } => {
+                let removed = self.change_queue(session, |server| {
+                    server.registry.queue_mut(session)?.remove(prompt)
+                });
+                if let Some(QueuedPrompt { text, .. }) = removed.filter(|_| edit) {
                     self.tell(client, Message::Unsent { session, text });
                 }
             }
@@ -543,6 +558,9 @@ impl Server {
                     && open.conversation.turn_open()
                 {
                     connection.cancel();
+                    // What waits is held from now, so that a later prompt can send it on.
+                    self.stopping.insert(session);
+                    self.hold_queue(session);
                     // Its Agent may not end the turn before its `ahi-cli wait` or `ahi-cli ask`
                     // returns.
                     self.end_waits(session);
@@ -884,6 +902,7 @@ impl Server {
                 && !session.status().at_work()
                 && !self.starting.contains_key(&id)
                 && self.inboxes.get(&id).is_none_or(VecDeque::is_empty)
+                && session.queue.prompts.is_empty()
                 && !self
                     .registry
                     .sessions()
@@ -915,6 +934,7 @@ impl Server {
             self.end_asks(id);
             self.queued.remove(&id);
             self.held.remove(&id);
+            self.stopping.remove(&id);
             self.broadcast(|_| Message::SessionClosed { session: id });
             let terminal = self.registry.session(id).and_then(|s| s.terminal);
             if let Some(terminal) = terminal
@@ -1708,6 +1728,65 @@ impl Server {
         }
     }
 
+    /// A prompt of the user for `id`: it joins the queue, which a turn starts with at once when
+    /// none is open. One that no Agent can take goes back to `client`.
+    fn take_prompt(&mut self, client: ClientId, id: SessionId, text: String) {
+        // Its history may be read first, which is a turn of its own.
+        if self
+            .registry
+            .session(id)
+            .is_some_and(|s| !s.conversation.turn_open())
+        {
+            self.resume(client, id);
+        }
+        let session = self.registry.session(id);
+        if session.is_none_or(|s| s.connection.is_none()) {
+            return self.tell(client, Message::Unsent { session: id, text });
+        }
+        self.change_queue(id, |server| {
+            server.last_queued += 1;
+            let prompt = QueuedPrompt {
+                id: server.last_queued,
+                text,
+            };
+            if let Some(queue) = server.registry.queue_mut(id) {
+                queue.push(prompt);
+            }
+            let session = server.registry.session(id);
+            if session.is_some_and(|s| !s.conversation.turn_open()) {
+                server.send_queued(id);
+            }
+        });
+    }
+
+    /// Starts a turn of `id`, which has none open, with what of its queue is next. Whether it did.
+    fn send_queued(&mut self, id: SessionId) -> bool {
+        let Some(text) = self.registry.take_queued_turn(id) else {
+            return false;
+        };
+        // Only now: a Queued Prompt that is deleted is none that the Session was given.
+        self.registry.prompted(id);
+        self.start_turn(id, &text)
+    }
+
+    /// Does `change`, and tells the windows of the queue of `id` if it is another one after.
+    fn change_queue<T>(&mut self, id: SessionId, change: impl FnOnce(&mut Self) -> T) -> T {
+        let queue = |server: &Self| server.registry.session(id).map(|s| s.queue.clone());
+        let before = queue(self);
+        let changed = change(self);
+        if let Some(queue) = queue(self).filter(|queue| Some(queue) != before.as_ref()) {
+            self.broadcast(|_| Message::Queue {
+                session: id,
+                queue: queue.clone(),
+            });
+        }
+        changed
+    }
+
+    fn hold_queue(&mut self, id: SessionId) {
+        self.change_queue(id, |server| server.registry.queue_mut(id).map(Queue::hold));
+    }
+
     /// One turn at a time.
     fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
         let Some(session) = self.registry.session(id) else {
@@ -1736,18 +1815,32 @@ impl Server {
         true
     }
 
+    /// Starts what follows the turn of `id` that `ended`: the first of these that there is.
+    fn follow_turn(&mut self, id: SessionId, ended: &Event) {
+        // The prompt of a command, which waited for the history to be read.
+        if let Some(prompt) = self.queued.remove(&id) {
+            self.start_turn(id, &prompt);
+        } else if !(matches!(ended, Event::TurnEnded) && self.correct(id))
+            && !self.change_queue(id, |server| server.send_queued(id))
+        {
+            self.deliver(id);
+        }
+    }
+
     /// Has the Agent of `id`, whose turn just ended, correct the Mockups that cannot be read, once
-    /// for each prompt of the user.
-    fn correct(&mut self, id: SessionId) {
+    /// for each prompt of the user. Whether there was one to correct.
+    fn correct(&mut self, id: SessionId) -> bool {
         let Some(session) = self.registry.session(id) else {
-            return;
+            return false;
         };
         if let Some(connection) = &session.connection
             && let Some(text) = session.conversation.correction_due()
         {
             connection.prompt(text.clone());
             self.record(id, Event::Corrected(text));
+            return true;
         }
+        false
     }
 
     /// The directory that the user means by `typed`, which may start with `~` or be relative to the
@@ -1827,16 +1920,15 @@ impl Server {
             self.end_waits(session);
             // The conversation has closed their Questions with the turn.
             self.end_asks(session);
-            match self.queued.remove(&session) {
-                Some(prompt) => {
-                    self.start_turn(session, &prompt);
-                }
-                None => self.deliver(session),
+            // The Agent that was stopped, or failed, is not to go on by itself. The user's cancel
+            // held the queue already, and a prompt since then has sent it on.
+            let by_user = self.stopping.remove(&session);
+            if matches!(event, Event::Failed(_))
+                || matches!(event, Event::TurnCancelled) && !by_user
+            {
+                self.hold_queue(session);
             }
-            // After those, so that a prompt that waited is the latest one, and none is due.
-            if matches!(event, Event::TurnEnded) {
-                self.correct(session);
-            }
+            self.follow_turn(session, &event);
         }
         // After the delivery, as a Session with a letter goes on working.
         self.settle();

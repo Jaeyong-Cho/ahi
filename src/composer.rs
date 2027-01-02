@@ -8,8 +8,9 @@ use ahi::connection::Command;
 use ahi::language::tr;
 use ahi::protocol::PastConversation;
 use chrono::{DateTime, Local};
+use gpui_kit::assets::IconName as Asset;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
@@ -21,7 +22,7 @@ use gpui_kit::*;
 const LISTED: usize = 8;
 
 pub enum ComposerEvent {
-    /// `Enter` or the send button on this text. It stays until [`Composer::clear`].
+    /// `Enter`, or the send or queue button, on this text. It stays until [`Composer::clear`].
     Submit(SharedString),
     /// The stop button, or `Esc` with nothing else to close.
     Cancel,
@@ -29,22 +30,34 @@ pub enum ComposerEvent {
     Resume(PastConversation),
 }
 
+/// What `Enter` does with the text of the input.
+#[derive(Clone, Copy)]
+pub enum OnEnter {
+    /// It is a prompt for the Agent, which waits while a turn is open.
+    Prompt,
+    /// It is done at once, whether or not a turn is open.
+    Act,
+    /// The text stays.
+    Keep,
+}
+
 /// What the button of the box does.
 enum ButtonAction {
-    /// `ready` when there is something to send and a prompt is taken.
+    /// `ready` when there is something that `Enter` takes.
     Send {
         ready: bool,
     },
+    Queue,
     Stop,
 }
 
 impl ButtonAction {
-    fn of(turn_open: bool, to_send: bool) -> Self {
-        match (turn_open, to_send) {
-            (true, false) => Self::Stop,
-            _ => Self::Send {
-                ready: to_send && !turn_open,
-            },
+    fn of(turn_open: bool, to_send: bool, on_enter: OnEnter) -> Self {
+        match (turn_open, to_send, on_enter) {
+            (true, false, _) => Self::Stop,
+            (_, false, _) | (_, _, OnEnter::Keep) => Self::Send { ready: false },
+            (true, true, OnEnter::Prompt) => Self::Queue,
+            _ => Self::Send { ready: true },
         }
     }
 }
@@ -90,6 +103,8 @@ pub struct Composer {
     /// Set while `/resume` picks: the input then filters what it lists.
     past: Option<Past>,
     turn_open: bool,
+    /// That of the text as last drawn.
+    on_enter: OnEnter,
     /// What the owner puts in the row under the input, for the next frame.
     controls: Option<AnyElement>,
     _subscription: Subscription,
@@ -122,6 +137,7 @@ impl Composer {
             dismissed: None,
             past: None,
             turn_open: false,
+            on_enter: OnEnter::Prompt,
             controls: None,
             _subscription: subscription,
         }
@@ -156,9 +172,10 @@ impl Composer {
     }
 
     /// Fills the row under the input. Called on every frame: the render takes the element.
-    pub fn set_row(&mut self, controls: AnyElement, turn_open: bool) {
+    pub fn set_row(&mut self, controls: AnyElement, turn_open: bool, on_enter: OnEnter) {
         self.controls = Some(controls);
         self.turn_open = turn_open;
+        self.on_enter = on_enter;
     }
 
     pub fn set_commands(&mut self, commands: &[Command], cx: &mut Context<Self>) {
@@ -412,24 +429,31 @@ impl Composer {
     }
 
     fn button(&self, cx: &mut Context<Self>) -> Button {
-        // The past conversation that is selected is something to send too.
-        let to_send =
-            !self.value(cx).trim().is_empty() || (self.past.is_some() && self.menu(cx).is_some());
-        match ButtonAction::of(self.turn_open, to_send) {
-            ButtonAction::Send { ready } => Button::new("send")
-                .primary()
-                .icon(IconName::ArrowUp)
-                .accessibility_label(tr("Send", "보내기"))
-                .disabled(!ready)
+        let typed = !self.value(cx).trim().is_empty();
+        let (to_send, on_enter) = match self.past {
+            None => (typed, self.on_enter),
+            // The text only filters what `/resume` lists, and `Enter` picks the selected one.
+            Some(_) if self.menu(cx).is_some() => (true, OnEnter::Act),
+            Some(_) => (typed, OnEnter::Keep),
+        };
+        let send = |id: &'static str, icon: Icon, label: &'static str| {
+            Button::new(id)
+                .icon(icon)
+                .accessibility_label(label)
                 .on_click(cx.listener(|this, _, window, cx| {
                     // The button took the focus.
                     this.focus(window, cx);
                     if !this.pick_on_enter(window, cx) {
                         cx.emit(ComposerEvent::Submit(this.value(cx)));
                     }
-                })),
+                }))
+        };
+        match ButtonAction::of(self.turn_open, to_send, on_enter) {
+            ButtonAction::Send { ready } => {
+                send("send", IconName::ArrowUp.into(), tr("Send", "보내기")).disabled(!ready)
+            }
+            ButtonAction::Queue => send("queue", Asset::ListPlus.into(), tr("Queue", "대기")),
             ButtonAction::Stop => Button::new("stop")
-                .primary()
                 .icon(IconName::Square)
                 .accessibility_label(tr("Stop", "중단"))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -437,6 +461,7 @@ impl Composer {
                     cx.emit(ComposerEvent::Cancel);
                 })),
         }
+        .primary()
         .small()
     }
 
