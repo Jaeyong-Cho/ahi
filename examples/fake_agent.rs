@@ -52,6 +52,12 @@ enum Step {
     CommandsAfter(u64),
     /// Replies with the prompt as received.
     Prompt,
+    /// Replies with the content blocks of the prompt, as ACP writes them.
+    Blocks,
+    /// Does not say that it takes images. Not in a turn.
+    NoImages,
+    /// Milliseconds until `initialize` is answered. Not in a turn.
+    SlowStart(u64),
     /// Milliseconds.
     Wait(u64),
     /// Waits until the file is there in the home directory, which the test writes.
@@ -62,6 +68,8 @@ enum Step {
     Fail(String),
     /// The turn fails because nobody is signed in.
     AuthRequired,
+    /// The turn ends as cancelled, though the client did not cancel it.
+    Cancelled,
     /// Replies with the directory of the session.
     Cwd,
     /// Replies with the process id.
@@ -87,6 +95,8 @@ enum Step {
     LoadSession(Vec<Step>),
     /// In the history of [`Step::LoadSession`]: what the user sent.
     Said(String),
+    /// In the history: an image that the user sent, its type and its bytes in base64.
+    SaidImage(String, String),
     /// The Agent can list its sessions, and has these: each an id, a title and when it was last
     /// active, as ISO 8601. One to a page.
     Listed(Vec<(String, String, String)>),
@@ -261,6 +271,11 @@ fn main() -> Result<()> {
     });
     let signed_out = steps.iter().any(|step| matches!(step, Step::SignedOut));
     let toggles = steps.iter().any(|step| matches!(step, Step::Toggle));
+    let images = !steps.iter().any(|step| matches!(step, Step::NoImages));
+    let slow_start = steps.iter().find_map(|step| match step {
+        Step::SlowStart(milliseconds) => Some(Duration::from_millis(*milliseconds)),
+        _ => None,
+    });
     let roles = steps.iter().any(|step| matches!(step, Step::Roles));
     let by_update = steps
         .iter()
@@ -337,7 +352,12 @@ fn main() -> Result<()> {
                             .and_then(|session| session.config_options)
                             .is_some_and(|options| options.boolean.is_some());
                         toggle.store(toggles && takes_boolean, Ordering::Relaxed);
-                        let mut capabilities = AgentCapabilities::new().load_session(loads);
+                        if let Some(delay) = slow_start {
+                            smol::Timer::after(delay).await;
+                        }
+                        let mut capabilities = AgentCapabilities::new()
+                            .load_session(loads)
+                            .prompt_capabilities(PromptCapabilities::new().image(images));
                         let mut response = InitializeResponse::new(request.protocol_version);
                         let mut sessions = SessionCapabilities::new();
                         if lists {
@@ -431,6 +451,11 @@ fn main() -> Result<()> {
                                 }
                                 Step::Said(text) => {
                                     SessionUpdate::UserMessageChunk(ContentChunk::new(text.into()))
+                                }
+                                Step::SaidImage(mime, data) => {
+                                    SessionUpdate::UserMessageChunk(ContentChunk::new(
+                                        ContentBlock::Image(ImageContent::new(data, mime)),
+                                    ))
                                 }
                                 Step::Tool(call) => SessionUpdate::ToolCall(call),
                                 // A session that takes this long to load.
@@ -624,6 +649,9 @@ fn main() -> Result<()> {
                                         smol::Timer::after(Duration::from_millis(10)).await;
                                     }
                                 }
+                                Step::Cancelled => {
+                                    return answer(responder, StopReason::Cancelled);
+                                }
                                 Step::AwaitCancel => {
                                     let _ = cancelled.recv().await;
                                 }
@@ -631,6 +659,9 @@ fn main() -> Result<()> {
                                 | Step::CommandsAfter(_)
                                 | Step::LoadSession(_)
                                 | Step::Said(_)
+                                | Step::SaidImage(..)
+                                | Step::NoImages
+                                | Step::SlowStart(_)
                                 | Step::Listed(_)
                                 | Step::Named(_)
                                 | Step::ModelId(_)
@@ -654,6 +685,7 @@ fn main() -> Result<()> {
                                     ))?
                                 }
                                 Step::Prompt => reply(prompt.clone())?,
+                                Step::Blocks => reply(serde_json::to_string(&request.prompt)?)?,
                                 Step::Ahi(args) => {
                                     let output = smol::process::Command::new("ahi-cli")
                                         .args(args.iter().map(|arg| {
