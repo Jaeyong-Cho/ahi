@@ -9,6 +9,17 @@ pub struct Panes {
     left: Tab,
     /// The Child of `left` that has the focus, unless `left` has it.
     pane: Option<SessionId>,
+    /// The Pane that had the focus before it went elsewhere.
+    last: Option<SessionId>,
+}
+
+/// Where the keys move the focus to: the left, the Pane below or above, or back to a Pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    Left,
+    Down,
+    Up,
+    Right,
 }
 
 impl Panes {
@@ -22,21 +33,25 @@ impl Panes {
             Some((parent, id)) => Self {
                 left: Tab::Session(parent),
                 pane: Some(id),
+                last: None,
             },
             None => Self {
                 left: tab,
                 pane: None,
+                last: None,
             },
         }
     }
 
     /// As [`Panes::new`], but what is on the left already stays there.
     pub fn select(&mut self, tab: Tab, registry: &Registry) {
+        let last = self.pane.or(self.last);
         if tab == self.left {
             self.pane = None;
         } else {
             *self = Self::new(tab, registry);
         }
+        self.last = last;
     }
 
     pub fn left(&self) -> Tab {
@@ -61,12 +76,26 @@ impl Panes {
             .collect()
     }
 
+    /// The tab that the focus goes to, unless there is nowhere to go that way.
+    pub fn toward(&self, toward: Toward, registry: &Registry) -> Option<Tab> {
+        let children = self.children(registry);
+        let at = |pane| children.iter().position(|&child| Some(child) == pane);
+        let to = match (toward, at(self.pane)) {
+            (Toward::Left, Some(_)) => return Some(self.left),
+            (Toward::Down, Some(here)) => children.get(here + 1),
+            (Toward::Up, Some(here)) => children.get(here.checked_sub(1)?),
+            (Toward::Right, None) => children.get(at(self.last).unwrap_or(0)),
+            _ => None,
+        };
+        to.copied().map(Tab::Session)
+    }
+
     /// Follows a change of the Registry. `false` when the left is gone, and another tab is to be
     /// selected.
     pub fn settle(&mut self, registry: &Registry) -> bool {
         let there = |id| registry.session(id).is_some_and(|session| session.open);
         if self.pane.is_some_and(|id| !there(id)) {
-            self.pane = None;
+            self.last = self.pane.take();
         }
         let Tab::Session(left) = self.left else {
             return registry.space_holding(self.left).is_some();

@@ -2,7 +2,7 @@
 
 mod common;
 
-use ahi::panes::Panes;
+use ahi::panes::{Panes, Toward};
 use ahi::protocol::Message;
 use ahi::registry::{Registry, SessionId, SpaceId, Tab, Terminal, TerminalId};
 use common::fake;
@@ -72,6 +72,14 @@ impl Window {
 
     fn new_panes(&self, session: SessionId) -> Panes {
         Panes::new(Tab::Session(session), &self.registry)
+    }
+
+    /// Moves the focus as the window does, and tells where it is then.
+    fn go(&self, panes: &mut Panes, toward: Toward) -> Tab {
+        if let Some(tab) = panes.toward(toward, &self.registry) {
+            panes.select(tab, &self.registry);
+        }
+        panes.focused()
     }
 
     /// The left, the Panes and the focus.
@@ -185,4 +193,62 @@ fn a_terminal_has_no_pane() {
     let panes = Panes::new(tab, &window.registry);
 
     assert_eq!(window.shown(&panes), (tab, vec![], tab));
+}
+
+#[test]
+fn down_and_up_go_through_the_panes_and_stop_at_the_ends() {
+    let window = Window::new();
+    let (a, b) = (Tab::Session(window.a), Tab::Session(window.b));
+    let mut panes = window.new_panes(window.a);
+
+    assert_eq!(window.go(&mut panes, Toward::Up), a);
+    assert_eq!(window.go(&mut panes, Toward::Down), b);
+    assert_eq!(window.go(&mut panes, Toward::Down), b);
+    assert_eq!(window.go(&mut panes, Toward::Up), a);
+}
+
+#[test]
+fn left_goes_to_the_left_and_right_back_to_the_pane_that_last_had_the_focus() {
+    let window = Window::new();
+    let (root, b) = (Tab::Session(window.root), Tab::Session(window.b));
+    let mut panes = window.new_panes(window.b);
+
+    assert_eq!(window.go(&mut panes, Toward::Left), root);
+    // Nothing is further left, or above or below the left.
+    for toward in [Toward::Left, Toward::Up, Toward::Down] {
+        assert_eq!(window.go(&mut panes, toward), root);
+    }
+    assert_eq!(window.go(&mut panes, Toward::Right), b);
+    assert_eq!(window.go(&mut panes, Toward::Right), b);
+
+    // Also where a click took the focus to the left, or another tab was looked at.
+    window.select(&mut panes, window.root);
+    window.select(&mut panes, window.other);
+    window.select(&mut panes, window.root);
+    assert_eq!(window.go(&mut panes, Toward::Right), b);
+}
+
+#[test]
+fn right_goes_to_the_top_pane_when_none_had_the_focus_or_the_last_is_gone() {
+    let mut window = Window::new();
+    let a = Tab::Session(window.a);
+    let mut panes = window.new_panes(window.root);
+    assert_eq!(window.go(&mut panes, Toward::Right), a);
+
+    // `a` had the focus before `b`, which closes while it has it.
+    window.go(&mut panes, Toward::Left);
+    window.select(&mut panes, window.b);
+    window.close(window.b);
+    assert!(panes.settle(&window.registry));
+    assert_eq!(window.go(&mut panes, Toward::Right), a);
+}
+
+#[test]
+fn the_focus_moves_nowhere_without_panes() {
+    let window = Window::new();
+    let panes = window.new_panes(window.other);
+
+    for toward in [Toward::Left, Toward::Down, Toward::Up, Toward::Right] {
+        assert_eq!(panes.toward(toward, &window.registry), None);
+    }
 }
