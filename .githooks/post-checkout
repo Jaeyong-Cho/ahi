@@ -6,6 +6,9 @@ main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 built=$main/target/release/build
 [[ $1 =~ ^0+$ && $PWD != "$main" && ! -e target && -d $built ]] || exit 0
 mkdir -p target/release
+# Names this state of them, for `keep_units` of scripts/ticket-gate.sh.
+[[ -e $built.id ]] || uuidgen >"$built.id"
+cp "$built.id" target/release/
 # `-c` clones on APFS, which takes seconds and no space. Elsewhere it fails, and cargo compiles.
 /bin/cp -cRp "$built" target/release/ 2>/dev/null || rm -rf target
 rm -rf target/release/build/ahi
