@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::language::tr;
+use crate::{block::unreadable_mockups, language::tr};
 
 /// Markdown, and the questions that are answered together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +147,10 @@ impl TryFrom<Written> for Question {
     fn try_from(written: Written) -> Result<Self, String> {
         if written.questions.is_empty() {
             return Err(tr("`questions` is empty", "`questions`가 비어 있습니다").into());
+        }
+        let unreadable = unreadable_mockups([written.body.as_str()]);
+        if !unreadable.is_empty() {
+            return Err(unreadable.join("\n"));
         }
         let questions: Result<_, _> = written.questions.into_iter().map(field).collect();
         Ok(Question {

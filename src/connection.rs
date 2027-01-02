@@ -212,6 +212,8 @@ pub enum Event {
     Started(AcpSession),
     /// A prompt of the user is on its way.
     Prompted(String),
+    /// A prompt that has the Agent correct a Mockup is on its way. From the Server.
+    Corrected(String),
     ReplyChunk(String),
     ToolCalled(ToolCall),
     ToolCallUpdated(ToolCallUpdate),

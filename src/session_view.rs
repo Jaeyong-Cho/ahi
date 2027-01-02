@@ -32,6 +32,7 @@ use smol::channel::Sender;
 
 use crate::composer::{Composer, ComposerEvent};
 use crate::diagram_view::Diagrams;
+use crate::mockup_view::Mockups;
 use crate::model_picker::{self, Picker};
 use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
@@ -84,6 +85,7 @@ pub struct SessionView {
     /// Whether the conversation stays at its end as it grows. Scrolling away from it stops that.
     following: bool,
     diagrams: Diagrams,
+    mockups: Mockups,
     /// Whether each tool call that the user clicked is open, by its id. Kept here, as the window
     /// forgets what it does not draw.
     chosen: HashMap<String, bool>,
@@ -149,6 +151,7 @@ impl SessionView {
             scroll: ScrollHandle::new(),
             following: true,
             diagrams: Diagrams::new(cx),
+            mockups: Mockups::default(),
             chosen: HashMap::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
@@ -648,10 +651,7 @@ impl SessionView {
                 this.child(
                     TextView::markdown(("question", index), question.body.clone())
                         .style(reply_style())
-                        .markdown_extensions(
-                            self.diagrams
-                                .extend(MarkdownExtensions::default().raw_html(false), true),
-                        ),
+                        .markdown_extensions(self.blocks(index, true)),
                 )
             })
             .map(|this| match outcome {
@@ -659,6 +659,13 @@ impl SessionView {
                 None => this.children(self.forms.get(&id).map(|(form, _)| form.clone())),
             })
             .into_any_element()
+    }
+
+    /// What has the Markdown of the item `index` show its Blocks.
+    fn blocks(&self, index: usize, ended: bool) -> MarkdownExtensions {
+        let markdown = MarkdownExtensions::default().raw_html(false);
+        let markdown = self.diagrams.extend(markdown, ended);
+        self.mockups.extend(markdown, index, ended)
     }
 
     fn answer(&self, request: u64, choice: &str) {
@@ -685,12 +692,17 @@ impl SessionView {
                 .bg(cx.theme().muted)
                 .child(text.clone())
                 .into_any_element(),
+            Item::Correction(_) => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(
+                    "Asked the Agent to correct a Mockup.",
+                    "Agent에게 Mockup을 고쳐 달라고 요청했습니다.",
+                ))
+                .into_any_element(),
             Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
                 .style(reply_style())
-                .markdown_extensions(
-                    self.diagrams
-                        .extend(MarkdownExtensions::default().raw_html(false), *ended),
-                )
+                .markdown_extensions(self.blocks(index, *ended))
                 .into_any_element(),
             Item::Guidance(guidance) => v_flex()
                 .px_3()
@@ -1121,7 +1133,7 @@ impl Render for SessionView {
                 // The least it takes to show all of the card, or its top when it does not fit.
                 _ => self.scroll.scroll_to_item(index),
             }
-        } else if std::mem::take(&mut self.toggled) {
+        } else if std::mem::take(&mut self.toggled) | self.mockups.take_toggled() {
             self.following = false;
             self.pinned = false;
         } else {

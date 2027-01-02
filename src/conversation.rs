@@ -5,9 +5,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::block::unreadable_mockups;
 use crate::connection::{Command, Event};
 use crate::guidance::Guidance;
 use crate::question::{Answer, Question};
+
+/// How every prompt starts that ahi itself writes to have a Mockup corrected. By it a replayed
+/// history tells that one from what the user sent.
+const CORRECTION: &str = "[ahi mockup correction]";
 
 /// As stored, one on a line of a transcript: a kind that a version does not know is left out of
 /// what it reads.
@@ -16,6 +21,8 @@ use crate::question::{Answer, Question};
 pub enum Item {
     /// What the user sent.
     User(String),
+    /// What ahi sent to have the Agent correct a Mockup that cannot be read.
+    Correction(String),
     /// Markdown the Agent wrote in one turn, up to a tool call. It grows until `ended`.
     Reply {
         text: String,
@@ -276,6 +283,30 @@ impl Conversation {
             })
     }
 
+    /// The prompt that has the Agent correct the Mockups of its Replies to the latest prompt of
+    /// the user that cannot be read. `None` when all can be, or once it was asked to.
+    pub fn correction_due(&self) -> Option<String> {
+        let mut turns = self.items.rsplit(|item| matches!(item, Item::User(_)));
+        let since_user = turns.next()?;
+        if since_user
+            .iter()
+            .any(|item| matches!(item, Item::Correction(_)))
+        {
+            return None;
+        }
+        let errors = unreadable_mockups(since_user.iter().filter_map(|item| match item {
+            Item::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        }));
+        (!errors.is_empty()).then(|| {
+            format!(
+                "{CORRECTION}\nahi could not read a Mockup that you wrote. Write each one below \
+                 again, corrected, in a `mockup` block.\n\n- {}",
+                errors.join("\n- ")
+            )
+        })
+    }
+
     /// Whether model settings wait for the Agent.
     pub fn applying(&self) -> bool {
         self.applying > 0
@@ -383,6 +414,10 @@ impl Conversation {
                 self.working = true;
                 self.loading = true;
             }
+            Event::Recalled(text) if text.starts_with(CORRECTION) => {
+                self.end_reply();
+                self.items.push(Item::Correction(text));
+            }
             Event::Recalled(text) => match self.items.last_mut() {
                 // The blocks of one message.
                 Some(Item::User(sent)) => {
@@ -400,12 +435,8 @@ impl Conversation {
                 self.close();
                 self.applying = applying;
             }
-            Event::Prompted(text) => {
-                self.working = true;
-                self.unseen = true;
-                self.turn_end = None;
-                self.items.push(Item::User(text));
-            }
+            Event::Prompted(text) => self.start_turn(Item::User(text)),
+            Event::Corrected(text) => self.start_turn(Item::Correction(text)),
             Event::ReplyChunk(chunk) => match self.items.last_mut() {
                 Some(Item::Reply { text, ended: false }) => text.push_str(&chunk),
                 _ => self.items.push(Item::Reply {
@@ -526,6 +557,13 @@ impl Conversation {
                 }
             }
         }
+    }
+
+    fn start_turn(&mut self, prompt: Item) {
+        self.working = true;
+        self.unseen = true;
+        self.turn_end = None;
+        self.items.push(prompt);
     }
 
     /// Keeps how the open turn, if there is one, ends.

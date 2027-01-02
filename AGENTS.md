@@ -2,8 +2,9 @@
 
 - `src/lib.rs` holds what does not depend on GPUI. `tests/` tests it.
 - `src/main.rs` and the modules it declares are the UI.
-- `src/block.rs` turns a Reply into Blocks, and `src/block/diagram.rs` a mermaid diagram into a
-  Scene. `src/diagram_view.rs` only paints Scenes.
+- `src/block.rs` turns a Reply into Blocks, `src/block/diagram.rs` a mermaid diagram into a Scene,
+  and `src/block/mockup.rs` the JSON of a Mockup into its nodes. `src/diagram_view.rs` only paints
+  Scenes, and `src/mockup_view.rs` only draws those nodes.
 - `src/terminal.rs` runs the shell of a Terminal and emulates it, for the Server alone. The window
   holds what `src/screen.rs` says it shows and the selection, `src/terminal_view.rs` paints that,
   and `src/keys.rs` turns its keys, mouse, pastes and input method composition into bytes.
