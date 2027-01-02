@@ -1,6 +1,6 @@
 #!/bin/bash
-# The check before a merge into `develop`: `cargo test`, unless the branch changed only files that
-# neither the build nor a test reads. Arguments go to `cargo test`.
+# The check before a merge into `develop`: the format and `cargo test`, unless the branch changed only
+# files that neither the build nor a test reads. Arguments go to `cargo test`.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -13,6 +13,7 @@ if [[ -n $changed ]] && ! grep -qvE '^(docs|\.github|\.githooks)/|^[^/]+\.md$|^\
   echo 'Nothing that the build or a test reads has changed: no tests to run.'
   exit 0
 fi
+cargo fmt --check
 # ahi alone is built unoptimised and incrementally, so that an edit rebuilds its tests in seconds.
 # The release build and CI stay optimised, and the dependencies are used as they are.
 exec cargo test --release --locked \
