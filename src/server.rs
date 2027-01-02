@@ -196,7 +196,7 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
 /// with the Server, of that process id.
 #[cfg(windows)]
 pub(crate) fn run_in_job(mut args: crate::cli::Args) -> std::process::ExitCode {
-    let server = args.next().and_then(|id| id.to_str()?.parse().ok());
+    let server = args.next().and_then(|id| id.to_str()?.parse::<u32>().ok());
     let (Some(server), Some(program)) = (server, args.next()) else {
         return std::process::ExitCode::FAILURE;
     };
