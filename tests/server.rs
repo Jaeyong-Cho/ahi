@@ -22,7 +22,10 @@ use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
 use ahi::protocol::Closing;
 use ahi::protocol::{Choices, Ending, ListedAgent, PastConversation, ReadOnly, Request, VERSION};
 use ahi::question::Answer;
-use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
+#[cfg(unix)]
+use ahi::registry::Space;
+use ahi::registry::{Change, Registry, Session, SessionId, SpaceId, Tab, TerminalId};
+#[cfg(unix)]
 use ahi::screen::Size;
 #[cfg(unix)]
 use ahi::screen::{Color, Modes, Mouse, Place, Report, Screen, Shape, Span};
@@ -238,10 +241,12 @@ impl Window {
         self.until_screen(terminal, |screen| screen.contains(prompt));
     }
 
+    #[cfg(unix)]
     fn type_in(&self, terminal: TerminalId, text: &str) {
         self.type_at(terminal, text, Size::default());
     }
 
+    #[cfg(unix)]
     fn type_at(&self, terminal: TerminalId, text: &str, size: Size) {
         self.client.send(Request::Input {
             terminal,
@@ -1281,23 +1286,20 @@ fn a_typed_directory_of_the_server_makes_a_space_and_a_wrong_one_a_problem() {
     let mut window = Window::of((client, snapshot));
     let project = home.0.path().join("proj");
 
-    // The home of Windows is that of the user, whatever the environment says.
-    let typed = if cfg!(windows) {
-        project.clone()
-    } else {
-        "~/proj/".into()
-    };
-    let typed = window.space(&typed);
-    assert_eq!(window.registry.space(typed).unwrap().directory, project);
     window.client.send(Request::AddSpace {
         directory: "~/porj".into(),
     });
     window.next();
     let refused = window.registry.refused().unwrap();
     assert!(refused.contains("porj"), "{refused}");
-    let relative = window.space(Path::new("proj"));
-    assert_eq!(window.registry.space(relative).unwrap().directory, project);
-    assert_eq!(window.registry.refused(), None);
+    // A test has no home of its own on Windows, whose system tells it whatever the environment says.
+    if cfg!(unix) {
+        for typed in ["~/proj/", "proj"] {
+            let space = window.space(Path::new(typed));
+            assert_eq!(window.registry.space(space).unwrap().directory, project);
+        }
+        assert_eq!(window.registry.refused(), None);
+    }
 }
 
 #[cfg(unix)] // Windows has no Terminal yet.
@@ -5010,6 +5012,7 @@ impl Window {
         }
     }
 
+    #[cfg(unix)]
     /// The Terminals of each Space.
     fn terminals(&self) -> Vec<Vec<TerminalId>> {
         let spaces = self.registry.spaces().iter();
@@ -5019,6 +5022,7 @@ impl Window {
     }
 }
 
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn two_new_spaces_are_both_in_the_home_directory_and_every_window_sees_two() {
     let home = Home::new("[]");
@@ -5186,6 +5190,7 @@ fn what_was_stored_without_space_ids_is_restored_as_a_space_a_directory() {
     }
 }
 
+#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn conversations_stored_without_space_ids_stay_in_their_space_when_it_moves() {
     let home = Home::new("[]");
@@ -5234,6 +5239,7 @@ fn a_child_session_is_opened_in_the_space_of_its_parent() {
     }
 }
 
+#[cfg(unix)] // Windows takes the home directory from the system, so a test has none of its own.
 #[test]
 fn a_directory_is_added_as_the_oldest_open_space_that_is_in_it() {
     let home = Home::new("[]");
@@ -5272,12 +5278,14 @@ fn a_new_space_whose_shell_does_not_start_is_not_there_and_the_window_is_told_wh
     assert!(home.window().registry.spaces().is_empty());
 }
 
+#[cfg(unix)]
 /// What each Space is called, in the order they were made.
 fn space_names(window: &Window) -> Vec<String> {
     window.registry.spaces().iter().map(Space::name).collect()
 }
 
 impl Window {
+    #[cfg(unix)]
     fn until_names(&mut self, expected: &[&str]) {
         while space_names(self) != expected {
             self.next();
@@ -5285,6 +5293,7 @@ impl Window {
     }
 }
 
+#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn a_space_is_named_after_where_its_first_tab_now_is_and_home_is_a_tilde() {
     let home = Home::new("[]");
@@ -5331,6 +5340,7 @@ fn a_space_keeps_its_name_while_another_tab_moves_and_takes_that_of_the_next_wit
     window.until_names(&["other"]);
 }
 
+#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn a_directory_is_added_as_the_space_that_is_now_there() {
     let home = Home::new("[]");
@@ -5480,6 +5490,7 @@ impl Window {
         }
     }
 
+    #[cfg(unix)]
     /// Waits for a line that is `line`, then clears the screen.
     fn until_line(&mut self, terminal: TerminalId, line: &str) {
         self.until_screen(terminal, |screen| screen.lines().any(|l| l == line));
@@ -6094,6 +6105,7 @@ fn problem(window: &mut Window) -> String {
     }
 }
 
+#[cfg(unix)]
 /// Moves the shell of the Terminal to `directory`, which is made.
 fn cd(window: &mut Window, terminal: TerminalId, directory: &Path) {
     let directory = directory.display();
@@ -6103,10 +6115,12 @@ fn cd(window: &mut Window, terminal: TerminalId, directory: &Path) {
 }
 
 impl Window {
+    #[cfg(unix)]
     fn space_of_tab(&self, tab: Tab) -> SpaceId {
         self.registry.space_holding(tab).unwrap().id
     }
 
+    #[cfg(unix)]
     /// A new Terminal in the Space, opened with `from` in front.
     fn terminal_from(&mut self, space: SpaceId, from: Option<Tab>) -> TerminalId {
         self.client.send(Request::OpenTerminal { space, from });
@@ -6123,6 +6137,7 @@ impl Window {
         }
     }
 
+    #[cfg(unix)]
     /// Where the shell of the Terminal is, as it says.
     fn pwd(&mut self, terminal: TerminalId) -> PathBuf {
         self.type_in(terminal, "clear; echo \"at=$(pwd -P)=\"\r");
@@ -6365,6 +6380,7 @@ fn a_new_agent_works_where_the_tab_in_front_is_a_shell_or_a_session() {
     assert_eq!(window.pwd(new), sub);
 }
 
+#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn each_window_and_each_space_follows_the_tab_that_it_names() {
     let home = Home::new("[]");
@@ -6430,6 +6446,7 @@ fn a_new_tab_opens_at_home_once_the_directory_of_the_tab_in_front_is_gone() {
     assert_eq!(window.pwd(new), home.0.path().canonicalize().unwrap());
 }
 
+#[cfg(unix)] // Windows tells no directory of a shell yet.
 #[test]
 fn a_restored_shell_whose_directory_is_gone_starts_at_home() {
     let home = Home::new("[]");
