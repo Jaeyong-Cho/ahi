@@ -115,7 +115,7 @@ mod install {
         let ending = if cfg!(target_os = "macos") {
             "/Applications/ahi.app"
         } else {
-            ".local/bin/ahi"
+            ".local/bin/ahi-app"
         };
         assert!(app.ends_with(ending), "{app:?}");
     }
