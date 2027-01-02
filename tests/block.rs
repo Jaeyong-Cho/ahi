@@ -541,6 +541,174 @@ fn the_series_of_an_xy_chart_differ_in_color_and_the_legend_follows() {
 }
 
 #[test]
+fn a_state_diagram_has_its_states_and_transitions_in_place() {
+    let scene = scene(
+        "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy : go\n  Busy --> Busy : tick\n  \
+         Busy --> [*]",
+    );
+    let (start, end) = (node(&scene, "root_start"), node(&scene, "root_end"));
+    let (idle, busy) = (node(&scene, "Idle"), node(&scene, "Busy"));
+    assert!(start.bounds.y < idle.bounds.y && idle.bounds.y < busy.bounds.y);
+    assert!(busy.bounds.y < end.bounds.y);
+    assert!(on_border(idle, edge(&scene, "Idle", "Busy").points[0]));
+    assert!(on_border(busy, edge(&scene, "Busy", "Busy").points[0]));
+    let mut texts = texts(&scene);
+    texts.sort();
+    assert_eq!(texts, ["Busy", "Idle", "go", "tick"]);
+    // A dot to start from, and a ring around a dot to end at.
+    let foreground = |fill| fill == Some(Color::Foreground);
+    let dots = |node: &Node| {
+        let b = node.bounds;
+        scene
+            .marks
+            .iter()
+            .filter(|mark| {
+                matches!(mark, Mark::Path { commands, fill, .. }
+                if foreground(*fill) && matches!(commands[0], Command::Move((x, y))
+                    if x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height))
+            })
+            .count()
+    };
+    assert_eq!((dots(start), dots(end)), (1, 1));
+    assert_eq!(
+        colors(&scene, "root_end", "go").0,
+        Color::Background,
+        "no ring"
+    );
+}
+
+#[test]
+fn a_self_transition_starts_and_ends_on_its_state() {
+    for source in [
+        "stateDiagram-v2\n  Draft --> Draft : edit\n  Draft --> c",
+        "stateDiagram-v2\n  direction LR\n  Draft --> Draft : edit\n  Draft --> c",
+        "stateDiagram-v2\n  direction LR\n  state Draft {\n    a --> b\n  }\n  Draft --> Draft",
+    ] {
+        let scene = scene(source);
+        let points = &edge(&scene, "Draft", "Draft").points;
+        let draft = node(&scene, "Draft");
+        for point in [points[0], points[points.len() - 1]] {
+            assert!(on_border(draft, point), "{points:?} {:?}", draft.bounds);
+        }
+    }
+}
+
+#[test]
+fn composite_states_hold_their_states_under_their_titles() {
+    let scene =
+        scene("stateDiagram-v2\n  state Outer {\n    state Inner {\n      a --> b\n    }\n  }");
+    let inside = |inner: &str, outer: &str| {
+        let (i, o) = (node(&scene, inner).bounds, node(&scene, outer).bounds);
+        assert!(
+            i.x >= o.x && i.x + i.width <= o.x + o.width,
+            "{inner} {outer}"
+        );
+        assert!(
+            i.y >= o.y && i.y + i.height <= o.y + o.height,
+            "{inner} {outer}"
+        );
+    };
+    inside("Inner", "Outer");
+    inside("a", "Inner");
+    inside("b", "Inner");
+    assert!(texts(&scene).contains(&"Outer") && texts(&scene).contains(&"Inner"));
+    // The outer box first, so that it covers nothing.
+    let ids: Vec<_> = scene.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids[..2], ["Outer", "Inner"], "{ids:?}");
+}
+
+#[test]
+fn an_empty_composite_state_is_an_ordinary_state() {
+    for (body, name) in [
+        ("state C { }", "C"),
+        ("state C {\n  }", "C"),
+        ("state C {\n    %% later\n  }", "C"),
+        ("state \"Long { } name\" as C { }", "Long { } name"),
+        ("state Outer {\n    state C {\n    }\n  }", "C"),
+    ] {
+        let scene = scene(&format!(
+            "stateDiagram-v2\n  {body}\n  [*] --> C\n  C --> D : {{ }}"
+        ));
+        let c = node(&scene, "C");
+        assert!(c.bounds.height > 24.0, "{body}: {:?}", c.bounds);
+        let into = edge(&scene, "C", "D").points[0];
+        assert!(on_border(c, into), "{body}: {into:?} {:?}", c.bounds);
+        let texts = texts(&scene);
+        assert!(texts.contains(&name) && texts.contains(&"{ }"), "{texts:?}");
+    }
+    // A note keeps its braces.
+    let scene =
+        scene("stateDiagram-v2\n  a --> b\n  note right of a\n    state x {\n    }\n  end note");
+    assert!(texts(&scene).contains(&"state x {"), "{:?}", texts(&scene));
+}
+
+#[test]
+fn a_state_has_its_descriptions_and_notes() {
+    let scene = scene(
+        "stateDiagram-v2\n  state \"Long name\" as A\n  B : title\n  B : body\n  A --> B\n  \
+         note right of A\n    first\n    second\n  end note",
+    );
+    for text in ["Long name", "title", "body", "first", "second"] {
+        assert!(texts(&scene).contains(&text), "{text}: {:?}", texts(&scene));
+    }
+    assert!(text_at(&scene, "title").1 < text_at(&scene, "body").1);
+    assert!(scene.marks.iter().any(|mark| matches!(
+        mark,
+        Mark::Path {
+            fill: Some(Color::Note),
+            ..
+        }
+    )));
+    // The box around a note and its state is not drawn.
+    assert_eq!(scene.nodes.len(), 3);
+}
+
+#[test]
+fn a_choice_a_fork_and_a_join_have_their_shapes() {
+    let scene = scene(
+        "stateDiagram-v2\n  state c <<choice>>\n  state f <<fork>>\n  state j <<join>>\n  \
+         c --> f\n  f --> a\n  f --> b\n  a --> j\n  b --> j",
+    );
+    assert!(texts(&scene).iter().all(|t| *t == "a" || *t == "b"));
+    assert!(
+        paths_in(&scene, node(&scene, "c"))
+            .iter()
+            .any(|path| matches!(
+                path,
+                [
+                    Command::Move(_),
+                    Command::Line(_),
+                    Command::Line(_),
+                    Command::Line(_),
+                    Command::Close
+                ]
+            ))
+    );
+    for id in ["f", "j"] {
+        let bar = node(&scene, id).bounds;
+        assert!(bar.width > 3.0 * bar.height, "{bar:?}");
+        assert!(paths_in(&scene, node(&scene, id)).iter().any(|path| {
+            scene.marks.iter().any(|mark| {
+                matches!(mark,
+                Mark::Path { commands, fill: Some(Color::Foreground), .. } if commands == path)
+            })
+        }));
+    }
+}
+
+#[test]
+fn the_focus_of_a_state_diagram_stands_out_without_a_class_of_its_own() {
+    let scene = scene(
+        "stateDiagram-v2\n  a:::focus --> b\n  b --> c\n  class c focus\n  \
+         classDef hot fill:#fde8d8\n  class b hot",
+    );
+    let focus = (Color::Primary, Color::PrimaryForeground);
+    assert_eq!(colors(&scene, "a", "a"), focus);
+    assert_eq!(colors(&scene, "b", "b").0, Color::Rgb(0xfde8d8));
+    assert_eq!(colors(&scene, "c", "c"), focus);
+}
+
+#[test]
 fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
     let scene = scene(
         "flowchart TD\n  A@{ shape: brace, label: \"why\" } --> B@{ shape: text, label: \"note\" }\n  \
@@ -552,7 +720,13 @@ fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
 
 #[test]
 fn a_diagram_with_nothing_in_it_says_so() {
-    for source in ["flowchart TD", "sequenceDiagram", "pie", "xychart-beta"] {
+    for source in [
+        "flowchart TD",
+        "sequenceDiagram",
+        "pie",
+        "xychart-beta",
+        "stateDiagram-v2\n",
+    ] {
         assert_eq!(
             diagram::build(source, measure()).unwrap_err(),
             "there is nothing to draw",

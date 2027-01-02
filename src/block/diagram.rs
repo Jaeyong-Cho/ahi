@@ -4,8 +4,10 @@ mod flowchart;
 mod paint;
 mod pie;
 mod sequence;
+mod state;
 mod xychart;
 
+use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
@@ -32,14 +34,26 @@ pub struct Rect {
     pub height: f64,
 }
 
-/// A node of a flowchart, or a participant of a sequence diagram.
+impl Rect {
+    fn middle(self) -> Point {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// How far along a ray from its middle, in lengths of `ray`, it ends.
+    fn reach(self, ray: Point) -> f64 {
+        let (w, h) = (self.width / 2.0, self.height / 2.0);
+        reach(ray, &[[-w, -h], [w, -h], [w, h], [-w, h]])
+    }
+}
+
+/// A node of a flowchart or a state diagram, or a participant of a sequence diagram.
 #[derive(Clone, Debug)]
 pub struct Node {
     pub id: String,
     pub bounds: Rect,
 }
 
-/// An edge of a flowchart, or a message of a sequence diagram.
+/// An edge of a flowchart, a transition of a state diagram, or a message of a sequence diagram.
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub from: String,
@@ -131,8 +145,8 @@ pub struct Scene {
     pub marks: Vec<Mark>,
 }
 
-/// The Scene of a mermaid flowchart, sequence diagram, pie chart or XY chart, or why there is
-/// none.
+/// The Scene of a mermaid flowchart, sequence diagram, state diagram, pie chart or XY chart, or
+/// why there is none.
 pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     // Mermaid sizes a flowchart for 14px and a sequence diagram for 16px. Both are read at 16px.
     let site = SourcePresentationConfig::from_value(serde_json::json!({
@@ -150,15 +164,24 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     });
     // The layout holds coordinates only. Labels, values and arrow styles are in the semantic
     // model.
-    let model = SemanticParser::new()
-        .parse_diagram_sync(source)
-        .map_err(|error| error.to_string())?
-        .model;
+    let parse = |source: &str| {
+        SemanticParser::new()
+            .parse_diagram_sync(source)
+            .map(|parsed| parsed.model)
+            .map_err(|error| error.to_string())
+    };
+    let mut model = parse(source)?;
+    let mut source = Cow::Borrowed(source);
+    if let SemanticDiagramModel::State(_) = model {
+        source = Cow::Owned(state::without_empty_bodies(&source));
+        model = parse(&source)?;
+    }
     let empty = match &model {
         SemanticDiagramModel::Flowchart(model) => {
             model.nodes.is_empty() && model.subgraphs.is_empty()
         }
         SemanticDiagramModel::Sequence(model) => model.actor_order.is_empty(),
+        SemanticDiagramModel::State(model) => model.nodes.is_empty(),
         SemanticDiagramModel::Pie(model) => model.sections.is_empty(),
         SemanticDiagramModel::XyChart(model) => model.plots.is_empty(),
         _ => false,
@@ -169,7 +192,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
     let output = Renderer::new()
         .with_presentation_engine(MermaidEngine::new().with_site_config(site))
         .render(RenderRequest::layout_json(
-            source,
+            &source,
             OperationControl::new(),
             SvgRequest::default().with_environment(environment),
         ))
@@ -194,6 +217,9 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         (Layout::SequenceDiagram(layout), SemanticDiagramModel::Sequence(model)) => {
             sequence::draw(&mut draft, layout, model)
         }
+        (Layout::StateDiagramV2(layout), SemanticDiagramModel::State(model)) => {
+            state::draw(&mut draft, layout, model)
+        }
         (Layout::PieDiagram(layout), SemanticDiagramModel::Pie(model)) => {
             pie::draw(&mut draft, layout, model)
         }
@@ -202,7 +228,9 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
         }
         _ => {
             return Err(
-                "only flowcharts, sequence diagrams, pie charts and XY charts are drawn".into(),
+                "only flowcharts, sequence diagrams, state diagrams, pie charts and XY charts are \
+                 drawn"
+                    .into(),
             );
         }
     }
@@ -210,6 +238,7 @@ pub fn build(source: &str, measure: Measure) -> Result<Scene, String> {
 }
 
 const TEXT: f64 = 16.0;
+const LINE_HEIGHT: f64 = TEXT * 1.5;
 
 #[derive(Deserialize)]
 struct Output {
@@ -220,6 +249,7 @@ struct Output {
 enum Layout {
     FlowchartV2(flowchart::Layout),
     SequenceDiagram(sequence::Layout),
+    StateDiagramV2(state::Layout),
     PieDiagram(pie::Layout),
     XyChartDiagram(xychart::Layout),
 }
@@ -372,6 +402,18 @@ impl Draft {
         let lines = self.wrap(text, width);
         let above = (lines.len() as f64 - 1.0) / 2.0 * line_height;
         self.paragraph(&lines, (middle.0, middle.1 - above), line_height, color);
+    }
+
+    /// The label of an edge, over what it crosses.
+    fn edge_label(&mut self, at: Placed, text: &str) {
+        let behind = Rect {
+            x: at.x - at.width / 2.0 - 2.0,
+            y: at.y - at.height / 2.0,
+            width: at.width + 4.0,
+            height: at.height,
+        };
+        self.rect(behind, 2.0, Some(Color::Background), None);
+        self.label((at.x, at.y), text, at.width, LINE_HEIGHT, Color::Muted);
     }
 
     /// The lines of `text`, broken where it says to and between words where it is wider than
@@ -549,6 +591,47 @@ fn through(points: &[Point]) -> Vec<Command> {
             _ => Command::Line(point),
         })
         .collect()
+}
+
+/// The point of a node's border on the way from its `middle` to `toward`. `reach` says how far
+/// along that way the border is.
+fn border_toward(middle: Point, toward: Point, reach: impl FnOnce(Point) -> f64) -> Point {
+    let (dx, dy) = (toward.0 - middle.0, toward.1 - middle.1);
+    let reach = reach((dx, dy));
+    if reach.is_finite() {
+        (middle.0 + dx * reach, middle.1 + dy * reach)
+    } else {
+        toward
+    }
+}
+
+/// How far along a ray from the origin, in lengths of `ray`, it leaves the polygon of `corners`.
+fn reach((dx, dy): Point, corners: &[[f64; 2]]) -> f64 {
+    let sides = corners.iter().zip(corners.iter().cycle().skip(1));
+    sides
+        .filter_map(|([ax, ay], [bx, by])| {
+            let (ex, ey) = (bx - ax, by - ay);
+            let cross = dx * ey - dy * ex;
+            let along_ray = (ax * ey - ay * ex) / cross;
+            let along_side = (ax * dy - ay * dx) / cross;
+            (cross != 0.0 && along_ray >= 0.0 && (-1e-9..=1.0 + 1e-9).contains(&along_side))
+                .then_some(along_ray)
+        })
+        .fold(f64::NAN, f64::max)
+}
+
+/// The layout's points are control points of mermaid's curve: smooth through their midpoints.
+fn smooth(points: &[Point]) -> Vec<Command> {
+    let mut commands = vec![Command::Move(points[0])];
+    for pair in points[1..].windows(2) {
+        let middle = ((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+        commands.push(Command::Quad {
+            control: pair[0],
+            to: middle,
+        });
+    }
+    commands.push(Command::Line(points[points.len() - 1]));
+    commands
 }
 
 fn rounded(rect: Rect, radius: f64) -> Vec<Command> {
