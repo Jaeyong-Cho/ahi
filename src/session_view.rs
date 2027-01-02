@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
-use ahi::conversation::{Item, QuestionOutcome, Status};
+use ahi::conversation::{Item, QuestionOutcome, Status, elapsed_text};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
@@ -17,7 +17,7 @@ use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptA
 use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::IndentInline,
@@ -53,6 +53,10 @@ enum Reveal {
 /// How long the status line tells what became of the Agent Model Defaults.
 const NOTICE: Duration = Duration::from_secs(6);
 
+/// How long the spinner of the working row stays at each of its eight angles. Drawing the window
+/// again draws the whole conversation, which an animation would do on every frame.
+const SPIN_STEP: Duration = Duration::from_millis(250);
+
 /// What floats above the status line.
 enum Panel {
     Model(Picker),
@@ -75,6 +79,10 @@ pub struct SessionView {
     waiting: Option<SharedString>,
     /// What to tell the user for a while, with the task that takes it away.
     notice: Option<(String, Task<()>)>,
+    /// The eighths of a turn that the spinner has made.
+    spun: u8,
+    /// Set until its next one, which also draws the time of the turn again.
+    spinning: Option<Task<()>>,
     interrupt: Interrupt,
     /// Set while the Session tells that the next `Ctrl+C` closes it. Takes that away in time.
     closing_hint: Option<Task<()>>,
@@ -144,6 +152,8 @@ impl SessionView {
             refocus: false,
             waiting: None,
             notice: None,
+            spun: 0,
+            spinning: None,
             interrupt: Interrupt::new(c_down),
             closing_hint: None,
             read_only_focus: cx.focus_handle(),
@@ -375,6 +385,22 @@ impl SessionView {
         // Dropping the task of an earlier one stops it from taking this one away.
         self.notice = Some((text, expiry));
         cx.notify();
+    }
+
+    /// Moves the spinner on after [`SPIN_STEP`]. The frame that this draws asks for the next one,
+    /// so it stops once the working row is no longer drawn.
+    fn spin(&mut self, cx: &mut Context<Self>) {
+        if self.spinning.is_some() {
+            return;
+        }
+        self.spinning = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPIN_STEP).await;
+            let _ = this.update(cx, |this, cx| {
+                this.spinning = None;
+                this.spun = (this.spun + 1) % 8;
+                cx.notify();
+            });
+        }));
     }
 
     /// Closes this Session and its Children. The Server asks first when that ends a turn.
@@ -1001,6 +1027,19 @@ fn count(tokens: Option<u64>) -> String {
     tokens.map(short_count).unwrap_or("—".into())
 }
 
+/// The end of the conversation while the Agent works. Background work has no turn to time.
+fn working_row(spun: u8, elapsed: Option<Duration>, cx: &App) -> Div {
+    // It stands still for a user who asked for less motion.
+    let eighths = if cx.reduce_motion() { 0 } else { spun };
+    let angle = radians(f32::from(eighths) * std::f32::consts::FRAC_PI_4);
+    h_flex()
+        .gap_2()
+        .text_color(cx.theme().muted_foreground)
+        .child(Icon::new(IconName::Loader).small().rotate(angle))
+        .child(tr("Working…", "작업 중…"))
+        .children(elapsed.map(elapsed_text))
+}
+
 /// A share of a limit, as a bar and a number, both in the warning colour when nearly full.
 fn level(id: impl Into<ElementId>, percent: Option<f64>, bar: bool, cx: &App) -> Div {
     let warning = percent
@@ -1050,6 +1089,7 @@ impl Render for SessionView {
         let placeholder: SharedString =
             tr(format!("Message {name}"), format!("{name}에게 메시지")).into();
         let working = session.status() == Status::Working;
+        let elapsed = session.conversation.turn_elapsed();
         let pending = session.conversation.pending_permission().map(|p| p.id);
         // The next card takes the keys over.
         if std::mem::replace(&mut self.keyed, pending) != pending
@@ -1109,6 +1149,9 @@ impl Render for SessionView {
             bars,
             cx,
         );
+        if working {
+            self.spin(cx);
+        }
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             composer.set_commands(&commands, cx);
@@ -1170,11 +1213,7 @@ impl Render for SessionView {
                     .gap_4()
                     .children(items)
                     .when(working, |this| {
-                        this.child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tr("Working…", "작업 중…")),
-                        )
+                        this.child(working_row(self.spun, elapsed, cx))
                     }),
             )
             .map(|this| match read_only {
