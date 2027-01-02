@@ -31,17 +31,19 @@ impl AssetSource for Assets {
 }
 
 pub fn agent_icon(icon: AgentIcon, cx: &App) -> AnyElement {
-    let (path, color) = match icon {
-        AgentIcon::Claude => (CLAUDE.into(), rgb(0xd97757).into()),
-        // `svg()` paints one color, so the icon with its own colors is an image. Its file says 16
-        // wide, not `1em`: an image is rasterized at twice what the file says.
-        AgentIcon::Codex => return img(CODEX).size_4().flex_none().into_any_element(),
-        AgentIcon::Bot => (IconName::Bot.path(), cx.theme().foreground),
+    // `svg()` paints one color, so the logos, which have their own colors, are images. Their files
+    // say 16 wide, not `1em`: an image is rasterized at twice what the file says.
+    let logo = match icon {
+        AgentIcon::Claude => CLAUDE,
+        AgentIcon::Codex => CODEX,
+        AgentIcon::Bot => {
+            return svg()
+                .path(IconName::Bot.path())
+                .size_4()
+                .flex_none()
+                .text_color(cx.theme().foreground)
+                .into_any_element();
+        }
     };
-    svg()
-        .path(path)
-        .size_4()
-        .flex_none()
-        .text_color(color)
-        .into_any_element()
+    img(logo).size_4().flex_none().into_any_element()
 }
