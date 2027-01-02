@@ -24,6 +24,7 @@ pub mod search_path;
 pub mod server;
 pub mod shim;
 pub mod shortcuts;
+pub mod socket;
 pub mod store;
 mod terminal;
 pub mod tool_group;

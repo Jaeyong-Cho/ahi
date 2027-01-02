@@ -256,26 +256,15 @@ fn server(command: &Subcommand, args: Args) -> ExitCode {
         [arg] if arg == "stop" => true,
         _ => return command.refuse(),
     };
-    #[cfg(unix)]
-    {
-        let Some(directory) = config::directory() else {
-            eprintln!("{}", no_home());
-            return ExitCode::FAILURE;
-        };
-        exit(if stop {
-            crate::client::stop(&directory)
-        } else {
-            crate::server::run(directory)
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = stop;
-        exit(Err(tr(
-            "ahi-cli server is not available on this system: the window owns the Sessions",
-            "이 시스템에서는 ahi-cli server를 사용할 수 없습니다. Session은 창이 가집니다",
-        )))
-    }
+    let Some(directory) = config::directory() else {
+        eprintln!("{}", no_home());
+        return ExitCode::FAILURE;
+    };
+    exit(if stop {
+        crate::client::stop(&directory)
+    } else {
+        crate::server::run(directory)
+    })
 }
 
 /// `ahi-cli connect`, which `ssh` runs for a window on another machine.
@@ -283,24 +272,14 @@ fn connect(command: &Subcommand, args: Args) -> ExitCode {
     if !args.as_slice().is_empty() {
         return command.refuse();
     }
-    #[cfg(unix)]
-    {
-        exit(
-            config::directory()
-                .ok_or_else(|| std::io::Error::other(no_home()))
-                .and_then(|directory| {
-                    let mut server = std::process::Command::new(program()?);
-                    crate::client::pipe(&directory, server.arg("server"))
-                }),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        exit(Err(tr(
-            "ahi-cli connect is not available on this system",
-            "이 시스템에서는 ahi-cli connect를 사용할 수 없습니다",
-        )))
-    }
+    exit(
+        config::directory()
+            .ok_or_else(|| std::io::Error::other(no_home()))
+            .and_then(|directory| {
+                let mut server = std::process::Command::new(program()?);
+                crate::client::pipe(&directory, server.arg("server"))
+            }),
+    )
 }
 
 fn print(answer: Result<Message, String>) -> ExitCode {
@@ -433,17 +412,7 @@ fn asked(command: &Subcommand, mut args: Args) -> Result<Message, String> {
     ask_server(Request::Ask { from, question })
 }
 
-#[cfg(unix)]
 fn ask_server(request: Request) -> Result<Message, String> {
     let directory = config::directory().ok_or_else(no_home)?;
     crate::client::ask(&directory, request).map_err(|error| error.to_string())
-}
-
-#[cfg(not(unix))]
-fn ask_server(_: Request) -> Result<Message, String> {
-    Err(tr(
-        "this command is not available on this system",
-        "이 시스템에서는 이 명령을 사용할 수 없습니다",
-    )
-    .to_owned())
 }

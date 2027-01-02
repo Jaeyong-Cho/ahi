@@ -11,6 +11,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
 use std::thread;
 
+use ahi::client::{self, Client};
 use ahi::update::{Repository, Version, powershell};
 use tempfile::TempDir;
 
@@ -264,11 +265,25 @@ fn an_update_restarts_the_app() {
     assert_eq!(restart, computer.directory().join(APP));
 }
 
+/// Attaches to the Server of the ahi directory of `appdata`, which the `ahi-cli` of `directory`
+/// starts unless one answers.
+fn attach(appdata: &Path, directory: &Path) -> std::io::Result<Client> {
+    let mut server = Command::new(directory.join(CLI));
+    server.arg("server").env("APPDATA", appdata);
+    client::connect(&appdata.join("ahi"), &mut server).map(|(client, _)| client)
+}
+
+/// Whether a Server of the ahi directory of `appdata` answers, without starting one.
+fn answers(appdata: &Path) -> bool {
+    let mut none = Command::new("no-such-server");
+    client::connect(&appdata.join("ahi"), &mut none).is_ok()
+}
+
 /// CI runs it once it has built the setup program. That makes a Start menu shortcut and an
 /// uninstall entry for the user who runs it, so it is not for a computer in use.
 #[test]
 #[ignore]
-fn the_setup_program_installs_both_programs_over_a_running_old_one() {
+fn the_setup_program_installs_updates_and_uninstalls_with_programs_that_run() {
     let setup =
         Path::new(env!("CARGO_MANIFEST_DIR")).join(r"target\release\ahi-windows-x64-setup.exe");
     let installed = tempfile::tempdir().unwrap();
@@ -276,13 +291,18 @@ fn the_setup_program_installs_both_programs_over_a_running_old_one() {
     fs::write(directory.join(OLD), ping()).unwrap();
     let mut running = [start(&directory.join(OLD))];
 
-    let status = Command::new(setup)
-        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
-        .arg(format!("/DIR={}", directory.display()))
-        .status()
-        .unwrap();
+    let quietly = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"];
+    let install = || {
+        let status = Command::new(&setup)
+            .args(quietly)
+            .arg(format!("/DIR={}", directory.display()))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+    };
 
-    assert!(status.success(), "{status:?}");
+    install();
+
     assert!(directory.join(APP).is_file());
     assert!(directory.join(CLI).is_file());
     assert!(!directory.join(OLD).exists());
@@ -290,4 +310,26 @@ fn the_setup_program_installs_both_programs_over_a_running_old_one() {
     let link = Path::new(&std::env::var_os("APPDATA").unwrap())
         .join(r"Microsoft\Windows\Start Menu\Programs\ahi.lnk");
     assert_opens_the_app(&link, directory);
+    // An update while the Server runs, which goes on as the version that it was.
+    let appdata = tempfile::tempdir().unwrap();
+    attach(appdata.path(), directory).unwrap().close();
+    install();
+    assert!(answers(appdata.path()), "the update ended the Server");
+
+    // The uninstaller ends it, and leaves nothing.
+    let status = Command::new(directory.join("unins000.exe"))
+        .args(quietly)
+        .env("APPDATA", appdata.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    // It goes on in a copy of itself.
+    let gone = (0..300).any(|_| {
+        thread::sleep(std::time::Duration::from_millis(100));
+        !directory.join(CLI).exists() && !directory.join("unins000.exe").exists()
+    });
+    let left = directory.is_dir().then(|| names(directory));
+    assert!(gone, "{left:?}");
+    assert!(!answers(appdata.path()), "the Server still runs");
+    assert!(left.is_none_or(|left| left.is_empty()));
 }

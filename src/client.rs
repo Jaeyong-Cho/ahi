@@ -1,20 +1,26 @@
 //! The window's end of the Server. Independent of GPUI.
 
 use std::fmt;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::net::Shutdown;
 use std::path::Path;
-use std::process::Command;
-use std::thread::JoinHandle;
+use std::process::{Child, Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use smol::channel::{Receiver, Sender};
+use smol::channel::{self, Receiver, Sender};
 
 use crate::language::tr;
 use crate::machines::Machine;
-use crate::protocol::{Ending, Message, Request, Snapshot, VERSION};
-use crate::server;
+use crate::protocol::{self, Ending, Message, Request, Snapshot, VERSION};
+use crate::socket::{self, UnixStream};
 
 /// The socket of the Server, in the directory of ahi.
 pub const SOCKET: &str = "server.sock";
+
+/// How long a Server has to answer after it is started.
+const START_WAIT: Duration = Duration::from_secs(10);
 
 /// The Server is of another version than this program. It is the error inside the [`io::Error`]
 /// that attaching to one ends with.
@@ -48,8 +54,6 @@ pub struct Client {
     messages: Receiver<Message>,
     /// The thread that [`Client::close`] waits for.
     thread: JoinHandle<()>,
-    /// Whether the Server runs in this process, and so ends with the window.
-    own: bool,
 }
 
 impl Client {
@@ -68,12 +72,8 @@ impl Client {
         self.messages.clone()
     }
 
-    /// Detaches, with all that was sent on its way. A Server in this process saves and ends the
-    /// Agents first.
+    /// Detaches, with all that was sent on its way.
     pub fn close(self) {
-        if self.own {
-            self.send(Request::Stop);
-        }
         self.requests.close();
         let _ = self.thread.join();
     }
@@ -97,64 +97,77 @@ impl Client {
 }
 
 /// Attaches to the Server of the ahi directory `directory`, which `server` starts unless one
-/// answers. Where there is no socket to listen on, the Server runs in this process.
+/// answers.
 pub fn connect(directory: &Path, server: &mut Command) -> io::Result<(Client, Snapshot)> {
-    #[cfg(unix)]
-    return unix::connect(directory, server);
-    #[cfg(not(unix))]
-    {
-        let _ = server;
-        in_process(directory)
-    }
+    started(directory, server, || match attach(directory)? {
+        Some(client) => client.greet().map(Some),
+        None => Ok(None),
+    })
 }
 
 /// Attaches to the Server of `machine`, over `ssh`.
 pub fn remote(machine: &Machine) -> io::Result<(Client, Snapshot)> {
-    #[cfg(unix)]
-    return unix::through(machine.ssh());
-    #[cfg(not(unix))]
-    {
-        let _ = machine;
-        Err(io::ErrorKind::Unsupported.into())
+    if cfg!(not(unix)) {
+        return Err(io::ErrorKind::Unsupported.into());
     }
+    through(machine.ssh())
 }
 
 /// Attaches to the Server that `command` carries on its standard input and output, as `ahi-cli
 /// connect` does.
-#[cfg(unix)]
-pub fn through(command: Command) -> io::Result<(Client, Snapshot)> {
-    unix::through(command)
+pub fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let stdin = child.stdin.take().expect("piped");
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let said = thread::spawn(move || {
+        let mut said = String::new();
+        let _ = stderr.read_to_string(&mut said);
+        said
+    });
+    thread::spawn(move || child.wait());
+    client(stdout, stdin).greet().map_err(|error| {
+        // Said by the Server, not by the program that carries it.
+        if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) {
+            return error;
+        }
+        let said = said.join().unwrap_or_default();
+        match said.trim() {
+            "" => io::Error::new(error.kind(), format!("{program}: {error}")),
+            // Which names the program that said it.
+            said => io::Error::new(error.kind(), said),
+        }
+    })
 }
 
 /// Joins standard input and output to the socket of the Server of `directory`, which `server`
 /// starts unless one answers. Returns once the Server hangs up.
-#[cfg(unix)]
 pub fn pipe(directory: &Path, server: &mut Command) -> io::Result<()> {
-    unix::pipe(directory, server)
-}
-
-/// Attaches to a Server of `directory` that runs in this process, until [`Client::close`].
-pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
-    let (handle, thread) = server::start(directory.to_owned());
-    let (requests, messages) = handle.attach();
-    let client = Client {
-        requests,
-        messages,
-        thread,
-        own: true,
-    };
-    client.greet()
+    let mut from = started(directory, server, || dial(directory))?;
+    let mut to = from.try_clone()?;
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut to);
+        // The window is gone: the Server hangs up in turn.
+        let _ = to.shutdown(Shutdown::Write);
+    });
+    let mut stdout = io::stdout().lock();
+    io::copy(&mut from, &mut stdout)?;
+    stdout.flush()
 }
 
 /// Says `request`, a [`Request::Start`], [`Request::Send`], [`Request::Wait`], [`Request::Ask`] or
 /// [`Request::Run`], to the Server that runs for `directory`, and returns its [`Message::Started`],
 /// [`Message::Sent`], [`Message::Waited`], [`Message::Answered`], [`Message::Ended`] or
 /// [`Message::Declined`], however long that takes.
-#[cfg(unix)]
 pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
     let no_server = || io::Error::other(tr("no Server runs", "실행 중인 Server가 없습니다"));
     // No hello, as it is no window.
-    let client = unix::attach(directory)?.ok_or_else(no_server)?;
+    let client = attach(directory)?.ok_or_else(no_server)?;
     client.send(request);
     loop {
         match client.messages.recv_blocking() {
@@ -178,9 +191,8 @@ pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
 }
 
 /// Ends the Server of `directory` and every Agent. Nothing happens when none runs.
-#[cfg(unix)]
 pub fn stop(directory: &Path) -> io::Result<()> {
-    let Some(client) = unix::attach(directory)? else {
+    let Some(client) = attach(directory)? else {
         return Ok(());
     };
     // No hello, as it is no window, and so one of another version is stopped too.
@@ -192,7 +204,6 @@ pub fn stop(directory: &Path) -> io::Result<()> {
 
 /// What an app does before it restarts: [`stop`], unless its window is that of the Server of `host`,
 /// as a window on another machine ends no Server.
-#[cfg(unix)]
 pub fn stop_before_restart(host: Option<&str>, directory: &Path) -> io::Result<()> {
     match host {
         Some(_) => Ok(()),
@@ -200,174 +211,138 @@ pub fn stop_before_restart(host: Option<&str>, directory: &Path) -> io::Result<(
     }
 }
 
+/// `None` when no Server listens.
+fn attach(directory: &Path) -> io::Result<Option<Client>> {
+    let Some(stream) = dial(directory)? else {
+        return Ok(None);
+    };
+    let (read, write) = socket::split(stream)?;
+    Ok(Some(client(read, write)))
+}
+
+/// `None` when no Server listens.
+fn dial(directory: &Path) -> io::Result<Option<UnixStream>> {
+    match UnixStream::connect(directory.join(SOCKET)) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A client that hears the Server on `read` and says to it on `write`.
+fn client(read: impl io::Read + Send + 'static, write: impl io::Write + Send + 'static) -> Client {
+    let (requests, outgoing) = channel::unbounded();
+    let (incoming, messages) = channel::unbounded();
+    let thread = protocol::bridge(read, write, outgoing, incoming);
+    Client {
+        requests,
+        messages,
+        thread,
+    }
+}
+
+/// What `attempt` gets from the Server of `directory`, which `server` starts unless one
+/// answers.
+fn started<T>(
+    directory: &Path,
+    server: &mut Command,
+    attempt: impl Fn() -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + START_WAIT;
+    let mut started: Option<Child> = None;
+    loop {
+        // One that is stopping takes the connection and says nothing: try again.
+        match attempt() {
+            Ok(Some(answered)) => {
+                // Reaps it, should it end before the window does.
+                if let Some(mut child) = started {
+                    thread::spawn(move || child.wait());
+                }
+                return Ok(answered);
+            }
+            // Waiting would not change its version.
+            Err(error) if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) => {
+                return Err(error);
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            let log = directory.join("server.log");
+            let log = log.display();
+            return Err(io::Error::other(tr(
+                format!("no answer from `ahi-cli server`, see {log}"),
+                format!("`ahi-cli server`가 응답하지 않습니다. {log}을(를) 확인하세요"),
+            )));
+        }
+        // One that exited may have found the last one still there.
+        if started
+            .as_mut()
+            .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            started = Some(spawn(directory, server)?);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Detached, so that it outlives the window and the terminal of that.
+fn spawn(directory: &Path, server: &mut Command) -> io::Result<Child> {
+    fs::create_dir_all(directory)?;
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(directory.join("server.log"))?;
+    server
+        // Holds no directory of the user in use.
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    detached(server)
+}
+
+/// In a process group of its own, which no signal of the terminal of the window reaches.
 #[cfg(unix)]
-mod unix {
-    use std::fs::{self, File};
-    use std::io::{self, Read as _, Write as _};
-    use std::net::Shutdown;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt as _;
-    use std::path::Path;
-    use std::process::{Child, Command, Stdio};
-    use std::thread;
-    use std::time::{Duration, Instant};
+fn detached(server: &mut Command) -> io::Result<Child> {
+    std::os::unix::process::CommandExt::process_group(server, 0).spawn()
+}
 
-    use smol::channel;
+/// With a console of its own that shows no window, which is what it starts inherits, and out of
+/// the job of this process where that lets it, as a job may end what is in it.
+#[cfg(windows)]
+fn detached(server: &mut Command) -> io::Result<Child> {
+    use std::os::windows::process::CommandExt as _;
 
-    use super::{Client, Mismatch, SOCKET};
-    use crate::language::tr;
-    use crate::protocol::{self, Snapshot};
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP,
+    };
 
-    /// How long a Server has to answer after it is started.
-    const START_WAIT: Duration = Duration::from_secs(10);
-
-    /// `None` when no Server listens.
-    pub(super) fn attach(directory: &Path) -> io::Result<Option<Client>> {
-        dial(directory)?.map(client).transpose()
+    // A child inherits every inheritable handle: a Server that held those of this process would
+    // keep whoever reads what this one prints waiting for as long as it runs.
+    for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: changes a flag of a handle of this process, and fails where it has none.
+        unsafe { SetHandleInformation(GetStdHandle(standard), HANDLE_FLAG_INHERIT, 0) };
     }
-
-    /// `None` when no Server listens.
-    fn dial(directory: &Path) -> io::Result<Option<UnixStream>> {
-        match UnixStream::connect(directory.join(SOCKET)) {
-            Ok(stream) => Ok(Some(stream)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+    let flags = crate::CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    match server
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        // The job forbids it.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            server.creation_flags(flags).spawn()
         }
-    }
-
-    fn client(stream: UnixStream) -> io::Result<Client> {
-        let (requests, outgoing) = channel::unbounded();
-        let (incoming, messages) = channel::unbounded();
-        let writer = protocol::bridge(stream, outgoing, incoming)?;
-        Ok(Client {
-            requests,
-            messages,
-            thread: writer,
-            own: false,
-        })
-    }
-
-    pub(super) fn connect(
-        directory: &Path,
-        server: &mut Command,
-    ) -> io::Result<(Client, Snapshot)> {
-        started(directory, server, || match attach(directory)? {
-            Some(client) => client.greet().map(Some),
-            None => Ok(None),
-        })
-    }
-
-    pub(super) fn through(mut command: Command) -> io::Result<(Client, Snapshot)> {
-        // A socket, so that the client is as that of the socket of a Server.
-        let (near, far) = UnixStream::pair()?;
-        let mut child = command
-            .stdin(OwnedFd::from(far.try_clone()?))
-            .stdout(OwnedFd::from(far))
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let program = command.get_program().to_string_lossy().into_owned();
-        // Holds the far end, which is to close when the child does.
-        drop(command);
-        let mut stderr = child.stderr.take().expect("piped");
-        let said = thread::spawn(move || {
-            let mut said = String::new();
-            let _ = stderr.read_to_string(&mut said);
-            said
-        });
-        thread::spawn(move || child.wait());
-        client(near)?.greet().map_err(|error| {
-            // Said by the Server, not by the program that carries it.
-            if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) {
-                return error;
-            }
-            let said = said.join().unwrap_or_default();
-            match said.trim() {
-                "" => io::Error::new(error.kind(), format!("{program}: {error}")),
-                // Which names the program that said it.
-                said => io::Error::new(error.kind(), said),
-            }
-        })
-    }
-
-    pub(super) fn pipe(directory: &Path, server: &mut Command) -> io::Result<()> {
-        let mut from = started(directory, server, || dial(directory))?;
-        let mut to = from.try_clone()?;
-        thread::spawn(move || {
-            let _ = io::copy(&mut io::stdin().lock(), &mut to);
-            // The window is gone: the Server hangs up in turn.
-            let _ = to.shutdown(Shutdown::Write);
-        });
-        let mut stdout = io::stdout().lock();
-        io::copy(&mut from, &mut stdout)?;
-        stdout.flush()
-    }
-
-    /// What `attempt` gets from the Server of `directory`, which `server` starts unless one
-    /// answers.
-    fn started<T>(
-        directory: &Path,
-        server: &mut Command,
-        attempt: impl Fn() -> io::Result<Option<T>>,
-    ) -> io::Result<T> {
-        let deadline = Instant::now() + START_WAIT;
-        let mut started: Option<Child> = None;
-        loop {
-            // One that is stopping takes the connection and says nothing: try again.
-            match attempt() {
-                Ok(Some(answered)) => {
-                    // Reaps it, should it end before the window does.
-                    if let Some(mut child) = started {
-                        thread::spawn(move || child.wait());
-                    }
-                    return Ok(answered);
-                }
-                // Waiting would not change its version.
-                Err(error) if error.get_ref().is_some_and(|e| e.is::<Mismatch>()) => {
-                    return Err(error);
-                }
-                _ => {}
-            }
-            if Instant::now() > deadline {
-                let log = directory.join("server.log");
-                let log = log.display();
-                return Err(io::Error::other(tr(
-                    format!("no answer from `ahi-cli server`, see {log}"),
-                    format!("`ahi-cli server`가 응답하지 않습니다. {log}을(를) 확인하세요"),
-                )));
-            }
-            // One that exited may have found the last one still there.
-            if started
-                .as_mut()
-                .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
-            {
-                started = Some(spawn(directory, server)?);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Detached, so that it outlives the window and the terminal of that.
-    fn spawn(directory: &Path, server: &mut Command) -> io::Result<Child> {
-        fs::create_dir_all(directory)?;
-        let log = File::options()
-            .create(true)
-            .append(true)
-            .open(directory.join("server.log"))?;
-        server
-            .process_group(0)
-            // Holds no directory of the user in use.
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
+        spawned => spawned,
     }
 }

@@ -1,5 +1,5 @@
 //! The Server: the one owner of the Registry, its Store and the Connections to the Agents. A window
-//! is a client of it, over its socket, or over channels where it runs inside the window's process.
+//! is a client of it, over its socket.
 //! Independent of GPUI.
 //!
 //! Everything that happens goes through one channel that one loop takes from, so that the snapshot
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use smol::channel::{self, Receiver, Sender};
@@ -28,6 +28,7 @@ use crate::queue::{Queue, QueuedPrompt};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
 use crate::screen::Size;
 use crate::shim::{Past, Program, Start};
+use crate::socket::{self, UnixListener};
 use crate::store::Store;
 use crate::terminal::Shell;
 
@@ -110,29 +111,17 @@ impl Handle {
     }
 }
 
-/// Runs a Server of the ahi directory `directory` on a thread of its own, until a client says
-/// [`Request::Stop`].
-pub fn start(directory: PathBuf) -> (Handle, JoinHandle<()>) {
-    let (inputs, received) = channel::unbounded();
-    let handle = Handle(inputs.clone());
-    let thread = thread::spawn(move || {
-        smol::block_on(serve(directory, inputs, received));
-    });
-    (handle, thread)
-}
-
 /// Runs the Server of `directory` in this process, listening on its socket until it is stopped.
 /// Returns at once when another one already runs.
-#[cfg(unix)]
 pub fn run(directory: PathBuf) -> std::io::Result<()> {
     use std::fs::{self, File, TryLockError};
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::net::UnixListener;
 
     fs::create_dir_all(&directory)?;
     // Held until the process ends. Only its holder touches the socket.
     let lock = File::options()
         .create(true)
+        // Windows locks no file that is open only to append.
+        .read(true)
         .append(true)
         .open(directory.join("server.lock"))?;
     match lock.try_lock() {
@@ -147,15 +136,24 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
         _ => {}
     }
     let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    // On Windows it has the ACL of the directory, which is that of `%APPDATA%`: the user, SYSTEM
+    // and Administrators.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    }
 
     let (inputs, received) = channel::unbounded();
     let handle = Handle(inputs.clone());
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (requests, messages) = handle.attach();
-            if let Err(error) = crate::protocol::bridge(stream, messages, requests) {
-                eprintln!("could not serve a client: {error}");
+            match socket::split(stream) {
+                Ok((read, write)) => {
+                    crate::protocol::bridge(read, write, messages, requests);
+                }
+                Err(error) => eprintln!("could not serve a client: {error}"),
             }
         }
     });

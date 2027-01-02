@@ -49,7 +49,7 @@ Each node has a `type`:
 `tone` is success|warning|danger|info|muted. Icons are Lucide names, such as `folder`.
 ";
 
-/// What an Agent can ask of the Server in its shell, which is nothing on Windows.
+/// What an Agent can ask of the Server in its shell.
 const COMMANDS: &str = "
 To ask the user, run `ahi-cli ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
 can. It prints {\"answers\": [...]} in order; wait for them before dependent work.
@@ -82,8 +82,7 @@ the turn completed, failed (with `error`) or was cancelled. Without ids, a close
 
 /// How the user's reply is drawn and what ahi lets an Agent run, as the server says it.
 pub fn instructions() -> String {
-    let commands = if cfg!(unix) { COMMANDS } else { "" };
-    format!("{BLOCKS}{commands}")
+    format!("{BLOCKS}{COMMANDS}")
 }
 
 struct Server;
