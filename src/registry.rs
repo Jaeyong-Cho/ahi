@@ -1475,9 +1475,8 @@ impl Registry {
                 session.connection = None;
                 if let Some(store) = &self.store {
                     let queued = session.queue.prompts.iter();
-                    for image in queued.flat_map(|queued| &queued.prompt.images) {
-                        store.remove_image(&session.key, &image.file);
-                    }
+                    let images = queued.flat_map(|queued| &queued.prompt.images);
+                    store.remove_images(&session.key, images);
                 }
                 session.queue = Queue::default();
                 let in_turn = session.conversation.turn_open();

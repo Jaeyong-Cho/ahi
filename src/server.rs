@@ -1761,23 +1761,19 @@ impl Server {
     /// A prompt of the user for `id`: it joins the queue, which a turn starts with at once when
     /// none is open. One that no Agent can take goes back to `client`.
     fn take_prompt(&mut self, client: ClientId, id: SessionId, composed: Composed) {
-        if !self.revive(client, id) {
+        let kept = self
+            .revive(client, id)
+            .then(|| self.keep_images(id, &composed));
+        let kept = kept.and_then(|kept| {
+            kept.map_err(|why| self.tell(client, Message::Problem(why)))
+                .ok()
+        });
+        let Some(prompt) = kept else {
             let unsent = Message::Unsent {
                 session: id,
                 prompt: composed,
             };
             return self.tell(client, unsent);
-        }
-        let prompt = match self.keep_images(id, &composed) {
-            Ok(prompt) => prompt,
-            Err(why) => {
-                self.tell(client, Message::Problem(why));
-                let unsent = Message::Unsent {
-                    session: id,
-                    prompt: composed,
-                };
-                return self.tell(client, unsent);
-            }
         };
         self.change_queue(id, |server| {
             server.last_queued += 1;
@@ -1881,11 +1877,8 @@ impl Server {
     }
 
     fn remove_images(&self, id: SessionId, images: &[Image]) {
-        let Some(key) = self.registry.key(id) else {
-            return;
-        };
-        for image in images {
-            self.store().remove_image(key, &image.file);
+        if let Some(key) = self.registry.key(id) {
+            self.store().remove_images(key, images);
         }
     }
 
