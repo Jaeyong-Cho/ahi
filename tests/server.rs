@@ -6970,3 +6970,116 @@ fn a_queued_command_with_an_image_goes_alone_and_an_unlisted_name_does_not() {
         );
     }
 }
+
+/// What `ahi-cli` names the Session, which no window is told: that of the directory it is kept in.
+fn key_of(home: &Home, id: SessionId) -> String {
+    let suffix = format!("-{id}");
+    for _ in 0..1000 {
+        let kept = std::fs::read_dir(home.directory().join("sessions"));
+        let mut names = kept.into_iter().flatten().flatten();
+        let key = names.find_map(|entry| {
+            let name = entry.file_name().into_string().unwrap();
+            name.ends_with(&suffix).then_some(name)
+        });
+        if let Some(key) = key {
+            return key;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("Session {id} is not kept")
+}
+
+/// A Session with a Queued Prompt that has an image, and so waits for its Agent, which is as
+/// `configure` has it, to say whether it takes one. A letter is sent to it.
+fn sent_a_letter_as_its_agent_starts(
+    window: &mut Window,
+    home: &Home,
+    configure: impl Fn(&Home),
+) -> (SessionId, Item) {
+    let sender = window.open_session(home);
+    window.prompt(sender, "hello");
+    window.until(sender, |s| s.conversation.items().len() == 2 && done(s));
+    configure(home);
+    let id = window.open_session(home);
+    window.prompt_with(id, "look", &[png(1)]);
+    window.until(id, |s| queued(s).eq(["look"]));
+    let from = key_of(home, sender);
+    let title = window.session(sender).title().unwrap();
+    let letter = user(&format!("<ahi from=\"{from} {title}\">letter</ahi>"));
+
+    let printed = home.send(&from, &key_of(home, id), "letter");
+
+    assert_eq!(printed, "{\"queued\":true}\n");
+    (id, letter)
+}
+
+/// An Agent that takes a while to start, and then takes images.
+fn slow(home: &Home) {
+    home.play(r#"[{"slow_start": 2000}, "prompt"]"#);
+}
+
+/// What the Session was prompted with.
+fn said(items: &[Item]) -> Vec<&Item> {
+    let users = items.iter().filter(|item| matches!(item, Item::User(_)));
+    users.collect()
+}
+
+#[test]
+fn a_letter_waits_for_the_queued_prompts_that_wait_for_their_agent() {
+    let home = Home::new(r#"["prompt"]"#);
+    let mut window = home.window();
+    let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, slow);
+
+    window.until(id, |s| s.conversation.items().len() == 4 && done(s));
+    let items = window.items(id);
+    assert_eq!(images_of(&items[0]).len(), 1);
+    assert_eq!(items[2], letter);
+}
+
+#[test]
+fn a_letter_is_delivered_past_queued_prompts_that_turn_out_to_be_held() {
+    let takes_none: fn(&Home) =
+        |home| home.play(r#"[{"slow_start": 2000}, "no_images", "prompt"]"#);
+    // It ends before it says anything, and that of the letter does not.
+    let does_not_start: fn(&Home) = |home| {
+        let config =
+            "[[agents]]\nname = \"Fake\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"sleep 2\"]\n";
+        std::fs::write(home.directory().join("config.toml"), config).unwrap();
+    };
+    for configure in [takes_none, does_not_start] {
+        let home = Home::new(r#"["prompt"]"#);
+        let mut window = home.window();
+        let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, configure);
+        home.play(r#"["prompt"]"#);
+
+        window.until(id, |s| said(s.conversation.items()) == [&letter] && done(s));
+
+        assert_eq!(window.queued(id), ["look"]);
+        assert!(window.session(id).queue.held);
+    }
+}
+
+#[test]
+fn a_letter_is_delivered_once_the_queued_prompts_ahead_of_it_are_deleted() {
+    for left in [None, Some("text")] {
+        let home = Home::new(r#"["prompt"]"#);
+        let mut window = home.window();
+        let (id, letter) = sent_a_letter_as_its_agent_starts(&mut window, &home, slow);
+        if let Some(text) = left {
+            window.prompt(id, text);
+            window.until(id, |s| queued(s).eq(["look", text]));
+        }
+        let prompt = window.session(id).queue.prompts[0].id;
+
+        window.client.send(Request::Unqueue {
+            session: id,
+            prompt,
+            edit: false,
+        });
+
+        let expected: Vec<Item> = left.map(user).into_iter().chain([letter]).collect();
+        window.until(id, |s| {
+            said(s.conversation.items()).into_iter().eq(&expected) && done(s)
+        });
+    }
+}

@@ -268,6 +268,12 @@ impl Store {
         fs::read(self.image(key, file)?)
     }
 
+    pub(crate) fn remove_images<'a>(&self, key: &str, images: impl IntoIterator<Item = &'a Image>) {
+        for image in images {
+            self.remove_image(key, &image.file);
+        }
+    }
+
     pub fn remove_image(&self, key: &str, file: &str) {
         if let Ok(path) = self.image(key, file) {
             // One that is left behind costs only its space.

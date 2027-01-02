@@ -34,6 +34,11 @@ impl Queue {
         Some(removed)
     }
 
+    /// Whether any of them is to go out without the user sending it on.
+    pub(crate) fn waits(&self) -> bool {
+        !self.held && !self.prompts.is_empty()
+    }
+
     pub fn hold(&mut self) {
         self.held = !self.prompts.is_empty();
     }

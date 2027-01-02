@@ -325,41 +325,36 @@ impl SessionView {
     /// the Agent offers the setting, and work while it does. A prompt that is sent while the Agent
     /// works is queued. `/resume` then stays in the input.
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if text.trim().strip_prefix('/') == Some(EXIT) {
-            self.composer
-                .update(cx, |composer, cx| composer.clear(window, cx));
-            return self.exit();
-        }
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return;
         };
         let attached = self.composer.read(cx).has_images();
-        if text.trim().is_empty() && !attached || session.read_only.is_some() {
-            return;
-        }
-        if matches!(text.trim().strip_prefix('/'), Some(CLEAR | NEW)) {
-            return self.clear(window, cx);
-        }
-        if text.trim().strip_prefix('/') == Some(RESUME) {
-            // It fails once the Server is gone, and the text stays.
-            let request = Request::Conversations { session: self.id };
-            if matches!(on_enter(text, &session.conversation), OnEnter::Keep)
-                || self.requests.try_send(request).is_err()
-            {
+        let nothing = text.trim().is_empty() && !attached || session.read_only.is_some();
+        match submitted(text, &session.conversation) {
+            // Also in a read-only Session.
+            Submitted::Exit => {
+                self.composer
+                    .update(cx, |composer, cx| composer.clear(window, cx));
+                return self.exit();
+            }
+            _ if nothing => return,
+            Submitted::Clear => return self.clear(window, cx),
+            Submitted::ResumeInTurn => return,
+            Submitted::Resume => {
+                // It fails once the Server is gone, and the text stays.
+                let request = Request::Conversations { session: self.id };
+                if self.requests.try_send(request).is_err() {
+                    return;
+                }
+                self.composer.update(cx, |composer, cx| {
+                    composer.clear(window, cx);
+                    composer.list_past(cx);
+                });
+                self.following = true;
+                self.pinned = false;
                 return;
             }
-            self.composer.update(cx, |composer, cx| {
-                composer.clear(window, cx);
-                composer.list_past(cx);
-            });
-            self.following = true;
-            self.pinned = false;
-            return;
-        }
-        let conversation = &session.conversation;
-        let settings = conversation.offered_settings();
-        match model_command::interpret(text, settings, conversation.applying()) {
-            ModelCommand::Pass => {
+            Submitted::Model(ModelCommand::Pass) => {
                 let text = Some(text).filter(|text| !text.trim().is_empty());
                 let prompt = Request::Prompt {
                     session: self.id,
@@ -377,18 +372,18 @@ impl SessionView {
                 self.following = true;
                 self.pinned = false;
             }
-            ModelCommand::Wait => {
+            Submitted::Model(ModelCommand::Wait) => {
                 self.waiting = Some(text.to_owned().into());
                 self.inspect();
                 return;
             }
-            ModelCommand::Open { row, unmatched } => {
+            Submitted::Model(ModelCommand::Open { row, unmatched }) => {
                 self.open_picker(row, cx);
                 if let Some(Panel::Model(picker)) = &mut self.panel {
                     picker.unmatched = unmatched;
                 }
             }
-            ModelCommand::Apply { id, value } => {
+            Submitted::Model(ModelCommand::Apply { id, value }) => {
                 // Resumes the Session first, if it has no Agent.
                 self.inspect();
                 let settings = vec![(id, value)];
@@ -1061,19 +1056,39 @@ fn reply_style() -> TextViewStyle {
     TextViewStyle::default().table(table)
 }
 
-/// What [`SessionView::send`] is to do with `text` in a Session with `conversation`.
-fn on_enter(text: &str, conversation: &ahi::conversation::Conversation) -> OnEnter {
+/// What a submitted text asks of [`SessionView`].
+enum Submitted {
+    Exit,
+    /// `/clear` or `/new`.
+    Clear,
+    Resume,
+    /// `/resume` while a turn is open, which is not done.
+    ResumeInTurn,
+    /// A command for a setting, or with [`ModelCommand::Pass`] a prompt.
+    Model(ModelCommand),
+}
+
+/// What `text` is in a Session with `conversation`.
+fn submitted(text: &str, conversation: &ahi::conversation::Conversation) -> Submitted {
     match text.trim().strip_prefix('/') {
-        Some(EXIT | CLEAR | NEW) => OnEnter::Act,
-        Some(RESUME) if conversation.turn_open() => OnEnter::Keep,
-        Some(RESUME) => OnEnter::Act,
+        Some(EXIT) => Submitted::Exit,
+        Some(CLEAR | NEW) => Submitted::Clear,
+        Some(RESUME) if conversation.turn_open() => Submitted::ResumeInTurn,
+        Some(RESUME) => Submitted::Resume,
         _ => {
             let settings = conversation.offered_settings();
-            match model_command::interpret(text, settings, conversation.applying()) {
-                ModelCommand::Pass => OnEnter::Prompt,
-                _ => OnEnter::Act,
-            }
+            let command = model_command::interpret(text, settings, conversation.applying());
+            Submitted::Model(command)
         }
+    }
+}
+
+/// What `Enter` does with `text`, as [`SessionView::send`] then does.
+fn on_enter(text: &str, conversation: &ahi::conversation::Conversation) -> OnEnter {
+    match submitted(text, conversation) {
+        Submitted::ResumeInTurn => OnEnter::Keep,
+        Submitted::Model(ModelCommand::Pass) => OnEnter::Prompt,
+        _ => OnEnter::Act,
     }
 }
 
