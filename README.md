@@ -222,6 +222,12 @@ line:
 thoughts = "line" # or "hidden" or "full"
 ```
 
+And the width of the sidebar, which you change by dragging the border beside it:
+
+```toml
+sidebar_width = 240 # pixels, 180 to 480
+```
+
 ## Build from source
 
 Install [Rust](https://rustup.rs), which then fetches the version that

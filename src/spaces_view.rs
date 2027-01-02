@@ -16,7 +16,7 @@ use ahi::config::{self, Config};
 use ahi::conversation::Status;
 use ahi::language::tr;
 use ahi::machines::{self, Machine};
-use ahi::panes::{FIRST_SHARE, Panes};
+use ahi::panes::{FIRST_SHARE, Panes, sidebar_at};
 use ahi::protocol::{Closing, Ending, ListedAgent, Request, Snapshot, VERSION};
 use ahi::registry::{Change, Registry, Session, SessionId, Space, SpaceId, Tab, TerminalId};
 use ahi::shortcuts::CKeyDown;
@@ -47,6 +47,15 @@ const TERMINALS: bool = cfg!(unix);
 /// Which of `agents` a Session starts with when the user is not asked.
 const FIRST_AGENT: usize = 0;
 
+/// The border beside the sidebar, while it is dragged. Nothing follows the pointer.
+struct SidebarBorder;
+
+impl Render for SidebarBorder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct SpacesView {
     /// The machine of the Server. `None` is this computer.
     machine: Option<Machine>,
@@ -54,6 +63,8 @@ pub struct SpacesView {
     machines: Vec<Machine>,
     /// Whether the sidebar lists the machines under their heading.
     machines_open: bool,
+    /// The width chosen for the sidebar, which a narrow window shows less of.
+    sidebar_width: f32,
     /// Detaches from the Server when dropped or taken, with what listens to it.
     attachment: Option<Attachment>,
     /// Reaching the Server. Dropped for one that another machine was chosen over.
@@ -152,6 +163,7 @@ impl SpacesView {
             machine,
             machines,
             machines_open: config.machines_open,
+            sidebar_width: config.sidebar_width,
             attachment: None,
             attaching: None,
             registry,
@@ -187,6 +199,14 @@ impl SpacesView {
             eprintln!("could not save {}: {error}", file.display());
         }
         cx.notify();
+    }
+
+    fn save_sidebar_width(&self) {
+        if let Some(file) = crate::config_file()
+            && let Err(error) = config::save_sidebar_width(&file, self.sidebar_width)
+        {
+            eprintln!("could not save {}: {error}", file.display());
+        }
     }
 
     /// Leaves the Server for that of `machine`, and remembers the choice. The Agents go on where
@@ -671,7 +691,7 @@ impl SpacesView {
         div().id("main-title-bar").child(bar)
     }
 
-    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, width: f32, cx: &Context<Self>) -> impl IntoElement {
         // With no Server, what is picked or typed would go nowhere.
         let unattached = self.requests.is_closed();
         let spaces = self.registry.read(cx).spaces();
@@ -707,7 +727,7 @@ impl SpacesView {
             );
         v_flex()
             .id("sidebar")
-            .w(px(240.))
+            .w(px(width))
             .flex_none()
             .min_h_0()
             .border_r_1()
@@ -755,6 +775,30 @@ impl SpacesView {
                             ),
                     ),
             )
+    }
+
+    /// Over the border of a sidebar `width` wide, as `panes-border` is over that of the Panes.
+    fn sidebar_border(&self, width: f32, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        div()
+            .id("sidebar-border")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(width - 4.))
+            .w(px(7.))
+            .occlude()
+            .cursor_col_resize()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_drag(SidebarBorder, move |_, _, _, cx| {
+                let border = cx.new(|_| SidebarBorder);
+                // Released when the drag ends, however it ends.
+                let _ = view.update(cx, |_, cx| {
+                    cx.observe_release(&border, |this, _, _| this.save_sidebar_width())
+                        .detach();
+                });
+                border
+            })
     }
 
     /// This computer and the others, when there are others. Closed, only the heading.
@@ -1226,6 +1270,7 @@ fn notify_needs_you(registry: &Registry, id: SessionId, cx: &App) {
 impl Render for SpacesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_focus(window, cx);
+        let width = sidebar_at(self.sidebar_width, window.viewport_size().width.into());
         let view = self.panes.map(|panes| self.main_view(panes, cx));
         let startable = TERMINALS || !self.agents.is_empty();
         let hint = !self.connecting && startable;
@@ -1264,7 +1309,15 @@ impl Render for SpacesView {
                     this.c_down.release();
                 }
             }))
-            .child(self.sidebar(cx))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SidebarBorder>, window, cx| {
+                    let from_left = event.event.position.x - event.bounds.left();
+                    let window = window.viewport_size().width.into();
+                    this.sidebar_width = sidebar_at(from_left.into(), window);
+                    cx.notify();
+                }),
+            )
+            .child(self.sidebar(width, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -1304,6 +1357,7 @@ impl Render for SpacesView {
                     })
                     .children(view),
             )
+            .child(self.sidebar_border(width, cx))
             .child(self.shortcut_layer(cx))
     }
 }

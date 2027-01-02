@@ -3,7 +3,8 @@
 use std::fs;
 
 use ahi::config::{
-    Agent, AgentIcon, Config, Hint, save_language, save_machines_open, save_thoughts,
+    Agent, AgentIcon, Config, Hint, save_language, save_machines_open, save_sidebar_width,
+    save_thoughts,
 };
 use ahi::conversation::ThoughtLevel;
 use ahi::language::Language;
@@ -92,6 +93,36 @@ fn a_bad_machines_open_is_a_problem_and_closes_them() {
         panic!("{:?}", config.problems);
     };
     assert!(problem.contains("machines_open"), "{problem}");
+}
+
+#[test]
+fn the_sidebar_is_as_wide_as_was_saved_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).sidebar_width, 240.);
+
+    save_sidebar_width(&file, 300.6).unwrap();
+
+    assert_eq!(Config::load(&file).sidebar_width, 301.);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\nsidebar_width = 301\n"
+    );
+    assert_eq!(load("sidebar_width = 200.5\n").sidebar_width, 200.5);
+}
+
+#[test]
+fn a_bad_sidebar_width_is_a_problem_and_gives_the_first_one() {
+    for width in ["\"wide\"", "true", "nan", "inf", "-inf"] {
+        let config = load(&format!("sidebar_width = {width}\n"));
+
+        assert_eq!(config.sidebar_width, 240., "{width}");
+        let [problem] = &config.problems[..] else {
+            panic!("{width}: {:?}", config.problems);
+        };
+        assert!(problem.contains("sidebar_width"), "{problem}");
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 mod common;
 
-use ahi::panes::{Panes, Toward, share_at};
+use ahi::panes::{FIRST_SIDEBAR_WIDTH, Panes, Toward, share_at, sidebar_at};
 use ahi::protocol::Message;
 use ahi::registry::{Registry, SessionId, SpaceId, Tab, Terminal, TerminalId};
 use common::fake;
@@ -264,4 +264,18 @@ fn the_focus_moves_nowhere_without_panes() {
     for toward in [Toward::Left, Toward::Down, Toward::Up, Toward::Right] {
         assert_eq!(panes.toward(toward, &window.registry), None);
     }
+}
+
+#[test]
+fn the_sidebar_stays_within_its_limits() {
+    assert_eq!(sidebar_at(FIRST_SIDEBAR_WIDTH, 1200.), 240.);
+    assert_eq!(sidebar_at(300., 1200.), 300.);
+    assert_eq!(sidebar_at(-5., 1200.), 180.);
+    assert_eq!(sidebar_at(900., 1200.), 480.);
+}
+
+#[test]
+fn a_narrow_window_gives_the_sidebar_half_at_most() {
+    assert_eq!(sidebar_at(400., 600.), 300.);
+    assert_eq!(sidebar_at(400., 300.), 180.);
 }

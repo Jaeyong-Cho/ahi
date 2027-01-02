@@ -11,6 +11,7 @@ use toml_edit::{DocumentMut, Item};
 use crate::conversation::ThoughtLevel;
 use crate::language::{Language, tr};
 use crate::machines::Machine;
+use crate::panes::FIRST_SIDEBAR_WIDTH;
 
 /// `~/.ahi`, or `%APPDATA%\ahi` on Windows. `None` when the OS has no such place.
 pub fn directory() -> Option<PathBuf> {
@@ -135,6 +136,8 @@ pub struct Config {
     pub machine: Option<String>,
     /// Whether the window lists the machines under their heading.
     pub machines_open: bool,
+    /// As chosen: the window may show it narrower.
+    pub sidebar_width: f32,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
     /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
@@ -158,6 +161,7 @@ impl Config {
             thoughts: ThoughtLevel::default(),
             machine: None,
             machines_open: false,
+            sidebar_width: FIRST_SIDEBAR_WIDTH,
             machines: Vec::new(),
             agents: Vec::new(),
             problems: Vec::new(),
@@ -212,6 +216,13 @@ impl Config {
                 Err(error) => config.problems.push(format!("machines_open: {error}")),
             }
         }
+        if let Some(width) = values.get("sidebar_width") {
+            // `nan` and `inf` are no number here either.
+            match width.as_f64() {
+                Some(width) => config.sidebar_width = width as f32,
+                None => config.problems.push("sidebar_width: not a number".into()),
+            }
+        }
         match values.get("agents").map(Vec::<Value>::deserialize) {
             Some(Ok(entries)) if !entries.is_empty() => {
                 for mut entry in entries {
@@ -258,6 +269,11 @@ pub fn save_machine(file: &Path, name: Option<&str>) -> io::Result<()> {
 /// Keeps whether the list of machines in the window is open.
 pub fn save_machines_open(file: &Path, open: bool) -> io::Result<()> {
     save(file, "machines_open", Some(open.into()))
+}
+
+/// Keeps the width of the sidebar, in whole pixels.
+pub fn save_sidebar_width(file: &Path, width: f32) -> io::Result<()> {
+    save(file, "sidebar_width", Some((width.round() as i64).into()))
 }
 
 /// Sets `key` in `file`, or removes it, and keeps everything else in it, comments included. A file
