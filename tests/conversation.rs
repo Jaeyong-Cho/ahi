@@ -985,7 +985,8 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 
 #[test]
 fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
-    // Without a Unix socket it cannot, so it keeps them.
+    // Without a Unix socket it cannot, so it keeps them, and is only asked for summaries.
+    let summaries = serde_json::json!({"thinking-display": "summarized"});
     let meta = if cfg!(unix) {
         let messages = [
             "background_tasks_changed",
@@ -995,14 +996,14 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
-            "extraArgs": {"thinking-display": "summarized"},
+            "extraArgs": summaries,
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
             ]}},
         }, "emitRawSDKMessages": messages}})
     } else {
-        serde_json::Value::Null
+        serde_json::json!({"claudeCode": {"options": {"extraArgs": summaries}}})
     };
     for resumed in [false, true] {
         let received = given("@agentclientprotocol/claude-agent-acp", "meta", resumed);
@@ -1011,7 +1012,6 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn claude_code_shows_its_thinking_as_the_user_has_said() {
     let asked = |file: &str, settings: &str| {
@@ -1034,6 +1034,14 @@ fn claude_code_shows_its_thinking_as_the_user_has_said() {
             );
         }
     }
+    let variable = r#"{"env": {"CLAUDE_CODE_THINKING_DISPLAY": "omitted"}}"#;
+    for file in ["settings.json", "settings.local.json"] {
+        assert_eq!(asked(file, variable), serde_json::Value::Null, "{file} env");
+    }
+    assert_eq!(
+        asked("settings.json", r#"{"env": {"OTHER": "1"}}"#),
+        summaries
+    );
     assert_eq!(asked("settings.json", r#"{"model": "opus"}"#), summaries);
     assert_eq!(asked("settings.json", "no JSON"), summaries);
 }
