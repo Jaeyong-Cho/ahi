@@ -206,6 +206,8 @@ struct Server {
     held: HashMap<SessionId, Held>,
     /// The id of the latest Question.
     asked: u64,
+    /// The Sessions whose open turn the user cancelled.
+    stopping: HashSet<SessionId>,
     /// The id of the latest Queued Prompt.
     last_queued: u64,
     terminals: HashMap<TerminalId, OpenTerminal>,
@@ -244,6 +246,7 @@ async fn serve(
         queued: HashMap::new(),
         held: HashMap::new(),
         asked: 0,
+        stopping: HashSet::new(),
         last_queued: 0,
         terminals: HashMap::new(),
         behind: HashSet::new(),
@@ -555,6 +558,9 @@ impl Server {
                     && open.conversation.turn_open()
                 {
                     connection.cancel();
+                    // What waits is held from now, so that a later prompt can send it on.
+                    self.stopping.insert(session);
+                    self.hold_queue(session);
                     // Its Agent may not end the turn before its `ahi-cli wait` or `ahi-cli ask`
                     // returns.
                     self.end_waits(session);
@@ -928,6 +934,7 @@ impl Server {
             self.end_asks(id);
             self.queued.remove(&id);
             self.held.remove(&id);
+            self.stopping.remove(&id);
             self.broadcast(|_| Message::SessionClosed { session: id });
             let terminal = self.registry.session(id).and_then(|s| s.terminal);
             if let Some(terminal) = terminal
@@ -1776,6 +1783,10 @@ impl Server {
         changed
     }
 
+    fn hold_queue(&mut self, id: SessionId) {
+        self.change_queue(id, |server| server.registry.queue_mut(id).map(Queue::hold));
+    }
+
     /// One turn at a time.
     fn prompt(&mut self, client: ClientId, id: SessionId, text: &str) -> bool {
         let Some(session) = self.registry.session(id) else {
@@ -1909,11 +1920,13 @@ impl Server {
             self.end_waits(session);
             // The conversation has closed their Questions with the turn.
             self.end_asks(session);
-            // The Agent that was stopped, or failed, is not to go on by itself.
-            if matches!(event, Event::TurnCancelled | Event::Failed(_)) {
-                self.change_queue(session, |server| {
-                    server.registry.queue_mut(session).map(Queue::hold)
-                });
+            // The Agent that was stopped, or failed, is not to go on by itself. The user's cancel
+            // held the queue already, and a prompt since then has sent it on.
+            let by_user = self.stopping.remove(&session);
+            if matches!(event, Event::Failed(_))
+                || matches!(event, Event::TurnCancelled) && !by_user
+            {
+                self.hold_queue(session);
             }
             self.follow_turn(session, &event);
         }

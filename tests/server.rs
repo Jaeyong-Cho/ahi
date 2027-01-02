@@ -756,6 +756,43 @@ fn a_cancelled_or_failed_turn_holds_the_queue_until_the_next_prompt() {
 }
 
 #[test]
+fn a_prompt_sent_right_after_a_cancel_goes_out_once_the_cancelled_turn_is_over() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["cancel", ["await_cancel", {"await_file": "stopped"}]]},
+            "prompt"]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "cancel");
+    window.prompt(id, "two");
+
+    window.client.send(Request::Cancel { session: id });
+    window.prompt(id, "three");
+    window.until(id, |s| queued(s).eq(["two", "three"]) && !s.queue.held);
+    std::fs::write(home.0.path().join("stopped"), "").unwrap();
+
+    let sent = reply("two\n\nthree", true);
+    window.until(id, |s| s.conversation.items().contains(&sent) && done(s));
+    assert_eq!(window.queued(id), [""; 0]);
+}
+
+#[test]
+fn a_turn_that_its_agent_cancels_by_itself_holds_the_queue() {
+    let home = Home::new(r#"[{"load_session": []}, {"await_file": "shown"}, "cancelled"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    window.until(id, |s| s.queue.held && done(s));
+    assert_eq!(window.queued(id), ["two"]);
+}
+
+#[test]
 fn a_prompt_that_no_agent_can_take_comes_back_and_leaves_the_queue_held() {
     let home = Home::new(r#"[{"load_session": []}, {"await_file": "shown"}, {"exit": 3}]"#);
     let mut window = home.window();

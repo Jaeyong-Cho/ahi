@@ -62,6 +62,8 @@ enum Step {
     Fail(String),
     /// The turn fails because nobody is signed in.
     AuthRequired,
+    /// The turn ends as cancelled, though the client did not cancel it.
+    Cancelled,
     /// Replies with the directory of the session.
     Cwd,
     /// Replies with the process id.
@@ -623,6 +625,9 @@ fn main() -> Result<()> {
                                     while !file.exists() {
                                         smol::Timer::after(Duration::from_millis(10)).await;
                                     }
+                                }
+                                Step::Cancelled => {
+                                    return answer(responder, StopReason::Cancelled);
                                 }
                                 Step::AwaitCancel => {
                                     let _ = cancelled.recv().await;
