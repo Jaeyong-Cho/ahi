@@ -108,6 +108,8 @@ pub struct Session {
     changed: u64,
     /// Whether the Store is behind.
     unsaved: bool,
+    /// Whether the Store has a record of it.
+    recorded: bool,
     /// Why it takes no prompt, as the Server told the window. The Server itself does not set it.
     pub read_only: Option<ReadOnly>,
     /// Where its tab stands: its number, or that of the Session it was resumed in place of.
@@ -140,6 +142,7 @@ impl Session {
             created: 0,
             changed: 0,
             unsaved: false,
+            recorded: false,
             read_only: None,
             place: id.0,
         }
@@ -161,6 +164,11 @@ impl Session {
             self.untold = true;
             self.ended_since_start = true;
         }
+    }
+
+    /// Whether it holds anything to store, or has a record that is to follow it.
+    fn worth_saving(&self) -> bool {
+        self.recorded || !self.conversation.items().is_empty() || !self.queue.prompts.is_empty()
     }
 
     /// Whether it has no Agent running and one can be started to go on with it: to load its
@@ -483,7 +491,12 @@ impl Registry {
             let cut_off = record.status.at_work()
                 && record.turn_end.is_none()
                 && !record.acp.as_ref().is_some_and(|acp| acp.unread);
+            // Also that of a Server that was killed in a turn: nothing goes out by itself.
+            let mut queue = record.queue;
+            queue.hold();
             registry.spaces[space].sessions.push(Session {
+                queue,
+                recorded: true,
                 conversation: {
                     let mut c = Conversation::restored(session.items);
                     c.tokens = record.tokens;
@@ -802,7 +815,7 @@ impl Registry {
         }
         for space in &mut self.spaces {
             for session in &mut space.sessions {
-                if !session.unsaved || session.conversation.items().is_empty() {
+                if !session.unsaved || !session.worth_saving() {
                     continue;
                 }
                 let record = Record {
@@ -822,11 +835,15 @@ impl Registry {
                     turn_end: session.conversation.turn_end.clone(),
                     untold: session.untold,
                     prompted: session.prompted,
+                    queue: session.queue.clone(),
                     created: session.created,
                     changed: session.changed,
                 };
                 match store.save_session(&session.key, &record, session.conversation.items()) {
-                    Ok(()) => session.unsaved = false,
+                    Ok(()) => {
+                        session.unsaved = false;
+                        session.recorded = true;
+                    }
                     Err(error) => problems.push(error.to_string()),
                 }
             }
@@ -866,7 +883,7 @@ impl Registry {
         let mut sessions = self.spaces.iter().flat_map(|space| &space.sessions);
         self.store.is_some()
             && (self.spaces_unsaved
-                || sessions.any(|s| s.unsaved && !s.conversation.items().is_empty())
+                || sessions.any(|s| s.unsaved && s.worth_saving())
                 || self.layout() != self.saved_layout)
     }
 
@@ -1378,11 +1395,16 @@ impl Registry {
     /// Takes the prompts of the next turn of `id` out of its queue. See [`Queue::take_turn`].
     pub(crate) fn take_queued_turn(&mut self, id: SessionId) -> Option<String> {
         let session = self.session_mut(id)?;
-        session.queue.take_turn(session.conversation.commands())
+        let turn = session.queue.take_turn(session.conversation.commands());
+        session.unsaved |= turn.is_some();
+        turn
     }
 
     pub(crate) fn queue_mut(&mut self, id: SessionId) -> Option<&mut Queue> {
-        self.session_mut(id).map(|session| &mut session.queue)
+        self.session_mut(id).map(|session| {
+            session.unsaved = true;
+            &mut session.queue
+        })
     }
 
     fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
