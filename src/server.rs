@@ -129,6 +129,10 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(error)) => return Err(error),
     }
+    #[cfg(windows)]
+    if let Err(error) = end_what_it_starts_with_it() {
+        eprintln!("what an Agent started may outlive the Server: {error}");
+    }
     let socket = directory.join(crate::client::SOCKET);
     // Left by a Server that was killed.
     match fs::remove_file(&socket) {
@@ -160,6 +164,39 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
     // The clients are told that it is over only once the socket is gone.
     let _clients = smol::block_on(serve(directory, inputs, received));
     fs::remove_file(socket)
+}
+
+/// Puts this process in a job that ends all that is in it once this process is over: what an Agent
+/// starts would stay, as Windows ends no process group. A Server that one of them starts may leave.
+#[cfg(windows)]
+fn end_what_it_starts_with_it() -> std::io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: the job has no name and default security, and `limits` is of the class and the size
+    // that are told. Its handle is never closed, so that it is when this process ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let set = !job.is_null()
+            && SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        if !set {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A [`Request::Wait`] that is not over.
