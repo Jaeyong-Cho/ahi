@@ -47,6 +47,9 @@ Each node has a `type`:
 
 /// What an Agent can run in its shell, which is nothing on Windows.
 const COMMANDS: &str = "
+For the layers of a system, write a ```layers block, not a flowchart: run `ahi-cli diagram layers` \
+first for its syntax.
+
 To ask the user, run `ahi-cli ask` with JSON on stdin (a heredoc) and the longest shell timeout you \
 can. It prints {\"answers\": [...]} in order; wait for them before dependent work.
 {\"body\": \"<markdown>\", \"questions\": [{\"prompt\": \"..\", \"kind\": \"single|multi|text|confirm\", \
