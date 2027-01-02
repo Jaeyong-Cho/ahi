@@ -1140,8 +1140,8 @@ fn controls(
     c: &ahi::conversation::Conversation,
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
-    // The model settings and the Context Usage, each cut off where the Pane is too narrow. The
-    // Thought Level is one for all Sessions, which the left shows.
+    // The model settings, cut off where the Pane is too narrow, and the Context Usage. The Thought
+    // Level is one for all Sessions, which the left shows.
     in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Div {
@@ -1217,7 +1217,7 @@ fn controls(
             row.justify_between()
                 .whitespace_nowrap()
                 .child(div().min_w_0().overflow_hidden().child(model))
-                .child(div().min_w_0().overflow_hidden().child(usage))
+                .child(div().flex_none().child(usage))
         } else {
             row.flex_wrap()
                 .child(model)
@@ -1226,76 +1226,103 @@ fn controls(
     })
 }
 
-/// What stands below the composer's box: the usage, which a Pane has in its box instead, and what
-/// to tell about the settings.
+/// What stands below the composer's box: the usage, and what to tell about the settings.
 fn status_line(
     c: &ahi::conversation::Conversation,
     notice: Option<&str>,
     panel: Option<&Panel>,
     bars: bool,
-    // Each text is one row, cut off where it is too wide.
-    in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Div {
     let mut line = v_flex()
-        .map(|line| {
-            if in_pane {
-                line.px_2()
-            } else {
-                line.px_4().pb_2()
-            }
-        })
+        .px_4()
+        .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .when(!in_pane, |line| {
-            let open = matches!(panel, Some(Panel::Usage));
-            line.child(h_flex().child(usage(c, open, bars, false, cx)))
-        });
-    let danger = cx.theme().danger;
+        .child(h_flex().child(usage(
+            c,
+            matches!(panel, Some(Panel::Usage)),
+            bars,
+            false,
+            cx,
+        )));
     if c.applying() && c.turn_open() {
-        let text = tr(
-            "Model settings apply from the next prompt.",
-            "모델 설정은 다음 프롬프트부터 적용됩니다.",
-        );
-        line = line.child(one_row("applies-next", text.into(), in_pane));
+        line = line.child(applies_next());
     }
     if let Some(error) = &c.setting_error {
-        let text = one_row("setting-error", error.clone(), in_pane);
-        // Where it is cut off, its colour still says that something failed.
-        line = line.child(
-            div()
-                .when(in_pane, |this| this.text_color(danger))
-                .child(text),
-        );
+        line = line.child(error.clone());
     }
     // A failed save is among the setting errors already.
     if let Some(notice) = notice
         && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
     {
-        line = line.child(one_row("notice", notice.to_owned(), in_pane));
+        line = line.child(notice.to_owned());
     }
     if !c.default_failures.is_empty() {
-        let heading = tr(
-            "Some Agent Model Defaults or Session settings could not be applied.",
-            "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
+        line = line.child(defaults_failed()).child(
+            v_flex()
+                .id("agent-default-failures")
+                .max_h(px(72.))
+                .overflow_y_scroll()
+                .children(c.default_failures.iter().cloned()),
         );
-        line = if in_pane {
-            // One row for all of them: a low Pane has no room for a list.
-            let all = format!("{heading}\n{}", c.default_failures.join("\n"));
-            let text = one_row("default-failures", all, in_pane);
-            line.child(div().text_color(danger).child(text))
-        } else {
-            line.child(heading).child(
-                v_flex()
-                    .id("agent-default-failures")
-                    .max_h(px(72.))
-                    .overflow_y_scroll()
-                    .children(c.default_failures.iter().cloned()),
-            )
-        };
     }
     line
+}
+
+/// The one row below the box of a Pane, which has no room for two: an error ahead of a note, with
+/// all that there is to tell in its tooltip.
+fn pane_line(
+    c: &ahi::conversation::Conversation,
+    notice: Option<&str>,
+    closing_hint: Option<&str>,
+    cx: &Context<SessionView>,
+) -> Div {
+    let mut errors: Vec<String> = c.setting_error.iter().cloned().collect();
+    if !c.default_failures.is_empty() {
+        let failures = c.default_failures.join("\n");
+        errors.push(format!("{}\n{failures}", defaults_failed()));
+    }
+    let mut notes: Vec<String> = closing_hint.map(str::to_owned).into_iter().collect();
+    // A failed save is among the setting errors already.
+    if let Some(notice) = notice
+        && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
+    {
+        notes.push(notice.to_owned());
+    }
+    if c.applying() && c.turn_open() {
+        notes.push(applies_next().to_owned());
+    }
+    // Where it is cut off, its colour still says that something failed.
+    let color = if errors.is_empty() {
+        cx.theme().muted_foreground
+    } else {
+        cx.theme().danger
+    };
+    let all = [errors, notes].concat();
+    div()
+        .px_2()
+        .text_xs()
+        .text_color(color)
+        .children(all.first().map(|first| {
+            let row = first.replace('\n', " ");
+            cut_off("pane-line", row, all.join("\n"))
+        }))
+}
+
+fn applies_next() -> &'static str {
+    tr(
+        "Model settings apply from the next prompt.",
+        "모델 설정은 다음 프롬프트부터 적용됩니다.",
+    )
+}
+
+fn defaults_failed() -> &'static str {
+    tr(
+        "Some Agent Model Defaults or Session settings could not be applied.",
+        "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
+    )
 }
 
 /// A text beside the prompt. In a Pane it is one row, cut off where that is too narrow, with all of
@@ -1304,14 +1331,18 @@ pub fn one_row(id: &'static str, text: String, in_pane: bool) -> AnyElement {
     if !in_pane {
         return text.into_any_element();
     }
-    let row = text.replace('\n', " ");
+    cut_off(id, text.replace('\n', " "), text)
+}
+
+/// `row`, cut off where the Pane is too narrow for it, with `all` in its tooltip.
+fn cut_off(id: &'static str, row: String, all: String) -> AnyElement {
     div()
         .id(id)
         .truncate()
         .tooltip(move |window, cx| {
-            let text = text.clone();
+            let all = all.clone();
             // Else a long one would be wider than the window.
-            Tooltip::new(text).max_w(px(400.)).build(window, cx)
+            Tooltip::new(all).max_w(px(400.)).build(window, cx)
         })
         .child(row)
         .into_any_element()
@@ -1384,8 +1415,8 @@ fn usage(
     c: &ahi::conversation::Conversation,
     open: bool,
     bars: bool,
-    // Only the Context Usage, as there is no room for the Session and Account Usage: the left
-    // shows its own.
+    // Only the percentage of the Context Usage, as there is no room for its name or for the Session
+    // and Account Usage: the left shows its own.
     in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Popover {
@@ -1393,21 +1424,23 @@ fn usage(
         .context
         .map(|(used, size)| 100.0 * used as f64 / size as f64);
     let total = count(c.tokens.as_ref().map(|t| t.total));
-    let word = tr("Context", "컨텍스트");
+    // What the Pane's number is of.
+    let named = in_pane.then(|| {
+        let percent = context.map_or("—".into(), |percent| format!("{percent:.0}%"));
+        tr(format!("Context {percent}"), format!("컨텍스트 {percent}"))
+    });
     let number = level("context-bar", context, bars, cx);
     let mut summary = h_flex()
         .flex_wrap()
         .gap_x_3()
-        .child(h_flex().gap_1().map(|row| {
-            if in_pane {
-                // The number stays where there is no room for all of the word.
-                row.min_w_0()
-                    .child(div().min_w_0().truncate().child(word))
-                    .child(number.flex_none())
-            } else {
-                row.child(word).child(number)
-            }
-        }))
+        .child(if in_pane {
+            number
+        } else {
+            h_flex()
+                .gap_1()
+                .child(tr("Context", "컨텍스트"))
+                .child(number)
+        })
         .when(!in_pane, |summary| {
             summary.child(tr(
                 format!("Session {total} tokens"),
@@ -1448,17 +1481,14 @@ fn usage(
                 .xsmall()
                 .h_auto()
                 .min_h_5()
-                .accessibility_label(tr("Usage", "사용량"))
-                .map(|button| {
-                    if in_pane {
-                        button
-                            .min_w_0()
-                            .px_0p5()
-                            .child(summary.flex_nowrap().min_w_0())
-                    } else {
-                        button.child(summary)
-                    }
-                }),
+                .map(|button| match named {
+                    Some(named) => button
+                        .px_0p5()
+                        .accessibility_label(named.clone())
+                        .tooltip(named),
+                    None => button.accessibility_label(tr("Usage", "사용량")),
+                })
+                .child(summary),
         )
         .content(move |_, _, cx| {
             let row = |name: &'static str, value: String| {
@@ -1660,14 +1690,21 @@ impl Render for SessionView {
             })
             .collect();
         let bars = !self.in_pane && window.viewport_size().width >= BARS_FROM;
-        let line = status_line(
-            &session.conversation,
-            self.notice.as_ref().map(|(notice, _)| notice.as_str()),
-            self.panel.as_ref(),
-            bars,
-            self.in_pane,
-            cx,
-        );
+        let notice = self.notice.as_ref().map(|(notice, _)| notice.as_str());
+        let closing_hint = self.closing_hint.is_some().then(|| {
+            tr(
+                "Press Ctrl+C again to close this Session",
+                "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
+            )
+        });
+        let line = if self.in_pane {
+            pane_line(&session.conversation, notice, closing_hint, cx)
+        } else {
+            let panel = self.panel.as_ref();
+            status_line(&session.conversation, notice, panel, bars, cx)
+        };
+        // A Pane with a box has it in its one row.
+        let closing_hint = closing_hint.filter(|_| !self.in_pane || read_only.is_some());
         let controls = controls(
             &session.conversation,
             self.panel.as_ref(),
@@ -1788,11 +1825,7 @@ impl Render for SessionView {
                     .child(self.composer.clone())
                     .child(line),
             })
-            .when(self.closing_hint.is_some(), |this| {
-                let text = tr(
-                    "Press Ctrl+C again to close this Session",
-                    "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
-                );
+            .when_some(closing_hint, |this, text| {
                 this.child(
                     div()
                         .map(|this| {
