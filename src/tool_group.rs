@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::conversation::{Item, ToolCall, ToolContent, ToolKind, ToolStatus};
+use crate::conversation::{Item, ThoughtLevel, ToolCall, ToolContent, ToolKind, ToolStatus};
 use crate::language::tr;
 
 /// One child of the scrolled conversation, by the indices of the items it shows.
@@ -13,25 +13,34 @@ pub enum Row {
     Group(Range<usize>),
 }
 
-/// The rows of the items. `working` says whether the working row is drawn after them, which is
-/// where a Thought that is still written shows.
+/// The rows of the items, as `level` has the Thoughts. `working` says whether the working row is
+/// drawn after them, which at [`ThoughtLevel::Line`] is where a Thought that is still written shows.
 ///
-/// A Tool Group is from one Tool Call to a later one with only Tool Calls and ended Thoughts
-/// between them.
-pub fn rows(items: &[Item], working: bool) -> Vec<Row> {
+/// A Tool Group is from one Tool Call to a later one with only Tool Calls and Thoughts that have
+/// no row of their own between them: the ended ones at [`ThoughtLevel::Line`], and all of them,
+/// which have no row anywhere, at [`ThoughtLevel::Hidden`].
+pub fn rows(items: &[Item], working: bool, level: ThoughtLevel) -> Vec<Row> {
+    use ThoughtLevel::*;
+
     let items = match items {
-        [before @ .., Item::Thought { ended: false, .. }] if working => before,
+        [before @ .., Item::Thought { ended: false, .. }] if working && level == Line => before,
         _ => items,
     };
+    let hidden = |item: &Item| level == Hidden && matches!(item, Item::Thought { .. });
     let mut rows = Vec::new();
     let mut start = 0;
     while start < items.len() {
         let mut end = start + 1;
+        if hidden(&items[start]) {
+            start = end;
+            continue;
+        }
         if groupable(&items[start]) {
             for (index, item) in items.iter().enumerate().skip(end) {
+                let within = level == Line && matches!(item, Item::Thought { ended: true, .. });
                 if groupable(item) {
                     end = index + 1;
-                } else if !matches!(item, Item::Thought { ended: true, .. }) {
+                } else if !(within || hidden(item)) {
                     break;
                 }
             }

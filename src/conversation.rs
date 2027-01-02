@@ -656,6 +656,18 @@ impl Conversation {
     }
 }
 
+/// How much of the Thoughts the user sees, in every Session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThoughtLevel {
+    Hidden,
+    /// One line, which a click opens.
+    #[default]
+    Line,
+    /// All of it, which a click folds.
+    Full,
+}
+
 /// What the one line of a Thought says: its first line with text, or while it is written its last
 /// one, without the marks of Markdown.
 pub fn thought_line(text: &str, ended: bool) -> String {

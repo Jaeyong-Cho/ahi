@@ -1,3 +1,4 @@
+use ahi::conversation::ThoughtLevel::{Full, Hidden, Line};
 use ahi::conversation::{Item, ToolCall, ToolContent, ToolKind, ToolStatus};
 use ahi::language::Language;
 use ahi::tool_group::{Row, Summary, row_of, rows, summary};
@@ -31,7 +32,7 @@ fn calls_of_any_kind_in_a_row_are_one_group() {
         call(ToolKind::Think),
     ];
 
-    assert_eq!(rows(&items, false), [Row::Group(0..3)]);
+    assert_eq!(rows(&items, false, Line), [Row::Group(0..3)]);
 }
 
 #[test]
@@ -45,7 +46,7 @@ fn another_item_ends_a_group_and_a_single_call_stays_a_row() {
     ];
 
     assert_eq!(
-        rows(&items, false),
+        rows(&items, false, Line),
         [Row::Group(0..2), Row::Item(2), Row::Item(3), Row::Item(4)]
     );
 }
@@ -70,7 +71,7 @@ fn a_call_that_edits_a_file_splits_and_stays_out() {
         ];
 
         assert_eq!(
-            rows(&items, false),
+            rows(&items, false, Line),
             [Row::Group(0..2), Row::Item(2), Row::Group(3..5)]
         );
     }
@@ -97,7 +98,7 @@ fn a_thought_between_two_calls_is_in_their_group_and_one_at_an_edge_is_not() {
     ];
 
     assert_eq!(
-        rows(&items, false),
+        rows(&items, false, Line),
         [Row::Item(0), Row::Group(1..5), Row::Item(5), Row::Item(6)]
     );
     assert_eq!(summary(&items[1..5]).counts, "2 reads");
@@ -115,7 +116,7 @@ fn a_thought_alone_makes_no_group() {
     ];
 
     assert_eq!(
-        rows(&items, false),
+        rows(&items, false, Line),
         [0, 1, 2, 3, 4, 5].map(Row::Item).to_vec()
     );
 }
@@ -124,11 +125,62 @@ fn a_thought_alone_makes_no_group() {
 fn a_running_thought_has_no_row_only_where_the_working_row_shows_it() {
     let items = [call(ToolKind::Read), call(ToolKind::Read), thought(false)];
 
-    assert_eq!(rows(&items, true), [Row::Group(0..2)]);
-    assert_eq!(rows(&items, false), [Row::Group(0..2), Row::Item(2)]);
-    assert_eq!(row_of(&rows(&items, true), 2), None);
+    assert_eq!(rows(&items, true, Line), [Row::Group(0..2)]);
+    assert_eq!(rows(&items, false, Line), [Row::Group(0..2), Row::Item(2)]);
+    assert_eq!(row_of(&rows(&items, true, Line), 2), None);
     // An ended one has its row in a turn too.
-    assert_eq!(rows(&[thought(true)], true), [Row::Item(0)]);
+    assert_eq!(rows(&[thought(true)], true, Line), [Row::Item(0)]);
+}
+
+#[test]
+fn hidden_thoughts_are_as_if_they_were_not_there() {
+    let read = || call(ToolKind::Read);
+    let items = [
+        thought(true),
+        read(),
+        thought(true),
+        read(),
+        thought(true),
+        reply(),
+        read(),
+        thought(false),
+    ];
+
+    for working in [false, true] {
+        let rows = rows(&items, working, Hidden);
+
+        assert_eq!(rows, [Row::Group(1..4), Row::Item(5), Row::Item(6)]);
+        assert_eq!(row_of(&rows, 0), None);
+    }
+}
+
+#[test]
+fn full_thoughts_are_items_that_split_groups() {
+    let read = || call(ToolKind::Read);
+    let items = [
+        read(),
+        read(),
+        thought(true),
+        read(),
+        thought(true),
+        read(),
+        read(),
+        thought(false),
+    ];
+
+    for working in [false, true] {
+        assert_eq!(
+            rows(&items, working, Full),
+            [
+                Row::Group(0..2),
+                Row::Item(2),
+                Row::Item(3),
+                Row::Item(4),
+                Row::Group(5..7),
+                Row::Item(7)
+            ]
+        );
+    }
 }
 
 #[test]
@@ -142,6 +194,7 @@ fn an_item_behind_a_group_is_found_at_its_row() {
             reply(),
         ],
         false,
+        Line,
     );
 
     assert_eq!(row_of(&rows, 0), Some(0));

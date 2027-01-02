@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::connection::Setting;
-use ahi::conversation::{Item, QuestionOutcome, Status, ToolCall, elapsed_text, thought_line};
+use ahi::conversation::{
+    Item, QuestionOutcome, Status, ThoughtLevel, ToolCall, elapsed_text, thought_line,
+};
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::protocol::{Closing, PastConversation, ReadOnly, Request, child_not_cleared};
@@ -1253,7 +1255,7 @@ impl Render for SessionView {
         if std::mem::replace(&mut self.asked, asked) != asked {
             self.pinned = asked.is_some() && self.following;
         }
-        self.rows = tool_group::rows(session.conversation.items(), working);
+        self.rows = tool_group::rows(session.conversation.items(), working, ThoughtLevel::Line);
         let pinned_row = waiting
             .first()
             .filter(|_| self.pinned)
