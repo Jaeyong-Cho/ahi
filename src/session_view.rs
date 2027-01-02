@@ -1219,9 +1219,13 @@ fn controls(
                 .child(div().min_w_0().overflow_hidden().child(model))
                 .child(div().flex_none().child(usage))
         } else {
-            row.flex_wrap()
-                .child(model)
-                .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
+            // A popover is as wide as its label unless what holds it may be narrower: only so
+            // is a label that the row has no room for cut.
+            row.flex_wrap().child(div().min_w_0().child(model)).child(
+                div()
+                    .min_w_0()
+                    .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx)),
+            )
         }
     })
 }
