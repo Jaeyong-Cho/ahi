@@ -58,7 +58,7 @@ can. It prints {\"answers\": [...]} in order; wait for them before dependent wor
 Options: single, multi only.
 
 To hand work to another agent, run `ahi-cli start \"<task>\"`. It starts a Child Session, which the \
-user sees and can type into, and prints {\"session\": \"<id>\"}. It knows only the task. \
+user sees and can type into, and prints {\"session\": \"<id>\"}. It knows only the task, so make it complete. \
 Options: `--title <text>` to name it, `--directory <dir>` for where it works, such as its own \
 worktree, and `--agent <name>` of ahi's config.toml. Both default to yours. \
 `--model <value>`, `--effort <value>` and `--role <name>` (a custom agent of Claude Code) are for \
