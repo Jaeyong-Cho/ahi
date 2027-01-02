@@ -24,6 +24,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    tab::{self, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -648,33 +649,20 @@ impl SpacesView {
     fn tab_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let space = self.registry.read(cx).space_holding(self.selected?)?;
         let current = self.current_tab(cx)?;
-        let tabs: Vec<_> = self
-            .labelled_tabs(space, cx)
-            .into_iter()
-            .map(|(label, tab)| {
-                let id = match tab {
-                    Tab::Terminal(id) => format!("tab-terminal-{id:?}"),
-                    Tab::Session(id) => format!("tab-session-{id}"),
-                };
-                Button::new(SharedString::from(id))
-                    .ghost()
-                    .small()
-                    .selected(tab == current)
-                    .accessibility_label(tr(format!("Tab {label}"), format!("탭 {label}")))
-                    .child(div().max_w(px(160.)).truncate().child(label))
-                    .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
-            })
-            .collect();
+        let tabs = self.labelled_tabs(space, cx);
+        let selected = tabs.iter().position(|(_, tab)| *tab == current);
+        let tabs = tabs.into_iter().map(|(label, tab)| {
+            tab::Tab::new()
+                .aria_label(tr(format!("Tab {label}"), format!("탭 {label}")))
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+        });
         Some(
-            h_flex()
-                .id("tabs")
+            TabBar::new("tabs")
+                .folder()
                 .flex_none()
-                .overflow_x_scroll()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
+                .max_width(px(180.))
+                .when_some(selected, TabBar::selected_index)
                 .children(tabs),
         )
     }
