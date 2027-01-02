@@ -11,7 +11,7 @@ A Child whose work is over only filled the sidebar until the user closed it. The
 - A message waits for it, which starts its next turn.
 - Its Agent has work in the background, such as a shell, for as long as that runs. The Child counts as working until then, for `ahi wait` too, but still takes prompts.
 - A Session below it is open, as closing it would close that one too.
-- The user has it in front of them.
+- It has the focus of a window, active or not. Being visible is not enough: the window shows every open Child of a Session in a Pane beside it, so none of them would close.
 - The user has prompted it. Answering a Question or a permission request does not count.
 
 Closing must not cost the Parent anything, so `ahi send` to a closed Child opens it again under its Parent, as long as that is open, even when the user closed it. `ahi wait` without ids includes, once, a closed Child whose result it has not told yet, and says of each Child whether its turn failed or was cancelled.
@@ -26,6 +26,7 @@ Closing must not cost the Parent anything, so `ahi send` to a closed Child opens
 - **Closing a Child when the turn of its Parent ends**: the Parent could still send it more without opening it again, but finished Children would stay for as long as that turn, which can be hours.
 - **A command `ahi close` for the Parent**: the most exact, but a Child stays when the Agent forgets it.
 - **A time limit on work in the background**: it would also end a long build.
+- **Keeping a Child open while its Pane is visible**: the user could read its end in peace, but finished Children would fill the Panes as they once filled the sidebar.
 
 ## Consequences
 
