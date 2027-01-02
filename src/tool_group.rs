@@ -1,0 +1,98 @@
+//! The Tool Groups of a conversation, worked out from its items. Independent of GPUI.
+
+use std::ops::Range;
+
+use crate::conversation::{Item, ToolCall, ToolContent, ToolKind, ToolStatus};
+use crate::language::tr;
+
+/// One child of the scrolled conversation, by the indices of the items it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    Item(usize),
+    /// A Tool Group.
+    Group(Range<usize>),
+}
+
+pub fn rows(items: &[Item]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for run in items.chunk_by(|a, b| groupable(a) && groupable(b)) {
+        let end = start + run.len();
+        match run.len() {
+            1 => rows.push(Row::Item(start)),
+            _ => rows.push(Row::Group(start..end)),
+        }
+        start = end;
+    }
+    rows
+}
+
+/// What the line of a Tool Group says, in the current language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// How many calls of each kind.
+    pub counts: String,
+    /// The heading of the call that started last among those that run.
+    pub running: Option<String>,
+    pub failed: Option<String>,
+    pub stopped: Option<String>,
+}
+
+/// Sums up the items of a [`Row::Group`].
+pub fn summary(group: &[Item]) -> Summary {
+    use ToolKind::*;
+
+    let calls = || {
+        group.iter().filter_map(|item| match item {
+            Item::ToolCall(call) => Some(call),
+            _ => None,
+        })
+    };
+    let count = |kinds: &[ToolKind]| calls().filter(|call| kinds.contains(&call.kind)).count();
+    let ended = |status| calls().filter(|call| call.status == status).count();
+    // In the order that the line names them. An edit is never in a group.
+    let counts = [
+        (&[Execute][..], ("command", "commands"), "명령"),
+        (&[Read], ("read", "reads"), "읽기"),
+        (&[Search], ("search", "searches"), "검색"),
+        (&[Fetch], ("fetch", "fetches"), "가져오기"),
+        (&[Delete], ("delete", "deletes"), "삭제"),
+        (&[Move], ("move", "moves"), "이동"),
+        (&[Think, Other], ("other", "other"), "기타"),
+    ]
+    .into_iter()
+    .filter_map(|(kinds, (one, many), korean)| {
+        let n = count(kinds);
+        let english = if n == 1 { one } else { many };
+        (n > 0).then(|| tr(format!("{n} {english}"), format!("{korean} {n}개")))
+    })
+    .collect::<Vec<_>>()
+    .join(", ");
+    let running = calls()
+        .rfind(|call| matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress))
+        .map(|call| call.heading().0);
+    let failed = ended(ToolStatus::Failed);
+    let stopped = ended(ToolStatus::Stopped);
+    Summary {
+        counts,
+        running,
+        failed: (failed > 0).then(|| tr(format!("{failed} failed"), format!("실패 {failed}개"))),
+        stopped: (stopped > 0)
+            .then(|| tr(format!("{stopped} stopped"), format!("중단 {stopped}개"))),
+    }
+}
+
+/// The row that shows the item at `index`.
+pub fn row_of(rows: &[Row], index: usize) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        Row::Item(item) => *item == index,
+        Row::Group(items) => items.contains(&index),
+    })
+}
+
+/// A Tool Call that edits a file is never part of a Tool Group.
+fn groupable(item: &Item) -> bool {
+    let diff = |content: &ToolContent| matches!(content, ToolContent::Diff { .. });
+    matches!(item, Item::ToolCall(ToolCall { kind, content, .. })
+        if *kind != ToolKind::Edit && !content.iter().any(diff))
+}
