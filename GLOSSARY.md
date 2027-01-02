@@ -82,6 +82,10 @@ _Avoid_: Explanation, message, response, answer
 A visual element inside a **Reply** or a **Question**, such as a diagram, chart, table, diff or choice, written as a fenced block of its kind.
 _Avoid_: Widget, component
 
+**Thought**:
+What an **Agent** shows of its reasoning before it goes on with a **Reply** or uses a tool, often only a summary of it. It is not part of the **Reply**.
+_Avoid_: Thinking, reasoning
+
 **Mockup**:
 A **Block** that shows a proposed screen, such as a sidebar or a dialog, as it would look. Its trees fold, and nothing else in it can be used.
 _Avoid_: Wireframe, prototype, preview
