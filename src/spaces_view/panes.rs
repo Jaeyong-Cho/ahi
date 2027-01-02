@@ -231,6 +231,8 @@ impl SpacesView {
                     .session_area(id)
                     .child(self.pane_header(session, focused, cx))
                     .child(self.conversation_area(id, cx))
+                    // Last, so that nothing of the Pane is in front of it.
+                    .child(self.views[&id].view.read(cx).drop_target())
                     .when(index > 0, |pane| {
                         pane.border_t_1().border_color(cx.theme().border)
                     });

@@ -341,6 +341,11 @@ impl SessionView {
         self.waiting = None;
     }
 
+    /// Takes the files released anywhere on the Pane that holds it.
+    pub fn drop_target(&self) -> impl IntoElement + use<> {
+        Composer::drop_target(self.composer.clone())
+    }
+
     /// Puts the cursor in the prompt input.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         let session = self.registry.read(cx).session(self.id);

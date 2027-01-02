@@ -664,10 +664,10 @@ impl Composer {
         .detach();
     }
 
-    /// Attaches the files released on the composer. `on_drop` would not after a key: it asks for
-    /// hover, which gpui denies while the last input was the keyboard, and a file drag leaves it so.
-    fn drop_target(cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
+    /// Attaches the files released on it: the composer, or all of the Pane that holds it, which
+    /// the release then gives the focus. `on_drop` would not after a key: it asks for hover, which
+    /// gpui denies while the last input was the keyboard, and a file drag leaves it so.
+    pub fn drop_target(this: Entity<Self>) -> impl IntoElement {
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
@@ -686,6 +686,9 @@ impl Composer {
                         if let Some(files) = this.dragged.take()
                             && hitbox.is_hovered_at(event.position, window)
                         {
+                            if this.in_pane {
+                                this.focus(window, cx);
+                            }
                             this.attach(files.paths(), window, cx);
                         }
                     });
@@ -1016,7 +1019,7 @@ impl Render for Composer {
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
             .child(boxed)
-            // Last, so that nothing of the composer is in front of it.
-            .child(Self::drop_target(cx))
+            // Last, so that nothing of the composer is in front of it. A Pane has its own.
+            .children((!self.in_pane).then(|| Self::drop_target(cx.entity())))
     }
 }
