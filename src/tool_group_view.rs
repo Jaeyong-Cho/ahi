@@ -49,7 +49,7 @@ impl RenderOnce for ToolGroupView {
                             .text_color(muted),
                     )
                     .child(
-                        div().flex_none().child(
+                        div().min_w_0().overflow_hidden().child(
                             Button::new(SharedString::from(format!("group-{id}")))
                                 .ghost()
                                 .small()
@@ -62,14 +62,21 @@ impl RenderOnce for ToolGroupView {
                                 .on_click(move |_, window, cx| on_toggle(&!open, window, cx)),
                         ),
                     )
-                    .when_some(summary.running, |this, title| {
-                        this.child(div().min_w_0().truncate().text_color(muted).child(title))
-                    })
                     .when_some(summary.failed, |this, text| {
                         this.child(div().flex_none().text_color(danger).child(text))
                     })
                     .when_some(summary.stopped, |this, text| {
                         this.child(div().flex_none().text_color(muted).child(text))
+                    })
+                    .when_some(summary.running, |this, title| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .truncate()
+                                .text_color(muted)
+                                .child(title),
+                        )
                     }),
             )
             .when_some(calls, |this, calls| {
