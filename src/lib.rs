@@ -9,6 +9,7 @@ pub mod diff;
 pub mod font_size;
 pub mod guidance;
 pub mod keys;
+mod kiro;
 pub mod language;
 pub mod machines;
 pub mod mcp;

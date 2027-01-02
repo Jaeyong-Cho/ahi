@@ -1209,7 +1209,7 @@ fn model_selection_and_usage_belong_to_one_session() {
     for _ in 0..2 {
         s.prompt_and_finish("hi");
     }
-    assert_eq!(s.conversation.context, Some((4200, 10000)));
+    assert_eq!(s.conversation.context, Some(42.));
     assert_eq!(s.conversation.tokens.unwrap().total, 200);
     assert_eq!(s.conversation.quota[0].percent, Some(61.));
     assert_eq!(s.conversation.cost.as_deref(), Some("0.03 USD"));

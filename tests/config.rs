@@ -264,10 +264,10 @@ fn reads_the_agents_in_their_order() {
 }
 
 #[test]
-fn claude_code_and_codex_are_the_agents_when_none_is_listed() {
+fn claude_code_codex_and_kiro_are_the_agents_when_none_is_listed() {
     let missing = Config::load(&tempfile::tempdir().unwrap().path().join("config.toml"));
     for config in [missing, load("language = \"ko\"\n"), load("agents = []\n")] {
-        assert_eq!(names(&config), ["Claude Code", "Codex"]);
+        assert_eq!(names(&config), ["Claude Code", "Codex", "Kiro"]);
         assert_eq!(
             config.agents[0].args,
             ["-y", "@agentclientprotocol/claude-agent-acp"]
@@ -276,6 +276,10 @@ fn claude_code_and_codex_are_the_agents_when_none_is_listed() {
             config.agents[1].args,
             ["-y", "@agentclientprotocol/codex-acp"]
         );
+        let kiro = &config.agents[2];
+        assert_eq!(kiro.command, "kiro-cli");
+        assert_eq!(kiro.args, ["acp", "--agent-engine", "v3"]);
+        assert_eq!(kiro.icon, AgentIcon::Bot);
         assert!(config.problems.is_empty(), "{:?}", config.problems);
     }
 }
@@ -322,7 +326,11 @@ fn an_agent_has_the_icon_that_the_file_gives_it_or_else_the_bot() {
         ]
     );
     assert!(listed.problems.is_empty(), "{:?}", listed.problems);
-    assert_eq!(icons(&load("")), [AgentIcon::Claude, AgentIcon::Codex]);
+    let defaults = icons(&load(""));
+    assert_eq!(
+        defaults,
+        [AgentIcon::Claude, AgentIcon::Codex, AgentIcon::Bot]
+    );
 }
 
 #[test]

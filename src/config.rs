@@ -148,6 +148,36 @@ impl Agent {
             icon: AgentIcon::Codex,
         }
     }
+
+    fn kiro() -> Agent {
+        Agent {
+            name: "Kiro".into(),
+            command: "kiro-cli".into(),
+            args: ["acp", "--agent-engine", "v3"].map(String::from).into(),
+            setup: Some(Hint::Each {
+                en: "Kiro needs the Kiro CLI. Install it, or update it with `kiro-cli update`, \
+                     then restart ahi. On macOS and Linux:\n\n\
+                     ```sh\ncurl -fsSL https://cli.kiro.dev/install | bash\n```\n\n\
+                     Other ways are at <https://kiro.dev/docs/getting-started/installation/>."
+                    .into(),
+                ko: "Kiro를 실행하려면 Kiro CLI가 필요합니다. 설치하거나 `kiro-cli update`로 \
+                     업데이트한 뒤 ahi를 다시 시작하세요. macOS와 Linux에서는 다음과 같이 \
+                     설치합니다.\n\n\
+                     ```sh\ncurl -fsSL https://cli.kiro.dev/install | bash\n```\n\n\
+                     다른 방법은 <https://kiro.dev/docs/getting-started/installation/>에 있습니다."
+                    .into(),
+            }),
+            login: Some(Hint::Each {
+                en: "Sign in to Kiro, then send your message again. In a terminal, run:\n\n\
+                     ```sh\nkiro-cli login\n```"
+                    .into(),
+                ko: "Kiro에 로그인한 뒤 메시지를 다시 보내세요. 터미널에서 다음을 실행하세요.\n\n\
+                     ```sh\nkiro-cli login\n```"
+                    .into(),
+            }),
+            icon: AgentIcon::Bot,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -165,8 +195,8 @@ pub struct Config {
     pub font_size: FontSize,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
-    /// Claude Code and Codex when the file lists none. Empty only when it is there and cannot be
-    /// read, or lists none that can be.
+    /// Claude Code, Codex and Kiro when the file lists none. Empty only when it is there and cannot
+    /// be read, or lists none that can be.
     pub agents: Vec<Agent>,
     /// What in the file could not be read, for the user to fix.
     pub problems: Vec<String>,
@@ -286,7 +316,7 @@ impl Config {
                 }
             }
             Some(Err(error)) => config.problems.push(format!("agents: {error}")),
-            _ => config.agents = vec![Agent::claude_code(), Agent::codex()],
+            _ => config.agents = vec![Agent::claude_code(), Agent::codex(), Agent::kiro()],
         }
         config
     }

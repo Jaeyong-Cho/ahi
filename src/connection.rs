@@ -12,7 +12,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
+    AvailableCommand, BooleanConfigOptionCapabilities, CancelNotification, ClientCapabilities,
     ClientSessionCapabilities, ContentBlock, EnvVariable, ErrorCode, ImageContent,
     InitializeRequest, ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, Meta,
     NewSessionRequest, PermissionOptionKind, PromptRequest, QuotaPool, QuotaStatusRequest,
@@ -26,7 +26,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent as Peer, Client, Error, JsonRpcNotification, JsonRpcRequest,
-    Responder, V1, is_incoming_transport_closed,
+    Responder, UntypedMessage, V1, is_incoming_transport_closed,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -45,13 +45,16 @@ use crate::protocol::{Choices, Letter, Split};
 use crate::question::Question;
 use crate::search_path;
 use crate::store::{AcpSession, ModelDefaults};
-use crate::{cli, mcp};
+use crate::{cli, kiro, mcp};
 
 /// How long after its stdout closes an Agent has to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a first prompt that names a command waits for the Agent to list them.
 const LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the model settings of a session of Kiro wait for it to tell of its models.
+const MODELS_WAIT: Duration = Duration::from_secs(5);
 
 /// The name by which `codex-acp` says what it is. It does not give its model the instructions of
 /// an MCP server that has no tools, as that of ahi is.
@@ -138,6 +141,48 @@ fn claude_settings(directory: &Path) -> Vec<PathBuf> {
             Path::new(managed).join("managed-settings.json"),
         ])
         .collect()
+}
+
+/// The `_meta` that has Kiro start the session with the agent of ahi.
+fn kiro_meta() -> Meta {
+    let mode = serde_json::json!({"modeId": kiro::AGENT});
+    Meta::from_iter([("kiro".into(), mode)])
+}
+
+/// What is Kiro's alone in a `_meta`.
+fn of_kiro_in(meta: Option<&Meta>) -> Option<&serde_json::Value> {
+    meta?.get("kiro")
+}
+
+/// The id of the setting of Kiro that says which custom agent runs.
+const MODE: &str = "mode";
+
+/// Why Kiro does not run the agent of `file` as `options` have it.
+fn kiro_refusal(file: &Path, directory: &Path, options: &[SessionConfigOption]) -> Option<String> {
+    let setting = options.iter().find(|o| &*o.id.0 == MODE);
+    let (current, offered) = match setting.map(|o| &o.kind) {
+        Some(SessionConfigKind::Select(select)) => (
+            select.current_value.to_string(),
+            select_values(select.options.clone()),
+        ),
+        _ => (String::new(), Vec::new()),
+    };
+    let agent = offered.iter().find(|v| &*v.value.0 == kiro::AGENT);
+    let offer = agent.map(|agent| {
+        let origin = of_kiro_in(agent.meta.as_ref())
+            .and_then(|kiro| kiro["resource"]["source"]["origin"].as_str());
+        kiro::Offer {
+            origin: origin.unwrap_or_default(),
+            description: agent.description.as_deref().unwrap_or_default(),
+        }
+    });
+    kiro::refusal(file, directory, &current, offer)
+}
+
+/// Whether `command` runs the agent of ahi, which the session runs already.
+fn runs_agent_of_ahi(command: &AvailableCommand) -> bool {
+    let kind = of_kiro_in(command.meta.as_ref()).and_then(|kiro| kiro["type"].as_str());
+    command.name == kiro::AGENT && kind == Some("custom-agent")
 }
 
 /// A message of Claude's SDK, which `claude-agent-acp` passes on for a client that asks.
@@ -304,7 +349,8 @@ pub enum Event {
         client: u64,
     },
     Usage {
-        context: Option<(u64, u64)>,
+        /// The percentage of the context window that is occupied.
+        context: Option<f64>,
         cost: Option<String>,
     },
     Tokens(Option<Tokens>),
@@ -546,6 +592,19 @@ impl Offered {
     fn get(&self) -> Vec<Setting> {
         let offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
         offer.settings.clone().unwrap_or_default()
+    }
+
+    /// Waits for a model setting, which Kiro may tell of only after it has the session.
+    async fn wait_for_models(&self) {
+        let told = async {
+            while !self.get().iter().any(|setting| setting.model) {
+                smol::Timer::after(Duration::from_millis(50)).await;
+            }
+        };
+        let late = async {
+            smol::Timer::after(MODELS_WAIT).await;
+        };
+        smol::future::or(told, late).await;
     }
 
     fn roles(&self) -> Vec<String> {
@@ -1212,6 +1271,8 @@ async fn run(
         let _ = active.set(SessionId::new(id.clone()));
     }
     let offered = Offered::new(events.clone());
+    // Whether the Agent is Kiro, which it says in its answer to `initialize`.
+    let of_kiro = Arc::new(AtomicBool::new(false));
     Client
         .v1()
         .name("ahi")
@@ -1233,6 +1294,9 @@ async fn run(
                 let active = active.clone();
                 let offered = offered.clone();
                 let background = background.clone();
+                let of_kiro = of_kiro.clone();
+                // Kiro tells of these two apart, and an `Event::Usage` takes the place of both.
+                let (mut context, mut cost) = (None, None);
                 async move |notification: SessionNotification, _| {
                     if active
                         .get()
@@ -1242,6 +1306,7 @@ async fn run(
                             SessionUpdate::UsageUpdate(_)
                                 | SessionUpdate::TokenUsage(_)
                                 | SessionUpdate::ConfigOptionUpdate(_)
+                                | SessionUpdate::SessionInfoUpdate(_)
                         )
                     {
                         return Ok(());
@@ -1253,6 +1318,7 @@ async fn run(
                             SessionUpdate::AvailableCommandsUpdate(_)
                                 | SessionUpdate::ConfigOptionUpdate(_)
                                 | SessionUpdate::UsageUpdate(_)
+                                | SessionUpdate::SessionInfoUpdate(_)
                         )
                     {
                         return Ok(());
@@ -1295,8 +1361,24 @@ async fn run(
                                 _ => {}
                             }
                             Some(Event::Usage {
-                                context: (u.size > 0).then_some((u.used, u.size)),
+                                context: (u.size > 0)
+                                    .then(|| 100.0 * u.used as f64 / u.size as f64),
                                 cost: u.cost.map(|c| format!("{} {}", c.amount, c.currency)),
+                            })
+                        }
+                        SessionUpdate::SessionInfoUpdate(update)
+                            if of_kiro.load(Ordering::Relaxed) =>
+                        {
+                            let told = of_kiro_in(update.meta.as_ref());
+                            told.and_then(kiro::told).map(|told| {
+                                match told {
+                                    kiro::Told::Context(percent) => context = Some(percent),
+                                    kiro::Told::Cost(total) => cost = Some(total),
+                                }
+                                Event::Usage {
+                                    context,
+                                    cost: cost.clone(),
+                                }
                             })
                         }
                         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
@@ -1311,6 +1393,9 @@ async fn run(
                             let mut commands: Vec<Command> = update
                                 .available_commands
                                 .into_iter()
+                                .filter(|command| {
+                                    !(of_kiro.load(Ordering::Relaxed) && runs_agent_of_ahi(command))
+                                })
                                 .map(|command| Command {
                                     name: command.name,
                                     description: command.description,
@@ -1400,6 +1485,7 @@ async fn run(
                 )
                 .block_task()
                 .await?;
+            let kiro_here = of_kiro_in(initialized.agent_capabilities.meta.as_ref()).is_some();
             let takes_images = initialized.agent_capabilities.prompt_capabilities.image;
             let _ = events.try_send(Event::TakesImages(takes_images));
             let loads = initialized.agent_capabilities.load_session;
@@ -1412,12 +1498,20 @@ async fn run(
             let system_prompt = (session_capabilities.system_prompt.is_some()
                 && name == Some(CODEX))
             .then(|| SystemPrompt::new(vec![mcp::instructions().into()]));
+            of_kiro.store(kiro_here, Ordering::Relaxed);
+            // The file of the agent that Kiro is to run, which takes the place of the MCP server.
+            let agent_file = match kiro_here.then(kiro::write_agent).transpose() {
+                Ok(file) => file,
+                Err(why) => return Err(unfit(session_loads, why)),
+            };
+            let servers = if kiro_here { Vec::new() } else { servers };
             let meta = claude_code_meta(name, &directory);
             background.lock().codex = name == Some(CODEX);
             // `role` is that of a resumed session. That of a new one is among its `choices`.
-            let (session, wanted, choices, role) = match startup {
+            let (session, options, wanted, choices, role) = match startup {
                 Startup::New(wanted, choices) => {
-                    let request = NewSessionRequest::new(directory)
+                    let meta = if kiro_here { Some(kiro_meta()) } else { meta };
+                    let request = NewSessionRequest::new(directory.clone())
                         .mcp_servers(servers)
                         .system_prompt(system_prompt)
                         .meta(meta);
@@ -1428,7 +1522,8 @@ async fn run(
                         }
                     })
                     .await?;
-                    (result.session_id, wanted, choices, None)
+                    let options = result.config_options.unwrap_or_default();
+                    (result.session_id, options, wanted, choices, None)
                 }
                 Startup::Resume {
                     session: id,
@@ -1441,24 +1536,42 @@ async fn run(
                     replaying.store(!recall, Ordering::Relaxed);
                     recalling.store(recall, Ordering::Relaxed);
                     let id = SessionId::new(id);
-                    let request = LoadSessionRequest::new(id.clone(), directory)
+                    let request = LoadSessionRequest::new(id.clone(), directory.clone())
                         .mcp_servers(servers)
                         .system_prompt(system_prompt)
                         .meta(meta);
-                    let offered = offered.clone();
-                    in_order(&connection, request, move |response| {
+                    let told = offered.clone();
+                    let loaded = in_order(&connection, request, move |response| {
                         if let Some(options) = &response.config_options {
-                            offered.set(options.clone());
+                            told.set(options.clone());
                         }
                     })
                     .await?;
+                    let mut options = loaded.config_options.unwrap_or_default();
                     replaying.store(false, Ordering::Relaxed);
                     if recalling.swap(false, Ordering::Relaxed) {
                         let _ = events.try_send(Event::Loaded);
                     }
-                    (id, wanted, Choices::default(), role)
+                    // A session has the mode that it had last, which may not be that of ahi.
+                    if kiro_here {
+                        let value = SessionConfigOptionValue::value_id(kiro::AGENT);
+                        let request = SetSessionConfigOptionRequest::new(id.clone(), MODE, value);
+                        let told = offered.clone();
+                        let set = in_order(&connection, request, move |response| {
+                            told.set(response.config_options.clone());
+                        })
+                        .await?;
+                        options = set.config_options;
+                    }
+                    (id, options, wanted, Choices::default(), role)
                 }
             };
+            // Before any prompt, and before the model settings, which the mode can change.
+            if let Some(file) = &agent_file
+                && let Some(why) = kiro_refusal(file, &directory, &options)
+            {
+                return Err(unfit(session_loads, why));
+            }
             // With a Role, what the Agent says it holds need not be what runs.
             let has_role = role.is_some() || choices.role.is_some();
             let _ = active.set(session.clone());
@@ -1468,6 +1581,10 @@ async fn run(
                 loads,
                 unread: false,
             }));
+            let picks = choices.model.is_some() || choices.effort.is_some();
+            if kiro_here && (picks || !wanted.is_empty()) {
+                offered.wait_for_models().await;
+            }
             if choices != Choices::default() {
                 let (failures, checked) =
                     apply_choices(&connection, &session, &offered, wanted, &choices).await?;
@@ -1502,6 +1619,9 @@ async fn run(
                     }
                     Ok(())
                 })?;
+            }
+            if kiro_here {
+                ask_account(&connection, events)?;
             }
             let mut skills = Skills {
                 lists,
@@ -1583,9 +1703,26 @@ async fn run(
                     }
                     Err(error) => report(events, agent, describe(&error), need(&error)),
                 }
+                if kiro_here {
+                    ask_account(&connection, events)?;
+                }
             }
         })
         .await
+}
+
+/// Asks Kiro for the usage of the account, which nothing waits for. One that it cannot tell
+/// changes nothing.
+fn ask_account(connection: &ConnectionTo<Peer>, events: &Sender<Event>) -> Result<(), Error> {
+    let request = UntypedMessage::new(kiro::ACCOUNT_USAGE, serde_json::json!({}))?;
+    let (agent, events) = (connection.clone(), events.clone());
+    connection.spawn(async move {
+        let answer = agent.send_request(request).block_task().await;
+        if let Some(meters) = answer.ok().and_then(kiro::account) {
+            let _ = events.try_send(Event::Quota(meters));
+        }
+        Ok(())
+    })
 }
 
 /// The blocks of `prompt`: its text, unless images are all it has, and then those.
@@ -1740,6 +1877,13 @@ fn mcp_servers(id: &str) -> Vec<McpServer> {
             )
         })
         .collect()
+}
+
+/// Why a session of Kiro cannot go on as it is. The Agent is installed, and the next prompt starts
+/// one anew, which is what it would not be after [`Need::Setup`] or with `session_loads` unset.
+fn unfit(session_loads: &mut Option<bool>, why: String) -> Error {
+    *session_loads = Some(true);
+    Error::internal_error().data(why)
 }
 
 fn need(error: &Error) -> Option<Need> {

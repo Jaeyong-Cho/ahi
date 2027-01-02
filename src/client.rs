@@ -154,7 +154,9 @@ pub fn in_process(directory: &Path) -> io::Result<(Client, Snapshot)> {
 pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
     let no_server = || io::Error::other(tr("no Server runs", "실행 중인 Server가 없습니다"));
     // No hello, as it is no window.
-    let client = unix::attach(directory)?.ok_or_else(no_server)?;
+    let client = unix::attach(directory)
+        .map_err(sandboxed)?
+        .ok_or_else(no_server)?;
     client.send(request);
     loop {
         match client.messages.recv_blocking() {
@@ -175,6 +177,25 @@ pub fn ask(directory: &Path, request: Request) -> io::Result<Message> {
             Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
         }
     }
+}
+
+/// The error of a connect as an Agent is told of it. A sandbox refuses the socket as a file without
+/// the permission is, and asking again does not help.
+#[cfg(unix)]
+fn sandboxed(error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return error;
+    }
+    io::Error::other(tr(
+        format!(
+            "The sandbox of this Agent blocks the Server of ahi: {error}. Do not try again. Tell \
+             the user to let this Agent's sandbox use the network, or to turn that sandbox off."
+        ),
+        format!(
+            "이 Agent의 sandbox가 ahi Server를 차단합니다: {error}. 다시 시도하지 말고, \
+             사용자에게 이 Agent의 sandbox에서 네트워크를 허용하거나 그 sandbox를 끄도록 알리세요."
+        ),
+    ))
 }
 
 /// Ends the Server of `directory` and every Agent. Nothing happens when none runs.

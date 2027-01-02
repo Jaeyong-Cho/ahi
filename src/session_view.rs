@@ -1536,9 +1536,7 @@ fn usage(
     in_pane: bool,
     cx: &Context<SessionView>,
 ) -> Popover {
-    let context = c
-        .context
-        .map(|(used, size)| 100.0 * used as f64 / size as f64);
+    let context = c.context;
     let total = count(c.tokens.as_ref().map(|t| t.total));
     // What the Pane's number is of.
     let named = in_pane.then(|| {
