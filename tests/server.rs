@@ -1132,7 +1132,7 @@ fn ahi_start_that_cannot_start_says_why_and_opens_no_session() {
             {"ahi": ["start", "task", "--agent", "Nobody"]},
             {"ahi": ["start", "task", "--directory", "/nowhere"]},
             {"ahi": ["start"]},
-            {"ahi": ["start", "-h"]}
+            {"ahi": ["start", "-x"]}
         ]]}]"#,
     );
     let mut window = home.window();
