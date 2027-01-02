@@ -1,6 +1,8 @@
 //! What one Session holds: the items of its conversation, changed only by the [`Event`]s of its
 //! connection. Independent of GPUI.
 
+use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -211,9 +213,68 @@ pub enum TurnEnd {
     Failed(String),
 }
 
+/// What the transcript of a conversation has of its items. The default is of one that has none.
+#[derive(Clone, Debug, Default)]
+pub struct Saved {
+    /// How many of the items it has, from the first.
+    pub(crate) items: usize,
+    /// Which of those have changed since.
+    pub(crate) changed: BTreeSet<usize>,
+    /// The bytes it had when it was last written whole.
+    pub(crate) whole: u64,
+}
+
+/// The items, which are changed only through it, so that it knows which the Store is behind on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Items {
+    list: Vec<Item>,
+    #[serde(skip)]
+    saved: Saved,
+}
+
+impl Deref for Items {
+    type Target = [Item];
+
+    fn deref(&self) -> &[Item] {
+        &self.list
+    }
+}
+
+impl Items {
+    fn push(&mut self, item: Item) {
+        self.list.push(item);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn get_mut(&mut self, index: usize) -> &mut Item {
+        if index < self.saved.items {
+            self.saved.changed.insert(index);
+        }
+        &mut self.list[index]
+    }
+
+    fn last_mut(&mut self) -> Option<&mut Item> {
+        let last = self.list.len().checked_sub(1)?;
+        Some(self.get_mut(last))
+    }
+
+    /// `change` says of each item whether it changed it.
+    fn update(&mut self, mut change: impl FnMut(&mut Item) -> bool) {
+        for index in 0..self.list.len() {
+            if change(&mut self.list[index]) {
+                self.get_mut(index);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Conversation {
-    items: Vec<Item>,
+    items: Items,
     commands: Vec<Command>,
     pub settings: Vec<crate::connection::Setting>,
     pub setting_error: Option<String>,
@@ -260,12 +321,24 @@ pub struct Conversation {
 impl Conversation {
     /// What a transcript held. Nothing of it grows any further.
     pub fn restored(items: Vec<Item>) -> Self {
-        let mut conversation = Self {
-            items,
-            ..Self::default()
-        };
-        conversation.close();
+        let mut conversation = Self::default();
+        conversation.restore(items);
         conversation
+    }
+
+    /// Takes back the items that a transcript held. Nothing of them grows any further.
+    pub(crate) fn restore(&mut self, items: Vec<Item>) {
+        self.items = Items {
+            list: items,
+            // So the first save writes it whole, without what was damaged.
+            saved: Saved::default(),
+        };
+        self.close();
+    }
+
+    /// Drops the items, which the transcript has.
+    pub(crate) fn release(&mut self) {
+        self.items.clear();
     }
 
     /// Ends the open turn when its Agent is gone and can tell no more.
@@ -276,11 +349,13 @@ impl Conversation {
         self.turn_started = None;
         self.background = false;
         self.applying = 0;
-        for item in &mut self.items {
-            if let Item::Reply { ended, .. } | Item::Thought { ended, .. } = item {
+        self.items.update(|item| match item {
+            Item::Reply { ended, .. } | Item::Thought { ended, .. } if !*ended => {
                 *ended = true;
+                true
             }
-        }
+            _ => false,
+        });
         // The Agent that asked is gone.
         self.cancel_asks();
         self.stop_tool_calls();
@@ -288,6 +363,11 @@ impl Conversation {
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// The items, and what the transcript has of them, for the Store to bring up to date.
+    pub(crate) fn to_save(&mut self) -> (&[Item], &mut Saved) {
+        (&self.items.list, &mut self.items.saved)
     }
 
     /// Changes when items that had an index are gone.
@@ -541,15 +621,17 @@ impl Conversation {
                 }));
             }
             Event::PermissionClosed { id, outcome } => {
-                for item in &mut self.items {
+                self.items.update(|item| {
                     if let Item::Permission(permission) = item
                         && permission.id == id
                         // The Agent of a resumed Session counts from the start again.
                         && permission.outcome.is_none()
                     {
                         permission.outcome = Some(outcome.clone());
+                        return true;
                     }
-                }
+                    false
+                });
             }
             Event::QuestionAsked { id, question } => {
                 self.push(Item::Question {
@@ -559,7 +641,7 @@ impl Conversation {
                 });
             }
             Event::QuestionClosed { id, outcome } => {
-                for item in &mut self.items {
+                self.items.update(|item| {
                     if let Item::Question {
                         id: asked,
                         outcome: open @ None,
@@ -568,8 +650,10 @@ impl Conversation {
                         && *asked == id
                     {
                         *open = Some(outcome.clone());
+                        return true;
                     }
-                }
+                    false
+                });
             }
             Event::TurnEnded => {
                 self.ended(TurnEnd::Completed);
@@ -634,27 +718,32 @@ impl Conversation {
 
     /// Cancels the permission requests and Questions that still wait.
     fn cancel_asks(&mut self) {
-        for item in &mut self.items {
+        self.items.update(|item| {
             match item {
-                Item::Permission(permission) => {
-                    permission.outcome.get_or_insert(Outcome::Cancelled);
-                }
-                Item::Question { outcome, .. } => {
-                    outcome.get_or_insert(QuestionOutcome::Cancelled);
-                }
-                _ => {}
+                Item::Permission(Permission {
+                    outcome: open @ None,
+                    ..
+                }) => *open = Some(Outcome::Cancelled),
+                Item::Question {
+                    outcome: open @ None,
+                    ..
+                } => *open = Some(QuestionOutcome::Cancelled),
+                _ => return false,
             }
-        }
+            true
+        });
     }
 
     fn stop_tool_calls(&mut self) {
-        for item in &mut self.items {
+        self.items.update(|item| {
             if let Item::ToolCall(call) = item
                 && matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress)
             {
                 call.status = ToolStatus::Stopped;
+                return true;
             }
-        }
+            false
+        });
     }
 
     fn push(&mut self, item: Item) {
@@ -664,17 +753,22 @@ impl Conversation {
 
     /// Ends the Reply or the Thought that is still being written, which is the last item.
     fn end_writing(&mut self) {
-        if let Some(Item::Reply { ended, .. } | Item::Thought { ended, .. }) = self.items.last_mut()
+        if let Some(Item::Reply { ended: false, .. } | Item::Thought { ended: false, .. }) =
+            self.items.last()
+            && let Some(Item::Reply { ended, .. } | Item::Thought { ended, .. }) =
+                self.items.last_mut()
         {
             *ended = true;
         }
     }
 
     fn tool_call(&mut self, id: &str) -> Option<&mut ToolCall> {
-        self.items.iter_mut().rev().find_map(|item| match item {
-            Item::ToolCall(call) if call.id == id => Some(call),
+        let known = |item: &Item| matches!(item, Item::ToolCall(call) if call.id == id);
+        let index = self.items.iter().rposition(known)?;
+        match self.items.get_mut(index) {
+            Item::ToolCall(call) => Some(call),
             _ => None,
-        })
+        }
     }
 }
 

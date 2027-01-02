@@ -11,8 +11,9 @@ use ahi::completion::{CLEAR, EXIT, NEW, RESUME};
 use ahi::config;
 use ahi::connection::Setting;
 use ahi::conversation::{
-    Item, QuestionOutcome, Status, ThoughtLevel, ToolCall, elapsed_text, thought_line,
+    Item, QuestionOutcome, Status, ThoughtLevel, ToolCall, ToolContent, elapsed_text, thought_line,
 };
+use ahi::font_size::FontSize;
 use ahi::language::tr;
 use ahi::model_command::{self, ModelCommand};
 use ahi::prompt::{Composed, Picture, Prompt};
@@ -23,7 +24,7 @@ use ahi::shortcuts::{CKeyDown, CLOSE_WITHIN, CtrlCContext, Interrupt, InterruptA
 use ahi::tool_group::{self, Row};
 use ahi::usage::{nearly_full, short_count, time_left};
 use gpui_kit::assets::IconName as Asset;
-use gpui_kit::base::TextSelection;
+use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -31,7 +32,7 @@ use gpui_kit::component::{
     input::IndentInline,
     popover::Popover,
     progress::Progress,
-    text::{MarkdownExtensions, TextView, TextViewStyle},
+    text::{MarkdownExtensions, TextView, TextViewState, TextViewStyle},
     tooltip::Tooltip,
     v_flex,
 };
@@ -49,6 +50,7 @@ use crate::permission_view::PermissionView;
 use crate::question_view::{self, FormEvent, QuestionForm};
 use crate::queue_view;
 use crate::spaces_view::{at_work, confirm_end};
+use crate::theme;
 use crate::tool_call_view::ToolCallView;
 use crate::tool_group_view::ToolGroupView;
 
@@ -70,9 +72,19 @@ const NOTICE: Duration = Duration::from_secs(6);
 const SPIN_STEPS: u8 = 12;
 
 /// How long the spinner stays at each of its angles, until the next frame: a turn takes 0.8 seconds
-/// at 60 Hz. Drawing the window again draws the whole conversation, which an animation would do on
-/// every frame.
+/// at 60 Hz. Each step draws the Session again, which an animation would do on every frame.
 const SPIN_STEP: Duration = Duration::from_millis(60);
+
+/// What the height of a row follows from, besides the width of the conversation and the size of the
+/// text.
+#[derive(Clone, PartialEq)]
+struct Shape {
+    row: Row,
+    /// Of the text of a Reply, and of what a tool call reported.
+    length: usize,
+    /// Whether a Reply has ended, and whether a tool call is open.
+    flag: bool,
+}
 
 /// What floats above the status line.
 enum Panel {
@@ -141,6 +153,14 @@ pub struct SessionView {
     loads: u32,
     /// The rows of the conversation, as last drawn: those that `scroll` counts.
     rows: Vec<Row>,
+    /// The shape that each row had when its height was last measured, by its place in `rows`.
+    /// `None` for one that is always drawn, or whose Markdown was still being parsed.
+    measured: Vec<Option<Shape>>,
+    /// The width and the size of the text that they were measured at.
+    measured_at: (Pixels, FontSize),
+    /// The parsed Markdown of each Reply and the length of its text, by the index of its item. Kept
+    /// here, as the window forgets what it does not draw.
+    replies: HashMap<usize, (Entity<TextViewState>, usize)>,
     /// Set by a tool call, a Thought or a Tool Group that the user opens or closes.
     toggled: bool,
     /// Held by the permission card that the keys answer.
@@ -221,6 +241,9 @@ impl SessionView {
             flipped_thoughts: HashSet::new(),
             loads: 0,
             rows: Vec::new(),
+            measured: Vec::new(),
+            measured_at: (px(0.), FontSize::default()),
+            replies: HashMap::new(),
             toggled: false,
             permission_focus: cx.focus_handle(),
             keyed: None,
@@ -1014,6 +1037,91 @@ impl SessionView {
         .into_any_element()
     }
 
+    /// Gives each Reply the state that holds its Markdown, with its text as of now.
+    fn update_replies(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.registry.read(cx).session(self.id) else {
+            return;
+        };
+        let items = session.conversation.items().iter().enumerate();
+        let changed: Vec<(usize, String)> = items
+            .filter_map(|(index, item)| match item {
+                Item::Reply { text, .. } => {
+                    let held = self.replies.get(&index);
+                    // A Reply only grows.
+                    let same = held.is_some_and(|(_, length)| *length == text.len());
+                    (!same).then(|| (index, text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (index, text) in changed {
+            let length = text.len();
+            match self.replies.get_mut(&index) {
+                Some((state, held)) => {
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    *held = length;
+                }
+                None => {
+                    let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    self.replies.insert(index, (state, length));
+                }
+            }
+        }
+    }
+
+    /// The shape of `row`, if it may be left out while it is out of view. Not one that the window
+    /// keeps something of which would be lost with it: Markdown that is not in `replies`, and the
+    /// focus, which a click gives to the line of a tool call, a Thought or a Tool Group.
+    fn shape(&self, row: &Row, items: &[Item]) -> Option<Shape> {
+        let (mut length, mut flag) = (0, false);
+        match row {
+            Row::Item(index) => match &items[*index] {
+                Item::Reply { text, ended } => (length, flag) = (text.len(), *ended),
+                Item::ToolCall(call) => {
+                    let text = |content: &ToolContent| matches!(content, ToolContent::Text(_));
+                    (length, flag) = (call.content.len(), call.expands_by_default());
+                    if self.chosen.contains_key(&call.id) || flag && call.content.iter().any(text) {
+                        return None;
+                    }
+                }
+                Item::Thought { .. }
+                    if self.level != ThoughtLevel::Full
+                        && !self.flipped_thoughts.contains(index) => {}
+                Item::User(_) | Item::Correction(_) | Item::Error(_) => {}
+                _ => return None,
+            },
+            Row::Group(range) => {
+                let clicked = range.clone().any(|index| match &items[index] {
+                    Item::ToolCall(ToolCall { id, .. }) => {
+                        self.chosen.contains_key(id) || self.chosen_groups.contains_key(id)
+                    }
+                    _ => self.flipped_thoughts.contains(&index),
+                });
+                if clicked {
+                    return None;
+                }
+            }
+        }
+        let row = row.clone();
+        Some(Shape { row, length, flag })
+    }
+
+    /// The top and the bottom of what is to be drawn, in the coordinates of the rows: the view once
+    /// it has scrolled to `row`, or to the end while following, and a window more on both sides.
+    fn drawn_range(&self, row: Option<usize>, window: &Window) -> Range<Pixels> {
+        let view = self.scroll.bounds();
+        let end = -self.scroll.max_offset().y;
+        let offset = match row.and_then(|row| self.scroll.bounds_for_item(row)) {
+            Some(row) => view.top() - row.top(),
+            None if self.following => end,
+            None => self.scroll.offset().y,
+        };
+        let top = view.top() - offset.max(end).min(px(0.));
+        // The height of the window, as that of the view may be about to change.
+        let more = window.viewport_size().height;
+        top - more..top + view.size.height + more
+    }
+
     fn item(&self, index: usize, item: &Item, cx: &Context<Self>) -> AnyElement {
         match item {
             Item::Question {
@@ -1030,7 +1138,8 @@ impl SessionView {
                     "그릴 수 없는 그림을 고쳐 달라고 Agent에게 요청했습니다.",
                 ))
                 .into_any_element(),
-            Item::Reply { text, ended } => TextView::markdown(("reply", index), text.clone())
+            // `update_replies` made its state.
+            Item::Reply { ended, .. } => TextView::new(&self.replies[&index].0)
                 .style(reply_style())
                 .markdown_extensions(self.blocks(index, *ended))
                 .into_any_element(),
@@ -1093,10 +1202,13 @@ impl SessionView {
 }
 
 /// A table with more columns than fit scrolls sideways. Wrapped, its last ones are cut off.
-fn reply_style() -> TextViewStyle {
+pub(crate) fn reply_style() -> TextViewStyle {
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
-    TextViewStyle::default().table(table)
+    // The default, said here so that the columns are measured with it: they count 12px otherwise,
+    // whatever the size of the text, and break their words when it is big.
+    let cell = StyleRefinement::default().px_3();
+    TextViewStyle::default().table(table).table_cell(cell)
 }
 
 /// What a submitted text asks of [`SessionView`].
@@ -1607,6 +1719,17 @@ impl Render for SessionView {
             .unwrap_or_default();
         self.update_forms(&waiting, window, cx);
         self.fetch_images(cx);
+        let loads = self.registry.read(cx).session(self.id);
+        let loads = loads.map_or(self.loads, |session| session.conversation.loads());
+        if std::mem::replace(&mut self.loads, loads) != loads {
+            self.flipped_thoughts.clear();
+            self.anchor = None;
+            self.replies.clear();
+            self.measured.clear();
+        }
+        self.update_replies(cx);
+        // The selection loses the text that is not drawn.
+        let selection = TextSelection::has_selection(window, cx);
         let Some(session) = self.registry.read(cx).session(self.id) else {
             return v_flex();
         };
@@ -1619,12 +1742,6 @@ impl Render for SessionView {
         let level = cx.global::<ChosenThoughtLevel>().0;
         let thought = tool_group::working_thought(session.conversation.items(), working, level)
             .map(|text| thought_line(text, false));
-        if std::mem::replace(&mut self.loads, session.conversation.loads())
-            != session.conversation.loads()
-        {
-            self.flipped_thoughts.clear();
-            self.anchor = None;
-        }
         // Before `rows` are those of the new level. The observer of the level runs too late for
         // this. An item that is still held has not been scrolled away from.
         if std::mem::replace(&mut self.level, level) != level {
@@ -1682,15 +1799,6 @@ impl Render for SessionView {
             session.conversation.commands(),
             &session.conversation.settings,
         );
-        let items = session.conversation.items();
-        let rows: Vec<AnyElement> = self
-            .rows
-            .iter()
-            .map(|row| match row {
-                Row::Item(index) => self.item(*index, &items[*index], cx),
-                Row::Group(range) => self.tool_group(range.clone(), items, cx),
-            })
-            .collect();
         let bars = !self.in_pane && window.viewport_size().width >= BARS_FROM;
         let notice = self.notice.as_ref().map(|(notice, _)| notice.as_str());
         let closing_hint = self.closing_hint.is_some().then(|| {
@@ -1759,7 +1867,9 @@ impl Render for SessionView {
             self.following |= self.scroll.max_offset().y + self.scroll.offset().y <= px(1.);
         }
         // On every frame: Markdown is parsed off this thread, and grows after its event.
+        let mut target = reveal.map(|(row, _)| row);
         if let Some(row) = pinned_row.filter(|_| reveal.is_none()) {
+            target = Some(row);
             self.scroll.scroll_to_top_of_item(row);
         } else if self.following {
             self.anchor = None;
@@ -1768,11 +1878,62 @@ impl Render for SessionView {
             .anchor
             .and_then(|index| tool_group::row_from(&self.rows, index))
         {
+            target = Some(row);
             self.scroll.scroll_to_top_of_item(row);
         }
+        // Rows far out of view are left out, as drawing all of a long conversation takes longer than
+        // a frame. Each keeps its place and its height, which scrolling goes by.
+        let drawn = self.drawn_range(target, window);
+        let mut measured = Vec::with_capacity(self.rows.len());
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.rows.len());
+        if let Some(session) = self.registry.read(cx).session(self.id) {
+            let items = session.conversation.items();
+            for (place, row) in self.rows.iter().enumerate() {
+                let shape = self.shape(row, items);
+                let known = shape.is_some() && self.measured.get(place) == Some(&shape);
+                let bounds = self.scroll.bounds_for_item(place).filter(|bounds| {
+                    known
+                        && !selection
+                        && (bounds.bottom() < drawn.start || bounds.top() > drawn.end)
+                });
+                if let Some(bounds) = bounds {
+                    let reply = match row {
+                        Row::Item(index) => self.replies.get(index),
+                        Row::Group(_) => None,
+                    };
+                    let space = div().flex_none().h(bounds.size.height);
+                    // A click on a Reply gives it the focus, and with it the keys of the Session.
+                    let space = space.when_some(reply, |space, (state, _)| {
+                        space.track_focus(state.read(cx).focus_handle())
+                    });
+                    rows.push(space.into_any_element());
+                    measured.push(shape);
+                    continue;
+                }
+                rows.push(match row {
+                    Row::Item(index) => self.item(*index, &items[*index], cx),
+                    Row::Group(range) => self.tool_group(range.clone(), items, cx),
+                });
+                let parsing = matches!(row, Row::Item(index) if self.replies.get(index)
+                    .is_some_and(|(state, _)| state.read(cx).is_parsing()));
+                measured.push(shape.filter(|_| !parsing));
+            }
+        }
+        self.measured = measured;
+        let view = cx.entity();
         v_flex()
             .flex_1()
             .min_h_0()
+            // Text wraps anew at another width or size, so that every row is to be measured again.
+            .on_prepaint(move |bounds, window, cx| {
+                view.update(cx, |this, cx| {
+                    let at = (bounds.size.width, theme::font_size(cx));
+                    if std::mem::replace(&mut this.measured_at, at) != at {
+                        this.measured.clear();
+                        cx.on_next_frame(window, |_, _, cx| cx.notify());
+                    }
+                })
+            })
             .when(read_only.is_some(), |this| {
                 this.track_focus(&self.read_only_focus)
             })

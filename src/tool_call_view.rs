@@ -129,6 +129,7 @@ pub fn body(id: &SharedString, index: usize, content: ToolContent, cx: &App) -> 
             .py_2()
             .child(
                 TextView::markdown(SharedString::from(format!("{id}-{index}")), text)
+                    .style(crate::session_view::reply_style())
                     .markdown_extensions(MarkdownExtensions::default().raw_html(false)),
             )
             .into_any_element(),

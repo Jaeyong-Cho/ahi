@@ -159,6 +159,11 @@ pub enum Request {
     Showing {
         session: Option<SessionId>,
     },
+    /// Whether the window is dark, for the shells that ask for the colors of their Terminal. The
+    /// window that told last wins.
+    Theme {
+        dark: bool,
+    },
     /// The past conversations of the Agent of the Session in its directory, which `/resume`
     /// offers. Answered with [`Message::Conversations`].
     Conversations {
@@ -308,6 +313,11 @@ pub enum Message {
     Event {
         session: SessionId,
         event: Event,
+    },
+    /// A turn of the Session completed or failed, and no other follows it by itself.
+    TurnOver {
+        session: SessionId,
+        failed: bool,
     },
     /// The Queued Prompts of the Session are now these.
     Queue {

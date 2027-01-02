@@ -1,6 +1,8 @@
 //! What the keys of `ahi::shortcuts` do to the window, and the list or the input that some of them
 //! put over it.
 
+use ahi::config;
+use ahi::font_size::FontSize;
 use ahi::keys::Key;
 use ahi::language::tr;
 use ahi::protocol::{Closing, Request};
@@ -15,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use super::{FIRST_AGENT, SpacesView, TERMINALS, heading};
+use crate::theme;
 
 pub(super) struct Shortcuts {
     prefix: Prefix,
@@ -126,6 +129,14 @@ impl SpacesView {
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // The text is that of the window, Server or not.
+        let size = theme::font_size(cx);
+        match command {
+            Command::BiggerText => return resize_text(size.bigger(), cx),
+            Command::SmallerText => return resize_text(size.smaller(), cx),
+            Command::FirstTextSize => return resize_text(FontSize::default(), cx),
+            _ => {}
+        }
         // With no Server, there is nothing to ask of it.
         if self.requests.is_closed() {
             if command == Command::CloseWindow {
@@ -196,6 +207,8 @@ impl SpacesView {
                     self.select(tab, window, cx);
                 }
             }
+            // Done above.
+            Command::BiggerText | Command::SmallerText | Command::FirstTextSize => {}
         }
     }
 
@@ -392,5 +405,18 @@ impl SpacesView {
                     })),
             )
             .children(panel)
+    }
+}
+
+/// Draws the text at `size`, and remembers the choice.
+fn resize_text(size: FontSize, cx: &mut App) {
+    if size == theme::font_size(cx) {
+        return;
+    }
+    theme::set_font_size(size, cx);
+    if let Some(file) = crate::config_file()
+        && let Err(error) = config::save_font_size(&file, size)
+    {
+        eprintln!("could not save {}: {error}", file.display());
     }
 }

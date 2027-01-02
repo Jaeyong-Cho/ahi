@@ -9,6 +9,7 @@ use serde_json::Value;
 use toml_edit::{DocumentMut, Item};
 
 use crate::conversation::ThoughtLevel;
+use crate::font_size::FontSize;
 use crate::language::{Language, tr};
 use crate::machines::Machine;
 use crate::panes::FIRST_SIDEBAR_WIDTH;
@@ -52,6 +53,28 @@ pub enum AgentIcon {
     Codex,
     #[default]
     Bot,
+}
+
+/// How the window is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// As the system is.
+    System,
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// As `config.toml` writes it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
 }
 
 /// A Markdown text of `config.toml`: one for both languages, or `{ en = "…", ko = "…" }`.
@@ -162,12 +185,14 @@ pub struct Config {
     /// `None` until the user has chosen one: the app then speaks that of the system.
     pub language: Option<Language>,
     pub thoughts: ThoughtLevel,
+    pub theme: ThemeChoice,
     /// The `name` of the machine that the window was last attached to. `None` is this computer.
     pub machine: Option<String>,
     /// Whether the window lists the machines under their heading.
     pub machines_open: bool,
     /// As chosen: the window may show it narrower.
     pub sidebar_width: f32,
+    pub font_size: FontSize,
     /// Those of `[[machine]]`.
     pub machines: Vec<Machine>,
     /// Claude Code, Codex and Kiro when the file lists none. Empty only when it is there and cannot
@@ -189,9 +214,11 @@ impl Config {
         let mut config = Config {
             language: None,
             thoughts: ThoughtLevel::default(),
+            theme: ThemeChoice::default(),
             machine: None,
             machines_open: false,
             sidebar_width: FIRST_SIDEBAR_WIDTH,
+            font_size: FontSize::default(),
             machines: Vec::new(),
             agents: Vec::new(),
             problems: Vec::new(),
@@ -219,6 +246,12 @@ impl Config {
             match ThoughtLevel::deserialize(level) {
                 Ok(level) => config.thoughts = level,
                 Err(error) => config.problems.push(format!("thoughts: {error}")),
+            }
+        }
+        if let Some(theme) = values.get("theme") {
+            match ThemeChoice::deserialize(theme) {
+                Ok(theme) => config.theme = theme,
+                Err(error) => config.problems.push(format!("theme: {error}")),
             }
         }
         if let Some(machine) = values.get("machine").and_then(Value::as_array) {
@@ -251,6 +284,12 @@ impl Config {
             match width.as_f64() {
                 Some(width) => config.sidebar_width = width as f32,
                 None => config.problems.push("sidebar_width: not a number".into()),
+            }
+        }
+        if let Some(size) = values.get("font_size") {
+            match size.as_f64() {
+                Some(size) => config.font_size = FontSize::new(size as f32),
+                None => config.problems.push("font_size: not a number".into()),
             }
         }
         match values.get("agents").map(Vec::<Value>::deserialize) {
@@ -291,6 +330,10 @@ pub fn save_thoughts(file: &Path, level: ThoughtLevel) -> io::Result<()> {
     save(file, "thoughts", Some(level.code().into()))
 }
 
+pub fn save_theme(file: &Path, theme: ThemeChoice) -> io::Result<()> {
+    save(file, "theme", Some(theme.code().into()))
+}
+
 /// Keeps the name of the machine that the window is attached to, `None` for this computer.
 pub fn save_machine(file: &Path, name: Option<&str>) -> io::Result<()> {
     save(file, "attached", name.map(toml_edit::Value::from))
@@ -304,6 +347,11 @@ pub fn save_machines_open(file: &Path, open: bool) -> io::Result<()> {
 /// Keeps the width of the sidebar, in whole pixels.
 pub fn save_sidebar_width(file: &Path, width: f32) -> io::Result<()> {
     save(file, "sidebar_width", Some((width.round() as i64).into()))
+}
+
+/// Keeps how big the text is.
+pub fn save_font_size(file: &Path, size: FontSize) -> io::Result<()> {
+    save(file, "font_size", Some((size.pixels() as i64).into()))
 }
 
 /// Sets `key` in `file`, or removes it, and keeps everything else in it, comments included. A file

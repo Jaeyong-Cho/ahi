@@ -6,6 +6,7 @@ pub mod config;
 pub mod connection;
 pub mod conversation;
 pub mod diff;
+pub mod font_size;
 pub mod guidance;
 pub mod keys;
 mod kiro;

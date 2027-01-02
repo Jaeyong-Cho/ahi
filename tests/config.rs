@@ -3,10 +3,11 @@
 use std::fs;
 
 use ahi::config::{
-    Agent, AgentIcon, Config, Hint, save_language, save_machines_open, save_sidebar_width,
-    save_thoughts,
+    Agent, AgentIcon, Config, Hint, ThemeChoice, save_font_size, save_language, save_machines_open,
+    save_sidebar_width, save_theme, save_thoughts,
 };
 use ahi::conversation::ThoughtLevel;
+use ahi::font_size::FontSize;
 use ahi::language::Language;
 
 #[test]
@@ -126,6 +127,33 @@ fn a_bad_sidebar_width_is_a_problem_and_gives_the_first_one() {
 }
 
 #[test]
+fn the_text_is_as_big_as_was_saved_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).font_size, FontSize::default());
+
+    save_font_size(&file, FontSize::new(20.)).unwrap();
+
+    assert_eq!(Config::load(&file).font_size, FontSize::new(20.));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# mine\nlanguage = \"ko\"\nfont_size = 20\n"
+    );
+    assert_eq!(load("font_size = 99\n").font_size, FontSize::new(28.));
+}
+
+#[test]
+fn a_bad_font_size_is_a_problem_and_gives_the_first_one() {
+    for size in ["\"big\"", "true", "nan", "inf", "-inf"] {
+        let config = load(&format!("font_size = {size}\n"));
+
+        assert_eq!(config.font_size, FontSize::default(), "{size}");
+        assert_eq!(config.problems, ["font_size: not a number"], "{size}");
+    }
+}
+
+#[test]
 fn a_thought_is_one_line_until_another_level_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.toml");
@@ -158,6 +186,42 @@ fn a_bad_level_of_thoughts_is_a_problem_and_shows_one_line() {
             panic!("{value}: {:?}", config.problems);
         };
         assert!(problem.contains("thoughts"), "{problem}");
+    }
+}
+
+#[test]
+fn the_theme_is_light_until_another_one_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    assert_eq!(Config::load(&file).theme, ThemeChoice::Light);
+    fs::write(&file, "# mine\nlanguage = \"ko\"\n").unwrap();
+    assert_eq!(Config::load(&file).theme, ThemeChoice::Light);
+
+    for (theme, written) in [
+        (ThemeChoice::System, "system"),
+        (ThemeChoice::Dark, "dark"),
+        (ThemeChoice::Light, "light"),
+    ] {
+        save_theme(&file, theme).unwrap();
+
+        assert_eq!(Config::load(&file).theme, theme);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("# mine\nlanguage = \"ko\"\ntheme = \"{written}\"\n")
+        );
+    }
+}
+
+#[test]
+fn a_bad_theme_is_a_problem_and_shows_light() {
+    for value in ["\"black\"", "\"Dark\"", "true"] {
+        let config = load(&format!("theme = {value}\n"));
+
+        assert_eq!(config.theme, ThemeChoice::Light, "{value}");
+        let [problem] = &config.problems[..] else {
+            panic!("{value}: {:?}", config.problems);
+        };
+        assert!(problem.contains("theme"), "{problem}");
     }
 }
 

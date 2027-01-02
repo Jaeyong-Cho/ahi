@@ -7,6 +7,7 @@ mod common;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ahi::client::{self, Client, Mismatch};
 use ahi::config::AgentIcon;
-use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus};
+use ahi::conversation::{ChoiceKind, Item, QuestionOutcome, Status, ToolStatus, TurnEnd};
 use ahi::picks::Picks;
 use ahi::prompt::{Composed, Image, ImageKind, Picture, Prompt};
 use ahi::protocol::{
@@ -350,6 +351,34 @@ fn is_running(pid: &str) -> bool {
 }
 
 #[test]
+fn the_commands_of_an_agent_end_though_the_server_was_started_with_signals_blocked() {
+    const RUNS: usize = 20;
+    let home = Home::new(&format!(
+        "[{}]",
+        [r#"{"ahi": ["--version"]}"#; RUNS].join(", ")
+    ));
+    let mut server = home.command(&["server"]);
+    // As the thread of the window that starts it on macOS, whose mask it inherits.
+    // SAFETY: only calls what may be called between fork and exec.
+    unsafe {
+        server.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut window = Window::of(client::connect(&home.directory(), &mut server).unwrap());
+    let id = window.open_session(&home);
+
+    window.prompt(id, "go");
+
+    window.until(id, done);
+    let version = format!("ahi-cli {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(window.reply_of(id), version.repeat(RUNS));
+}
+
+#[test]
 fn a_session_goes_on_while_its_window_is_closed() {
     let home = Home::new(r#"[{"reply": "Hel"}, {"wait": 1000}, {"reply": "lo"}]"#);
     let mut window = home.window();
@@ -443,6 +472,31 @@ fn ahi_wait_without_ids_tells_of_a_closed_child_once() {
     let printed = last_printed(window.reply_of(parent));
     assert_eq!(printed["reason"], "timeout", "{printed}");
     assert_eq!(told(&window, parent).len(), 1, "{printed}");
+}
+
+#[test]
+fn ahi_wait_gives_the_reply_of_a_child_that_closed_before_a_restart() {
+    let home = Home::new(
+        r#"[{"load_session": []},
+            {"when": ["go", [{"ahi": ["start", "task"]}]]},
+            {"when": ["task", [{"reply": "quick"}]]},
+            {"when": ["all", [{"ahi": ["wait"]}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let parent = window.open_session(&home);
+    window.prompt(parent, "go");
+    let child = window.child();
+    window.until_closed(child);
+    window.until(parent, done);
+    home.stop();
+    let mut window = home.window();
+    let parent = window.registry.latest().unwrap();
+
+    turn_of(&mut window, parent, "all");
+
+    let printed = last_printed(window.reply_of(parent));
+    assert_eq!(printed["sessions"][0]["reply"], "quick", "{printed}");
 }
 
 #[test]
@@ -656,6 +710,117 @@ fn the_server_notifies_of_a_session_that_needs_the_user_only_while_no_window_is_
             .iter()
             .any(|argument| argument.contains("watched"))
     );
+}
+
+impl Window {
+    /// The next turn that the Server tells is over: of which Session, and whether it failed.
+    fn turn_over(&mut self) -> (SessionId, bool) {
+        loop {
+            if let Change::TurnOver { session, failed } = self.next() {
+                return (session, failed);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_server_notifies_of_a_turn_that_is_over_only_while_no_window_is_attached() {
+    let home = Home::new(
+        r#"[
+            {"when": ["watched broken", [{"fail": "boom"}]]},
+            {"when": ["fine", [{"await_file": "fine"}, {"wait": 500}]]},
+            {"when": ["broken", [{"await_file": "broken"}, {"fail": "boom"}]]}
+        ]"#,
+    );
+    let config = home.directory().join("config.toml");
+    let agents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("language = \"ko\"\n{agents}")).unwrap();
+
+    // The window tells of these itself.
+    let mut window = home.window();
+    for (text, failed) in [("watched", false), ("watched broken", true)] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        assert_eq!(window.turn_over(), (session, failed));
+    }
+
+    for text in ["fine", "broken"] {
+        let session = window.open_session(&home);
+        window.prompt(session, text);
+        window.until(session, |s| s.conversation.items().len() == 1);
+    }
+    window.client.close();
+
+    std::fs::write(home.0.path().join("fine"), "").unwrap();
+    let arguments = home.notified("완료: fine");
+    // The Space is at home.
+    assert!(arguments.ends_with(&["~".into(), "완료: fine".into()]));
+
+    std::fs::write(&config, format!("language = \"en\"\n{agents}")).unwrap();
+    std::fs::write(home.0.path().join("broken"), "").unwrap();
+    let arguments = home.notified("Failed: broken");
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument.contains("watched"))
+    );
+}
+
+#[test]
+fn a_turn_with_queued_prompts_after_it_is_not_told_of_as_over() {
+    let home = Home::new(r#"[{"await_file": "shown"}, "prompt"]"#);
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    window.prompt(id, "one");
+    window.prompt(id, "two");
+    window.until(id, |s| queued(s).eq(["two"]));
+
+    std::fs::write(home.0.path().join("shown"), "").unwrap();
+
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("two", true)));
+    // Told once: the next is that of a later turn.
+    window.prompt(id, "three");
+    assert_eq!(window.turn_over(), (id, false));
+    assert_eq!(window.items(id).last(), Some(&reply("three", true)));
+}
+
+#[test]
+fn a_cancelled_turn_a_child_and_a_loaded_history_are_not_told_of_as_over() {
+    let home = Home::new(
+        r#"[
+            {"load_session": [{"said": "Fix it"}, {"reply": "Fixed."}]},
+            {"when": ["stop", [{"wait": 60000}]]},
+            {"when": ["quit", ["cancelled"]]},
+            {"when": ["go", [{"ahi": ["start", "child"]}, {"ahi": ["wait"]}]]},
+            {"when": ["fine", [{"reply": "ok"}]]}
+        ]"#,
+    );
+    let mut window = home.window();
+    let id = window.open_session(&home);
+    let ok = reply("ok", true);
+
+    // By the user, then by the Agent itself.
+    for text in ["stop", "quit"] {
+        window.prompt(id, text);
+        if text == "stop" {
+            window.client.send(Request::Cancel { session: id });
+        }
+        window.until(id, |s| s.conversation.turn_end == Some(TurnEnd::Cancelled));
+        window.prompt(id, "fine");
+        assert_eq!(window.turn_over(), (id, false));
+        assert_eq!(window.items(id).last(), Some(&ok), "after {text}");
+    }
+
+    // The turn of the Child is over before that of its Parent.
+    window.prompt(id, "go");
+    assert_eq!(window.turn_over(), (id, false));
+
+    let resumed = resume_in_place(&mut window, id, "outside-1");
+    window.until(resumed, |s| s.conversation.status() == Status::Idle);
+    window.prompt(resumed, "fine");
+    assert_eq!(window.turn_over(), (resumed, false));
+    assert_eq!(window.items(resumed).last(), Some(&ok));
 }
 
 #[test]
@@ -4128,6 +4293,23 @@ fn a_terminal_runs_a_shell_in_its_space_and_shows_its_colors() {
 }
 
 #[test]
+fn a_shell_that_asks_for_the_background_is_told_that_of_the_theme() {
+    let home = Home::new("[]");
+    let mut window = home.window();
+    let id = window.open_terminal(&home);
+    // The answer is 24 bytes, which come as what is typed does.
+    let ask = "stty raw -echo; printf '\\033]11;?\\007'; \
+               a=$(dd bs=1 count=24 2>/dev/null | tr -d '\\007'); stty sane; echo \"bg=${a#*:}\"\r";
+
+    window.type_in(id, ask);
+    window.until_line(id, "bg=ffff/ffff/ffff");
+
+    window.client.send(Request::Theme { dark: true });
+    window.type_in(id, ask);
+    window.until_line(id, "bg=2626/2626/2424");
+}
+
+#[test]
 fn a_terminal_takes_the_size_of_the_window_that_typed_last() {
     let home = Home::new("[]");
     let mut window = home.window();
@@ -4528,6 +4710,42 @@ fn an_agent_that_cannot_list_gives_only_what_ahi_stored() {
 
     let listed: Vec<_> = listed.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(listed, [acp.as_str()]);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_read_is_told_of_and_the_session_stays_open() {
+    let home = Home::new(SESSIONS);
+    let mut window = home.window();
+    let closed = window.open_session(&home);
+    turn_of(&mut window, closed, "session");
+    let past = window.session(closed).conversation.latest_reply().unwrap();
+    window.close(closed);
+    home.stop();
+    let sessions = home.directory().join("sessions");
+    let session = std::fs::read_dir(sessions).unwrap().next().unwrap();
+    // A directory in its place fails to read.
+    let transcript = session.unwrap().path().join("transcript.jsonl");
+    std::fs::remove_file(&transcript).unwrap();
+    std::fs::create_dir(&transcript).unwrap();
+    let mut window = home.window();
+    let current = window.open_session(&home);
+
+    window.client.send(Request::Resume {
+        session: current,
+        conversation: past,
+    });
+
+    let problem = loop {
+        if let Change::Problem(problem) = window.next() {
+            break problem;
+        }
+    };
+    assert!(problem.contains("transcript.jsonl"), "{problem}");
+    window.settled(&home);
+    assert_eq!(
+        window.sessions().map(|s| s.id).collect::<Vec<_>>(),
+        [current]
+    );
 }
 
 /// Chooses `conversation` in place of the Session, and returns what the window is then to show.
@@ -7750,4 +7968,30 @@ fn an_agent_command_that_may_not_connect_says_that_a_sandbox_blocks_the_server()
     }
     // So that dropping `home` does not wait on it.
     std::fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn a_server_that_starts_removes_the_records_of_long_closed_sessions() {
+    let home = Home::new("[]");
+    let [old, recent] = [("old", 8), ("recent", 6)].map(|(key, days)| {
+        let session = home.directory().join("sessions").join(key);
+        std::fs::create_dir_all(&session).unwrap();
+        let record = serde_json::json!({
+            "space": 1, "directory": home.0.path(), "agent": "Fake", "acp": null,
+            "title": "hi", "status": "Done", "open": false, "created": 1, "changed": 1
+        });
+        let file = session.join("session.json");
+        std::fs::write(&file, record.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        let age = Duration::from_secs(days * 24 * 60 * 60);
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        session
+    });
+
+    // It has loaded and removed before it answers a window.
+    let _window = home.window();
+
+    assert!(!old.exists());
+    assert!(recent.is_dir());
 }
