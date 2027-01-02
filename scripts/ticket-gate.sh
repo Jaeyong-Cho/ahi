@@ -13,16 +13,26 @@ primary() { # primary: whether this is the main checkout, not a linked worktree
 }
 
 # Nothing builds in the main checkout, so its compiled dependencies, which new worktrees copy,
-# only stay current if merged worktrees hand theirs over. A unit that main has stays: the
-# worktree's may be older.
-keep_units() { # keep_units <worktree>: move the compiled dependencies that main lacks into it
-  local unit to
-  for unit in "$1"/target/release/build/*/*; do
-    [[ -d $unit && $unit != "$1"/target/release/build/ahi/* ]] || continue
-    to=$PWD/${unit#"$1"/}
-    [[ -e $to ]] && continue
-    mkdir -p "${to%/*}" && mv "$unit" "$to" || :
-  done
+# only stay current if merged worktrees hand theirs over. All of them or none: some crates compile
+# differently each time, so a unit works only with those that it was compiled against. And only
+# from a worktree that began as a copy of what main has now, by the id that .githooks/post-checkout
+# copies along, so that nothing main has is lost.
+keep_units() { # keep_units <worktree>: replace main's compiled dependencies by its, if it has more
+  local from=$1/target/release/build to=$PWD/target/release/build
+  [[ -d $from ]] || return 0
+  rm -rf "$from/ahi"
+  if [[ -d $to ]]; then
+    cmp -s "$from.id" "$to.id" || return 0
+    [[ -n $(comm -23 <(units "$from") <(units "$to")) ]] || return 0
+  fi
+  mkdir -p "${to%/*}"
+  rm -rf "$to"
+  mv "$from" "$to"
+  uuidgen >"$to.id"
+}
+
+units() { # units <directory>: the units of the dependencies in it
+  (cd "$1" && find . -mindepth 2 -maxdepth 2 -type d ! -path './ahi/*' | sort)
 }
 
 WORKTREE='Work in a worktree of its own, so that tasks run in parallel without touching each other:
