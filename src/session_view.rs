@@ -30,6 +30,7 @@ use gpui_kit::component::{
     popover::Popover,
     progress::Progress,
     text::{MarkdownExtensions, TextView, TextViewStyle},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1119,36 +1120,69 @@ fn status_line(
                     cx,
                 )),
         );
+    let danger = cx.theme().danger;
     if c.applying() && c.turn_open() {
-        line = line.child(tr(
+        let text = tr(
             "Model settings apply from the next prompt.",
             "모델 설정은 다음 프롬프트부터 적용됩니다.",
-        ));
+        );
+        line = line.child(one_row("applies-next", text.into(), in_pane));
     }
     if let Some(error) = &c.setting_error {
-        line = line.child(error.clone());
+        let text = one_row("setting-error", error.clone(), in_pane);
+        // Where it is cut off, its colour still says that something failed.
+        line = line.child(
+            div()
+                .when(in_pane, |this| this.text_color(danger))
+                .child(text),
+        );
     }
     // A failed save is among the setting errors already.
     if let Some(notice) = notice
         && !c.setting_error.as_ref().is_some_and(|e| e.contains(notice))
     {
-        line = line.child(notice.to_owned());
+        line = line.child(one_row("notice", notice.to_owned(), in_pane));
     }
     if !c.default_failures.is_empty() {
-        line = line
-            .child(tr(
-                "Some Agent Model Defaults or Session settings could not be applied.",
-                "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
-            ))
-            .child(
+        let heading = tr(
+            "Some Agent Model Defaults or Session settings could not be applied.",
+            "일부 Agent Model Defaults 또는 Session 설정을 적용하지 못했습니다.",
+        );
+        line = if in_pane {
+            // One row for all of them: a low Pane has no room for a list.
+            let all = format!("{heading}\n{}", c.default_failures.join("\n"));
+            let text = one_row("default-failures", all, in_pane);
+            line.child(div().text_color(danger).child(text))
+        } else {
+            line.child(heading).child(
                 v_flex()
                     .id("agent-default-failures")
                     .max_h(px(72.))
                     .overflow_y_scroll()
                     .children(c.default_failures.iter().cloned()),
-            );
+            )
+        };
     }
     line
+}
+
+/// A text beside the prompt. In a Pane it is one row, cut off where that is too narrow, with all of
+/// it in its tooltip.
+pub fn one_row(id: &'static str, text: String, in_pane: bool) -> AnyElement {
+    if !in_pane {
+        return text.into_any_element();
+    }
+    let row = text.replace('\n', " ");
+    div()
+        .id(id)
+        .truncate()
+        .tooltip(move |window, cx| {
+            let text = text.clone();
+            // Else a long one would be wider than the window.
+            Tooltip::new(text).max_w(px(400.)).build(window, cx)
+        })
+        .child(row)
+        .into_any_element()
 }
 
 /// The level of the Thoughts in the status line, and the popover above it that chooses it.
@@ -1581,16 +1615,17 @@ impl Render for SessionView {
                 None => this.child(self.composer.clone()).child(line),
             })
             .when(self.closing_hint.is_some(), |this| {
+                let text = tr(
+                    "Press Ctrl+C again to close this Session",
+                    "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
+                );
                 this.child(
                     div()
                         .px_4()
                         .pb_2()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr(
-                            "Press Ctrl+C again to close this Session",
-                            "Ctrl+C를 한 번 더 누르면 이 Session이 닫힙니다",
-                        )),
+                        .child(one_row("closing-hint", text.into(), self.in_pane)),
                 )
             })
     }
