@@ -1,7 +1,6 @@
 //! `claude` and `codex` as a Terminal of ahi has them: a program of each name, ahead of that of the
-//! user on `PATH`, that has the Server open a Session in place of the Terminal. On Unix each is a
-//! script that runs `ahi-cli shim <name>`, on Windows `ahi-cli` itself under that name.
-//! Independent of GPUI.
+//! user on `PATH`, that has the Server open a Session in place of the Terminal. Independent of
+//! GPUI.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _};
@@ -380,6 +379,8 @@ case $PATH in "$AHI_SHIM":*) ;; *) PATH=$AHI_SHIM:$PATH; export PATH ;; esac
 "#;
 }
 
+/// A command here is `ahi-cli` itself under its name, where on Unix it is a script that runs
+/// `ahi-cli shim <name>`.
 #[cfg(windows)]
 mod windows {
     use std::ffi::{OsStr, OsString};
