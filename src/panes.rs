@@ -1,4 +1,5 @@
-//! What the main column of a window shows, and which part of it has the focus.
+//! What the main column of a window shows and which part of it has the focus, and how wide the
+//! sidebar beside it is.
 
 use crate::registry::{Registry, SessionId, Tab};
 
@@ -9,6 +10,15 @@ pub const FIRST_SHARE: f32 = 1. / 3.;
 /// Neither side gets under a quarter: a fifth of the smallest window cut off the status line.
 pub fn share_at(from_right: f32, width: f32) -> f32 {
     (from_right / width).clamp(0.25, 0.75)
+}
+
+/// The width of the sidebar, until the border beside it is dragged.
+pub const FIRST_SIDEBAR_WIDTH: f32 = 240.;
+
+/// The width of a sidebar `wanted` that wide in a window `window` wide: never more than half of
+/// it, unless that is under the least a sidebar gets.
+pub fn sidebar_at(wanted: f32, window: f32) -> f32 {
+    wanted.clamp(180., (window / 2.).clamp(180., 480.))
 }
 
 /// A Terminal or a Session on the left, and a Pane for each open Child of that Session.
