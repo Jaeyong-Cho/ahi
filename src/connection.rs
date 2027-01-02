@@ -163,12 +163,16 @@ fn kiro_refusal(file: &Path, directory: &Path, options: &[SessionConfigOption]) 
         _ => (String::new(), Vec::new()),
     };
     let agent = offered.iter().find(|v| &*v.value.0 == kiro::AGENT);
-    let origin = agent.map(|agent| {
+    let offer = agent.map(|agent| {
         let meta = agent.meta.as_ref();
-        meta.and_then(|meta| meta.get("kiro")?["resource"]["source"]["origin"].as_str())
-            .unwrap_or_default()
+        let origin =
+            meta.and_then(|meta| meta.get("kiro")?["resource"]["source"]["origin"].as_str());
+        kiro::Offer {
+            origin: origin.unwrap_or_default(),
+            description: agent.description.as_deref().unwrap_or_default(),
+        }
     });
-    kiro::refusal(file, directory, &current, origin)
+    kiro::refusal(file, directory, &current, offer)
 }
 
 /// Whether `command` runs the agent of ahi, which the session runs already.

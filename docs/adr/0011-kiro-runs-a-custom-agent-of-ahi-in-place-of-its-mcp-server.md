@@ -14,6 +14,7 @@ Kiro is known by `agentCapabilities._meta.kiro` in its answer to `initialize`, n
 
 - ahi writes a file in the home directory of the user. It carries a line that says so. A file of that name without the line is the user's, is never changed, and keeps the session from starting.
 - Kiro accepts a mode that it does not have and says nothing. So ahi sends no prompt unless Kiro offers `ahi` from the user's folder and has it current. An agent `ahi` of a workspace takes the place of ahi's, and is refused too.
+- Kiro names an agent by its `name:` line, not its file name, and of two such files in the user's folder the later one wins. The option it offers has no path, so ahi knows its own by the `description` it wrote, and refuses another. A copy of ahi's own file under another name has that description and passes.
 - The agent lists its tools: read, write, shell, web and MCP. `*` without `invoke_sub_agent` leaves other tools that start subagents, which the user would not see. Tools of Kiro that are not listed are not there.
 - Kiro takes the prompt of a custom agent as its whole system prompt. Steering files and `AGENTS.md` it still reads by itself.
 - The shell of Kiro stops waiting for a command after 120 seconds unless it is given a timeout, so the instructions have Kiro give `ahi-cli ask` and `ahi-cli wait` a long one.

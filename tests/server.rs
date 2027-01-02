@@ -7313,14 +7313,15 @@ fn kiro_without_the_agent_of_ahi_gets_no_prompt_and_says_why() {
         (
             "",
             true,
-            "This workspace has an agent of its own named `ahi`",
+            "change its `name:` line, or move the file out of `agents`",
         ),
     ] {
         let (home, _) = kiro_home(&format!(r#"{scenario}, "session""#));
         if workspace {
             let own = home.0.path().join(".kiro-of-workspace");
             std::fs::create_dir_all(own.join(".kiro/agents")).unwrap();
-            std::fs::write(own.join(".kiro/agents/ahi.md"), "theirs").unwrap();
+            let theirs = "---\nname: ahi\n---\n";
+            std::fs::write(own.join(".kiro/agents/theirs.md"), theirs).unwrap();
         }
         let mut window = home.window();
         let directory = match workspace {
@@ -7349,6 +7350,38 @@ fn kiro_without_the_agent_of_ahi_gets_no_prompt_and_says_why() {
                 .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
             "{items:?}"
         );
+    }
+}
+
+#[test]
+fn another_agent_of_the_user_named_ahi_gets_no_prompt_until_it_is_named_otherwise() {
+    // Kiro runs the later of two files that say `name: ahi`, whatever the files are called.
+    for other in ["mine.md", "zz-mine.md"] {
+        let (home, file) = kiro_home(r#", "session""#);
+        let theirs = file.with_file_name(other);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "---\nname: ahi\ndescription: my own\n---\n").unwrap();
+        let mut window = home.window();
+        let id = window.open_session(&home);
+
+        let items = unstarted(&mut window, id, "one");
+
+        let why = error_of(&items);
+        assert!(
+            why.contains("change its `name:` line, or move the file out of `agents`"),
+            "{why}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { .. } | Item::Guidance(_))),
+            "{items:?}"
+        );
+
+        std::fs::write(&theirs, "---\nname: mine\ndescription: my own\n---\n").unwrap();
+        let items = turn(&mut window, id, "two");
+
+        assert!(replied(&items).starts_with("session-"), "{items:?}");
     }
 }
 

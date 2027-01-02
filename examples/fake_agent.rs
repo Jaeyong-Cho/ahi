@@ -125,22 +125,25 @@ enum Step {
 
 /// The `mode` setting of Kiro, with `wanted` current if it has that agent.
 fn modes(directory: &std::path::Path, wanted: Option<&str>) -> SessionConfigOption {
-    let agent = |value: &str, origin: &str| {
+    let agent = |value: &str, origin: &str, description: Option<String>| {
         let resource = serde_json::json!({"source": {"origin": origin}});
-        SessionConfigSelectOption::new(value.to_owned(), value.to_owned()).meta(Meta::from_iter([
-            ("kiro".into(), serde_json::json!({"resource": resource})),
-        ]))
+        SessionConfigSelectOption::new(value.to_owned(), value.to_owned())
+            .description(description)
+            .meta(Meta::from_iter([(
+                "kiro".into(),
+                serde_json::json!({"resource": resource}),
+            )]))
     };
     let home = std::env::var_os("KIRO_HOME").map(PathBuf::from);
     let home = home.unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".kiro")
     });
-    let mut agents = vec![agent("vibe", "bundled")];
+    let mut agents = vec![agent("vibe", "bundled", None)];
     // One of the workspace takes the place of one of the same name.
-    if directory.join(".kiro/agents/ahi.md").is_file() {
-        agents.push(agent("ahi", "workspace"));
-    } else if home.join("agents/ahi.md").is_file() {
-        agents.push(agent("ahi", "user"));
+    if let Some(description) = described(&directory.join(".kiro/agents")) {
+        agents.push(agent("ahi", "workspace", Some(description)));
+    } else if let Some(description) = described(&home.join("agents")) {
+        agents.push(agent("ahi", "user", Some(description)));
     }
     let current = wanted
         .filter(|wanted| agents.iter().any(|a| &*a.value.0 == *wanted))
@@ -151,6 +154,23 @@ fn modes(directory: &std::path::Path, wanted: Option<&str>) -> SessionConfigOpti
         SessionConfigKind::Select(SessionConfigSelect::new(current.to_owned(), agents)),
     )
     .category(SessionConfigOptionCategory::Mode)
+}
+
+/// The description of the agent `ahi` of `folder`. Kiro names an agent by its `name:` line, and of
+/// two of a name the later file wins.
+fn described(folder: &std::path::Path) -> Option<String> {
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|file| file.extension().is_some_and(|e| e == "md"))
+        .collect();
+    files.sort();
+    files.iter().rev().find_map(|file| {
+        let text = std::fs::read_to_string(file).ok()?;
+        let line = |key| text.lines().find_map(|l| l.strip_prefix(key));
+        (line("name: ") == Some("ahi"))
+            .then(|| line("description: ").unwrap_or_default().to_owned())
+    })
 }
 
 /// The settings of Kiro: its model, its effort and `mode`.

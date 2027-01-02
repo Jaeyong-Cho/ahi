@@ -108,16 +108,13 @@ explain with diagrams, charts and tables. It adds nothing to the files of your p
 
 Kiro gets no MCP server, as a company can turn MCP off in it. ahi instead writes the custom agent
 `ahi` to `~/.kiro/agents/ahi.md`, with the same instructions, and runs each Kiro conversation with it,
-also one that you began outside ahi. It does not change a file of that name that it did not write:
-the conversation then does not start, and says why, as it does when a workspace has an agent `ahi` of
-its own. `/ahi` is not among the commands, and `--role` does not apply to Kiro.
+also one that you began outside ahi. Kiro names an agent by the `name:` line in its file, not by the
+file name. ahi does not change an `ahi.md` that it did not write, and a conversation does not start,
+and says why, when there is such a file or another agent of yours or of the workspace is also named
+`ahi`. `/ahi` is not among the commands, and `--role` does not apply to Kiro.
 
 An Agent that ahi runs can also use these commands in its shell. They are not available on Windows,
 so an Agent there cannot ask you Questions with `ahi-cli ask`.
-
-A sandbox of Kiro that does not let commands use the network also keeps them from the Server of ahi.
-`ahi-cli` then says so at once. The conversation and what it draws go on. Let the sandbox use the
-network, or turn it off, to have Questions and Child Sessions.
 
 - `ahi-cli ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
 - `ahi-cli start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role
@@ -125,6 +122,10 @@ network, or turn it off, to have Questions and Child Sessions.
 - `ahi-cli send`: says something to another Session.
 - `ahi-cli wait`: waits for the Sessions it started, and says whether each one's turn failed or was
   cancelled.
+
+A sandbox of Kiro that does not let commands use the network also keeps them from the Server of ahi.
+`ahi-cli` then says so at once. The conversation and what it draws go on. Let the sandbox use the
+network, or turn it off, to have Questions and Child Sessions.
 
 A Session that an Agent started closes by itself once its turn is over, also when it failed or was
 cancelled, and `/resume` opens its conversation again. It stays open while a message waits for it,
