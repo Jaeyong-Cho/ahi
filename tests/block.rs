@@ -806,6 +806,21 @@ fn a_focused_state_with_a_name_of_its_own_is_one_state_under_that_name() {
 }
 
 #[test]
+fn two_transitions_of_a_state_to_itself_show_both_labels() {
+    for source in [
+        "stateDiagram-v2\n  A --> A : one\n  A --> A : two\n  A --> b",
+        "stateDiagram-v2\n  direction LR\n  A --> A : one\n  A --> A : two\n  A --> b",
+        "stateDiagram-v2\n  A --> A : one\n  b --> b : three\n  A --> A : two\n  A --> b",
+    ] {
+        let scene = scene(source);
+        for label in ["one", "two"] {
+            assert!(texts(&scene).contains(&label), "{label}: {source}");
+        }
+        assert_ne!(text_at(&scene, "one"), text_at(&scene, "two"), "{source}");
+    }
+}
+
+#[test]
 fn a_shape_without_an_outline_does_not_fail_its_flowchart() {
     let scene = scene(
         "flowchart TD\n  A@{ shape: brace, label: \"why\" } --> B@{ shape: text, label: \"note\" }\n  \

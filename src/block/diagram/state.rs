@@ -97,7 +97,38 @@ pub(super) fn prepared(source: &str) -> String {
         kept.push_str(&rest[..end]);
         rest = &rest[end..];
     }
-    kept + &classes
+    with_loops_joined(kept + &classes)
+}
+
+/// The layout keeps the label of only one transition of a state to itself, so the last of them
+/// gets the labels of all.
+fn with_loops_joined(source: String) -> String {
+    let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+    let mut loops: HashMap<String, (usize, String)> = HashMap::new();
+    for index in 0..lines.len() {
+        let Some((from, after)) = lines[index].split_once("-->") else {
+            continue;
+        };
+        // The colon ahead of the label, which is none of a `:::`.
+        let Some(colon) = after.replace(":::", "   ").find(':') else {
+            continue;
+        };
+        let (to, label) = (&after[..colon], after[colon + 1..].trim());
+        let state = |end: &str| end.split(":::").next().unwrap_or(end).trim().to_string();
+        let name = state(from);
+        if name != state(to) || label.is_empty() {
+            continue;
+        }
+        let transition = format!("{from}-->{to}");
+        let mut joined = label.to_string();
+        if let Some((earlier, labels)) = loops.remove(&name) {
+            lines[earlier].clear();
+            joined = format!("{labels}<br/>{joined}");
+        }
+        lines[index] = format!("{transition}: {joined}");
+        loops.insert(name, (index, joined));
+    }
+    lines.join("\n")
 }
 
 /// What follows the closing brace, if only comments and a direction come before it.
