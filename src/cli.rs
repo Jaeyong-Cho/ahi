@@ -1,34 +1,211 @@
-//! The commands that an Agent runs in its shell, which say to the Server what they are asked and
-//! print what it answers as JSON. Independent of GPUI.
+//! The commands of `ahi`, in one table: what runs each, its usage and what the help says of it.
+//! `ask`, `start`, `send` and `wait` are what an Agent runs in its shell: each says to the Server
+//! what it is asked and prints what it answers as JSON. Independent of GPUI.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::language::tr;
-use crate::mcp;
 use crate::protocol::{Choices, Message, Request};
+use crate::{config, mcp};
 
-/// `ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] [--model <value>]
-/// [--effort <value>] [--role <name>]`.
-pub fn start(args: impl Iterator<Item = OsString>) -> ExitCode {
-    print(started(args))
+/// The arguments that follow the name of a command.
+pub type Args = std::vec::IntoIter<OsString>;
+
+pub struct Command {
+    name: &'static str,
+    usage: &'static str,
+    /// `None` for one that the user does not type, which no list names.
+    about: Option<fn() -> &'static str>,
+    run: fn(&Command, Args) -> ExitCode,
 }
 
-/// `ahi send <session> <text>`.
-pub fn send(args: impl Iterator<Item = OsString>) -> ExitCode {
-    print(sent(args))
+const COMMANDS: &[Command] = &[
+    Command {
+        name: "ask",
+        usage: "ahi ask < question.json",
+        about: Some(|| {
+            tr(
+                "Ask the user a Question and print the answers",
+                "사용자에게 Question을 하고 답을 출력합니다",
+            )
+        }),
+        run: |command, args| print(asked(command, args)),
+    },
+    Command {
+        name: "start",
+        usage: "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
+                [--model <value>] [--effort <value>] [--role <name>]",
+        about: Some(|| {
+            tr(
+                "Start a Child Session with a task",
+                "작업을 맡긴 Child Session을 시작합니다",
+            )
+        }),
+        run: |command, args| print(started(command, args)),
+    },
+    Command {
+        name: "send",
+        usage: "ahi send <session> <text>",
+        about: Some(|| tr("Send text to a Session", "Session에 글을 보냅니다")),
+        run: |command, args| print(sent(command, args)),
+    },
+    Command {
+        name: "wait",
+        usage: "ahi wait [<session>...] [--any|--all] [--timeout <seconds>]",
+        about: Some(|| tr("Wait for Sessions", "Session을 기다립니다")),
+        run: |command, args| print(waited(command, args)),
+    },
+    Command {
+        name: mcp::COMMAND,
+        usage: "ahi mcp",
+        about: Some(|| {
+            tr(
+                "Run the MCP server of an Agent",
+                "Agent의 MCP server를 실행합니다",
+            )
+        }),
+        run: serve_mcp,
+    },
+    Command {
+        name: "server",
+        usage: "ahi server [stop]",
+        about: Some(|| tr("Run or stop the Server", "Server를 실행하거나 끝냅니다")),
+        run: server,
+    },
+    Command {
+        name: "connect",
+        usage: "ahi connect",
+        about: Some(|| {
+            tr(
+                "Pipe to the Server, as a window on another machine does over SSH",
+                "다른 Machine의 창이 SSH로 쓰는 Server 연결을 엽니다",
+            )
+        }),
+        run: connect,
+    },
+    #[cfg(unix)]
+    Command {
+        name: "shim",
+        usage: "ahi shim <program> [<argument>...]",
+        about: None,
+        run: |_, args| crate::shim::run(args),
+    },
+];
+
+/// The command of this name.
+pub fn command(name: &OsStr) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| name == command.name)
 }
 
-/// `ahi wait [<session>...] [--any|--all] [--timeout <seconds>]`.
-pub fn wait(args: impl Iterator<Item = OsString>) -> ExitCode {
-    print(waited(args))
+/// A line for each command that the user can type.
+pub fn list() -> String {
+    let line = |command: &Command| Some(format!("  {:9}{}", command.name, command.about?()));
+    let lines: Vec<String> = COMMANDS.iter().filter_map(line).collect();
+    lines.join("\n")
 }
 
-/// `ahi ask`, with a Question as JSON on its standard input.
-pub fn ask(args: impl Iterator<Item = OsString>) -> ExitCode {
-    print(asked(args))
+pub fn usage(usage: &str) -> String {
+    tr(format!("usage: {usage}"), format!("사용법: {usage}"))
+}
+
+impl Command {
+    /// Runs it, or only says how to, when `--help` or `-h` is its first argument.
+    pub fn run(&self, args: Args) -> ExitCode {
+        let first = args.as_slice().first();
+        if first.is_some_and(|arg| arg == "--help" || arg == "-h") {
+            println!("{}", usage(self.usage));
+            if let Some(about) = self.about {
+                println!("\n{}", about());
+            }
+            return ExitCode::SUCCESS;
+        }
+        (self.run)(self, args)
+    }
+
+    /// For arguments that it does not take.
+    fn refuse(&self) -> ExitCode {
+        eprintln!("{}", usage(self.usage));
+        ExitCode::FAILURE
+    }
+}
+
+fn exit<E: std::fmt::Display>(done: Result<(), E>) -> ExitCode {
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `ahi mcp`, which an Agent runs.
+fn serve_mcp(command: &Command, args: Args) -> ExitCode {
+    if !args.as_slice().is_empty() {
+        return command.refuse();
+    }
+    exit(mcp::serve())
+}
+
+fn no_home() -> &'static str {
+    tr("no home directory", "홈 디렉터리가 없습니다")
+}
+
+/// `ahi server`, which a window starts, and `ahi server stop`.
+fn server(command: &Command, args: Args) -> ExitCode {
+    let stop = match args.as_slice() {
+        [] => false,
+        [arg] if arg == "stop" => true,
+        _ => return command.refuse(),
+    };
+    #[cfg(unix)]
+    {
+        let Some(directory) = config::directory() else {
+            eprintln!("{}", no_home());
+            return ExitCode::FAILURE;
+        };
+        exit(if stop {
+            crate::client::stop(&directory)
+        } else {
+            crate::server::run(directory)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stop;
+        exit(Err(tr(
+            "ahi server is not available on this system: the window owns the Sessions",
+            "이 시스템에서는 ahi server를 사용할 수 없습니다. Session은 창이 가집니다",
+        )))
+    }
+}
+
+/// `ahi connect`, which `ssh` runs for a window on another machine.
+fn connect(command: &Command, args: Args) -> ExitCode {
+    if !args.as_slice().is_empty() {
+        return command.refuse();
+    }
+    #[cfg(unix)]
+    {
+        exit(
+            config::directory()
+                .ok_or_else(|| std::io::Error::other(no_home()))
+                .and_then(|directory| {
+                    let mut server = std::process::Command::new(std::env::current_exe()?);
+                    crate::client::pipe(&directory, server.arg("server"))
+                }),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        exit(Err(tr(
+            "ahi connect is not available on this system",
+            "이 시스템에서는 ahi connect를 사용할 수 없습니다",
+        )))
+    }
 }
 
 fn print(answer: Result<Message, String>) -> ExitCode {
@@ -51,10 +228,6 @@ fn print(answer: Result<Message, String>) -> ExitCode {
     }
 }
 
-fn usage(usage: &str) -> String {
-    tr(format!("usage: {usage}"), format!("사용법: {usage}"))
-}
-
 /// The Session of the Agent that runs this.
 fn caller() -> Result<String, String> {
     std::env::var(mcp::SESSION).map_err(|_| {
@@ -66,13 +239,8 @@ fn caller() -> Result<String, String> {
     })
 }
 
-fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
-    let usage = || {
-        usage(
-            "ahi start <task> [--agent <name>] [--title <title>] [--directory <dir>] \
-             [--model <value>] [--effort <value>] [--role <name>]",
-        )
-    };
+fn started(command: &Command, mut args: Args) -> Result<Message, String> {
+    let usage = || usage(command.usage);
     let (mut task, mut agent, mut title, mut directory) = (None, None, None, None);
     let mut choices = Choices::default();
     while let Some(arg) = args.next() {
@@ -117,8 +285,8 @@ fn started(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> 
     })
 }
 
-fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
-    let usage = || usage("ahi send <session> <text>");
+fn sent(command: &Command, args: Args) -> Result<Message, String> {
+    let usage = || usage(command.usage);
     let args: Result<Vec<String>, _> = args.map(OsString::into_string).collect();
     let [to, text] = <[String; 2]>::try_from(args.map_err(|_| usage())?).map_err(|_| usage())?;
     if text.trim().is_empty() {
@@ -128,8 +296,8 @@ fn sent(args: impl Iterator<Item = OsString>) -> Result<Message, String> {
     ask_server(Request::Send { from, to, text })
 }
 
-fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
-    let usage = || usage("ahi wait [<session>...] [--any|--all] [--timeout <seconds>]");
+fn waited(command: &Command, mut args: Args) -> Result<Message, String> {
+    let usage = || usage(command.usage);
     // Below the time that an Agent gives a command of its shell.
     let (mut sessions, mut all, mut timeout) = (Vec::new(), false, 180);
     while let Some(arg) = args.next() {
@@ -140,7 +308,7 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
                 let seconds = args.next().and_then(|value| value.to_str()?.parse().ok());
                 timeout = seconds.ok_or_else(usage)?;
             }
-            Some(session) if !session.starts_with("--") => sessions.push(session.to_owned()),
+            Some(session) if !session.starts_with('-') => sessions.push(session.to_owned()),
             _ => return Err(usage()),
         }
     }
@@ -152,8 +320,8 @@ fn waited(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
     })
 }
 
-fn asked(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
-    let usage = || usage("ahi ask < question.json");
+fn asked(command: &Command, mut args: Args) -> Result<Message, String> {
+    let usage = || usage(command.usage);
     if args.next().is_some() {
         return Err(usage());
     }
@@ -170,8 +338,7 @@ fn asked(mut args: impl Iterator<Item = OsString>) -> Result<Message, String> {
 
 #[cfg(unix)]
 fn ask_server(request: Request) -> Result<Message, String> {
-    let directory = crate::config::directory()
-        .ok_or_else(|| tr("no home directory", "홈 디렉터리가 없습니다"))?;
+    let directory = config::directory().ok_or_else(no_home)?;
     crate::client::ask(&directory, request).map_err(|error| error.to_string())
 }
 

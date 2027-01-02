@@ -12,8 +12,9 @@
 - `src/server.rs` alone owns the Connections and the Store, as `ahi server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
   `Request` of `src/protocol.rs`.
-- `src/cli.rs` holds what an Agent runs in its shell, such as `ahi start`. It asks the Server over
-  its socket; the Agent's `AHI_SESSION` names its Session.
+- `src/cli.rs` holds the table of the commands, which dispatch, help and usage come from; `main.rs`
+  reads only the arguments of the window. `ahi start` and the others that an Agent runs in its
+  shell ask the Server over its socket; the Agent's `AHI_SESSION` names its Session.
 - `src/shim.rs` is `claude` and `codex` as typed in a Terminal: the programs of those names that
   the Server writes for its shells, and which arguments open a Session.
 - `src/mcp.rs` is the MCP server that an Agent runs, as `ahi mcp`. Its instructions name the
