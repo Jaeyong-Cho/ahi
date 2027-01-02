@@ -932,7 +932,11 @@ fn a_slash_prompt_goes_as_typed_when_the_agent_lists_no_commands() {
 
 /// What the Agent of this name replies to `step` about its session, new or resumed.
 fn given(named: &str, step: &str, resumed: bool) -> serde_json::Value {
-    let dir = tempfile::tempdir().unwrap();
+    given_in(tempfile::tempdir().unwrap(), named, step, resumed)
+}
+
+/// As [`given`], in this directory.
+fn given_in(dir: tempfile::TempDir, named: &str, step: &str, resumed: bool) -> serde_json::Value {
     let scenario = format!(r#"[{{"named": "{named}"}}, {{"load_session": []}}, "{step}"]"#);
     let agent = fake(dir.path(), &scenario);
     let mut session = if resumed {
@@ -980,6 +984,7 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
         .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
         serde_json::json!({"claudeCode": {"options": {
             "disallowedTools": ["Agent", "Workflow"],
+            "extraArgs": {"thinking-display": "summarized"},
             "settings": {"autoMode": {"allow": ["$defaults",
                 "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
                  this Session in ahi, which shows them every Child Session, to read and type into."
@@ -993,6 +998,33 @@ fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it
 
         assert_eq!(received, meta, "resumed: {resumed}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_code_shows_its_thinking_as_the_user_has_said() {
+    let asked = |file: &str, settings: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".claude").join(file), settings).unwrap();
+        let named = "@agentclientprotocol/claude-agent-acp";
+        let meta = given_in(dir, named, "meta", false);
+        meta["claudeCode"]["options"]["extraArgs"].clone()
+    };
+    let summaries = serde_json::json!({"thinking-display": "summarized"});
+
+    for file in ["settings.json", "settings.local.json"] {
+        for set in ["true", "false"] {
+            let settings = format!(r#"{{"showThinkingSummaries": {set}}}"#);
+            assert_eq!(
+                asked(file, &settings),
+                serde_json::Value::Null,
+                "{file} {set}"
+            );
+        }
+    }
+    assert_eq!(asked("settings.json", r#"{"model": "opus"}"#), summaries);
+    assert_eq!(asked("settings.json", "no JSON"), summaries);
 }
 
 #[test]
