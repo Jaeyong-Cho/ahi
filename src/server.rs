@@ -552,21 +552,17 @@ impl Server {
                 prompt,
                 edit,
             } => {
-                let removed = self.change_queue(session, |server| {
-                    let removed = server.registry.queue_mut(session)?.remove(prompt);
+                let unsent = self.change_queue(session, |server| {
+                    let removed = server.registry.queue_mut(session)?.remove(prompt)?.prompt;
+                    // Read and deleted before the windows are told of the queue.
+                    let unsent = edit.then(|| server.composed(session, &removed));
+                    server.remove_images(session, &removed.images);
                     // It may be the one that the others, or a letter, waited behind.
                     server.send_if_idle(session);
-                    removed
+                    unsent
                 });
-                if let Some(QueuedPrompt { prompt, .. }) = removed {
-                    if edit {
-                        let unsent = Message::Unsent {
-                            session,
-                            prompt: self.composed(session, &prompt),
-                        };
-                        self.tell(client, unsent);
-                    }
-                    self.remove_images(session, &prompt.images);
+                if let Some(prompt) = unsent {
+                    self.tell(client, Message::Unsent { session, prompt });
                 }
             }
             Request::Image { session, file } => {
