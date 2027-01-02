@@ -176,8 +176,8 @@ impl SpacesView {
     pub(super) fn main_view(&self, panes: Panes, cx: &Context<Self>) -> AnyElement {
         let left = match panes.left() {
             Tab::Session(id) => self
-                .session_area(id, cx)
-                .child(self.views[&id].view.clone())
+                .session_area(id)
+                .child(self.conversation_area(id, cx))
                 .into_any_element(),
             Tab::Terminal(id) => div()
                 .flex_1()
@@ -200,9 +200,9 @@ impl SpacesView {
                 let session = registry.session(id)?;
                 let focused = panes.focused() == Tab::Session(id);
                 let pane = self
-                    .session_area(id, cx)
+                    .session_area(id)
                     .child(self.pane_header(session, focused, cx))
-                    .child(self.views[&id].view.clone())
+                    .child(self.conversation_area(id, cx))
                     .when(index > 0, |pane| {
                         pane.border_t_1().border_color(cx.theme().border)
                     });
@@ -217,24 +217,35 @@ impl SpacesView {
             .into_any_element()
     }
 
-    /// Where a Session is on screen. A press anywhere in it gives it the focus ahead of the click,
-    /// so that what was clicked can then take it.
-    fn session_area(&self, id: SessionId, cx: &Context<Self>) -> Div {
-        let within = self.views[&id].within.clone();
-        let handle = within.clone();
+    /// Where a Session is on screen.
+    fn session_area(&self, id: SessionId) -> Div {
         v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .track_focus(&within)
-            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
-                if !handle.contains_focused(window, cx) {
-                    this.select(Tab::Session(id), window, cx);
-                }
-            }))
-            // Else the press would move the focus on to the area itself, where nothing is typed.
+            .track_focus(&self.views[&id].within)
+            // Else a press would move the focus on to the area itself, where nothing is typed.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
+    }
+
+    /// The view of a Session. A press anywhere in it gives it the focus ahead of the click, so
+    /// that what was clicked can then take it.
+    fn conversation_area(&self, id: SessionId, cx: &Context<Self>) -> Div {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                this.press(id, window, cx);
+            }))
+            .child(self.views[&id].view.clone())
+    }
+
+    /// Gives a pressed Session the focus, unless it is in it already.
+    fn press(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.views[&id].within.contains_focused(window, cx) {
+            self.select(Tab::Session(id), window, cx);
+        }
     }
 
     /// The title, Status and close button of the Pane of `session`.
@@ -256,6 +267,13 @@ impl SpacesView {
             ))
             .tooltip(tr("Close Session", "Session 닫기"))
             .on_click(cx.listener(move |this, _, _, _| this.ask_close(Closing::Session(id))));
+        // A press on it does not reach the header, which would take the focus to this Pane.
+        let close = div()
+            .on_any_mouse_down(|_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(close);
         h_flex()
             .flex_none()
             .gap_2()
@@ -264,6 +282,7 @@ impl SpacesView {
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
+            .on_any_mouse_down(cx.listener(move |this, _, window, cx| this.press(id, window, cx)))
             .when(focused, |header| {
                 header
                     .bg(cx.theme().accent)
