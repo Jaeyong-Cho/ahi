@@ -62,6 +62,10 @@ _Avoid_: subagent, helper, worker
 **Parent**:
 The **Session** whose **Agent** started a **Child Session**.
 
+**Pane**:
+The part of the window that shows one **Child Session** beside its **Parent**. Every open **Child Session** of that **Parent** has one, and it goes when the **Child Session** closes.
+_Avoid_: Split, panel
+
 **Role**:
 A named set of instructions that the **Agent** of a **Child Session** works under, such as one that a plugin defines.
 _Avoid_: subagent type, persona
