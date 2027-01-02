@@ -4,10 +4,11 @@
 use std::rc::Rc;
 
 use ahi::config::{self, ThemeChoice};
+use ahi::font_size::FontSize;
 use ahi::language::tr;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Selectable as _, Sizable as _, Theme, ThemeConfig, ThemeMode,
+    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeConfig, ThemeMode,
     button::{Button, ButtonVariants as _},
     popover::Popover,
     v_flex,
@@ -105,6 +106,19 @@ fn choose(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
     {
         eprintln!("could not save {}: {error}", file.display());
     }
+}
+
+/// The size of the text, which only the theme holds.
+pub fn font_size(cx: &App) -> FontSize {
+    FontSize::new(cx.theme().font_size.into())
+}
+
+pub fn set_font_size(size: FontSize, cx: &mut App) {
+    // Not `global_mut`, which leaves the code of a Reply at its old size.
+    Theme::update(cx, |theme| {
+        theme.font_size = px(size.pixels());
+        theme.mono_font_size = px(size.mono_pixels());
+    });
 }
 
 #[cfg(test)]

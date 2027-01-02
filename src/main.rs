@@ -199,6 +199,7 @@ fn main() -> ExitCode {
             let chosen_theme = config.theme;
             select_language(config.language.unwrap_or_else(Language::system));
             cx.set_global(ChosenThoughtLevel(config.thoughts));
+            theme::set_font_size(config.font_size, cx);
             let options = WindowOptions {
                 // Ties the window to its desktop entry on Linux.
                 app_id: Some("ahi".into()),
