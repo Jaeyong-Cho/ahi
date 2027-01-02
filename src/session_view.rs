@@ -977,12 +977,11 @@ fn reply_style() -> TextViewStyle {
     TextViewStyle::default().table(table)
 }
 
-fn status_line(
+/// The model settings and the level of the Thoughts, for the row of the composer's box.
+fn controls(
     c: &ahi::conversation::Conversation,
-    notice: Option<&str>,
     panel: Option<&Panel>,
     picker_focus: &FocusHandle,
-    bars: bool,
     cx: &Context<SessionView>,
 ) -> Div {
     let models = c
@@ -1042,20 +1041,28 @@ fn status_line(
                 }
             })
         });
+    h_flex()
+        .flex_wrap()
+        .gap_1()
+        .child(model)
+        .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
+}
+
+/// What stands below the composer's box: the usage, and what to tell about the settings.
+fn status_line(
+    c: &ahi::conversation::Conversation,
+    notice: Option<&str>,
+    panel: Option<&Panel>,
+    bars: bool,
+    cx: &Context<SessionView>,
+) -> Div {
     let mut line = v_flex()
         .px_4()
         .pb_2()
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .child(model)
-                .child(thoughts(matches!(panel, Some(Panel::Thoughts)), cx))
-                .child(usage(c, matches!(panel, Some(Panel::Usage)), bars, cx)),
-        );
+        .child(h_flex().child(usage(c, matches!(panel, Some(Panel::Usage)), bars, cx)));
     if c.applying() && c.turn_open() {
         line = line.child(tr(
             "Model settings apply from the next prompt.",
@@ -1088,7 +1095,7 @@ fn status_line(
     line
 }
 
-/// The level of the Thoughts in the status line, and the popover above it that chooses it.
+/// The level of the Thoughts in the composer's box, and the popover above it that chooses it.
 fn thoughts(open: bool, cx: &Context<SessionView>) -> Popover {
     use ThoughtLevel::*;
 
@@ -1407,16 +1414,24 @@ impl Render for SessionView {
             &session.conversation,
             self.notice.as_ref().map(|(notice, _)| notice.as_str()),
             self.panel.as_ref(),
-            &self.picker_focus,
             bars,
             cx,
         );
+        let controls = controls(
+            &session.conversation,
+            self.panel.as_ref(),
+            &self.picker_focus,
+            cx,
+        )
+        .into_any_element();
+        let turn_open = session.conversation.turn_open();
         if working {
             self.spin(cx);
         }
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             composer.set_commands(&commands, cx);
+            composer.set_row(controls, turn_open);
             if answered {
                 composer.focus(window, cx);
             }

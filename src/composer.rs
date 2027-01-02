@@ -1,5 +1,5 @@
-//! Where the user writes the prompt, with what `/` and `@` in it complete to listed above it, and
-//! the past conversations that `/resume` picks from.
+//! The box where the user writes the prompt, with what `/` and `@` in it complete to listed above
+//! it, and the past conversations that `/resume` picks from.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use ahi::language::tr;
 use ahi::protocol::PastConversation;
 use chrono::{DateTime, Local};
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
@@ -21,12 +21,32 @@ use gpui_kit::*;
 const LISTED: usize = 8;
 
 pub enum ComposerEvent {
-    /// `Enter` on this text. It stays until [`Composer::clear`].
+    /// `Enter` or the send button on this text. It stays until [`Composer::clear`].
     Submit(SharedString),
-    /// `Esc` with nothing else to close.
+    /// The stop button, or `Esc` with nothing else to close.
     Cancel,
     /// The user picked this of those given to [`Composer::listed`].
     Resume(PastConversation),
+}
+
+/// What the button of the box does.
+enum ButtonAction {
+    /// `ready` when there is something to send and a prompt is taken.
+    Send {
+        ready: bool,
+    },
+    Stop,
+}
+
+impl ButtonAction {
+    fn of(turn_open: bool, to_send: bool) -> Self {
+        match (turn_open, to_send) {
+            (true, false) => Self::Stop,
+            _ => Self::Send {
+                ready: to_send && !turn_open,
+            },
+        }
+    }
 }
 
 /// What `/resume` has to pick from.
@@ -69,6 +89,9 @@ pub struct Composer {
     dismissed: Option<usize>,
     /// Set while `/resume` picks: the input then filters what it lists.
     past: Option<Past>,
+    turn_open: bool,
+    /// What the owner puts in the row under the input, for the next frame.
+    controls: Option<AnyElement>,
     _subscription: Subscription,
 }
 
@@ -78,7 +101,7 @@ impl Composer {
     pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(2, 12)
                 .submit_on_enter(true)
         });
         let subscription = cx.subscribe(&prompt, |this, prompt, event, cx| match event {
@@ -98,6 +121,8 @@ impl Composer {
             selected: 0,
             dismissed: None,
             past: None,
+            turn_open: false,
+            controls: None,
             _subscription: subscription,
         }
     }
@@ -128,6 +153,12 @@ impl Composer {
                 prompt.set_placeholder(placeholder, window, cx)
             });
         }
+    }
+
+    /// Fills the row under the input. Called on every frame: the render takes the element.
+    pub fn set_row(&mut self, controls: AnyElement, turn_open: bool) {
+        self.controls = Some(controls);
+        self.turn_open = turn_open;
     }
 
     pub fn set_commands(&mut self, commands: &[Command], cx: &mut Context<Self>) {
@@ -360,21 +391,53 @@ impl Composer {
 
     fn enter(&mut self, enter: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         // `Shift+Enter` is a new line.
-        if enter.shift {
-            return;
-        }
-        // While it picks, `Enter` sends nothing.
-        if self.past.is_some() {
+        if !enter.shift && self.pick_on_enter(window, cx) {
             cx.stop_propagation();
         }
+    }
+
+    /// What `Enter` does to a list. `true` when it then sends nothing.
+    fn pick_on_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // While it picks, `Enter` sends nothing.
+        let picks = self.past.is_some();
         if let Some(menu) = self.menu(cx) {
             let value = &menu.choices[menu.selected].value;
             let typed = menu.token.as_ref();
             if !typed.is_some_and(|token| self.is_typed(token, value, cx)) {
                 self.choose_selected(menu, window, cx);
-                cx.stop_propagation();
+                return true;
             }
         }
+        picks
+    }
+
+    fn button(&self, cx: &mut Context<Self>) -> Button {
+        // The past conversation that is selected is something to send too.
+        let to_send =
+            !self.value(cx).trim().is_empty() || (self.past.is_some() && self.menu(cx).is_some());
+        match ButtonAction::of(self.turn_open, to_send) {
+            ButtonAction::Send { ready } => Button::new("send")
+                .primary()
+                .icon(IconName::ArrowUp)
+                .accessibility_label(tr("Send", "보내기"))
+                .disabled(!ready)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // The button took the focus.
+                    this.focus(window, cx);
+                    if !this.pick_on_enter(window, cx) {
+                        cx.emit(ComposerEvent::Submit(this.value(cx)));
+                    }
+                })),
+            ButtonAction::Stop => Button::new("stop")
+                .primary()
+                .icon(IconName::Square)
+                .accessibility_label(tr("Stop", "중단"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus(window, cx);
+                    cx.emit(ComposerEvent::Cancel);
+                })),
+        }
+        .small()
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,7 +536,32 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.prompt.focus_handle(cx).is_focused(window);
+        let row = h_flex()
+            .items_end()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(self.controls.take()),
+            )
+            .child(self.button(cx));
+        let boxed = v_flex()
+            .p_1()
+            .gap_1()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(if focused {
+                cx.theme().ring
+            } else {
+                cx.theme().input
+            })
+            .child(Textarea::new(&self.prompt).appearance(false))
+            .child(row);
         let menu = self.menu(cx);
         let heading = self.past_heading(menu.is_some()).map(|heading| {
             div()
@@ -484,8 +572,8 @@ impl Render for Composer {
         });
         // Captured, so that the list has its keys before the input does.
         v_flex()
-            .p_4()
-            .pt_0()
+            .px_4()
+            .pb_2()
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.select(-1, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.select(1, cx)))
             .capture_action(cx.listener(Self::enter))
@@ -498,6 +586,6 @@ impl Render for Composer {
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .children(heading)
             .children(menu.map(|menu| self.list(menu, cx).into_any_element()))
-            .child(Textarea::new(&self.prompt))
+            .child(boxed)
     }
 }
