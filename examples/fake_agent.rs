@@ -74,6 +74,9 @@ enum Step {
     Cwd,
     /// Replies with the process id.
     Pid,
+    /// Starts a program that runs for a minute on its own, as a tool call may, and replies with
+    /// its process id.
+    Spawn,
     /// Replies with the MCP servers of the session, as ACP writes them.
     McpServers,
     /// Replies with the id of the session.
@@ -722,6 +725,21 @@ fn main() -> Result<()> {
                                 }
                                 Step::Cwd => reply(directory.clone())?,
                                 Step::Pid => reply(std::process::id().to_string())?,
+                                Step::Spawn => {
+                                    let (program, args): (_, &[&str]) = if cfg!(windows) {
+                                        ("ping", &["-n", "60", "127.0.0.1"])
+                                    } else {
+                                        ("sleep", &["60"])
+                                    };
+                                    let child = std::process::Command::new(program)
+                                        .args(args)
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .spawn()
+                                        .map_err(Error::into_internal_error)?;
+                                    reply(child.id().to_string())?
+                                }
                                 Step::McpServers => reply(servers.clone())?,
                                 Step::SystemPrompt => reply(system_prompt.clone())?,
                                 Step::Meta => reply(meta.clone())?,

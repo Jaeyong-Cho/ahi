@@ -287,6 +287,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
+ "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

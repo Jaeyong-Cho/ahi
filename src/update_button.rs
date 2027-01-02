@@ -71,8 +71,6 @@ pub fn warning(ending: Ending) -> Option<SharedString> {
 /// that of another machine, and only the app restarts.
 pub fn restart(path: Option<PathBuf>, host: Option<String>, cx: &mut App) {
     let stopped = cx.background_spawn(async move {
-        // Elsewhere the Server is in this process, and ends with it.
-        #[cfg(unix)]
         if let Some(directory) = ahi::config::directory() {
             ahi::client::stop_before_restart(host.as_deref(), &directory)?;
         }

@@ -17,7 +17,7 @@
   window only draws.
 - `src/server.rs` alone owns the Connections and the Store, as `ahi-cli server`. The window is its
   client (`src/client.rs`) and holds a copy of the `Registry`: it changes a Session only by a
-  `Request` of `src/protocol.rs`.
+  `Request` of `src/protocol.rs`, over the socket of `src/socket.rs`.
 - `src/cli.rs` holds the table of the commands, which dispatch, help and usage come from; `main.rs`
   reads only the arguments of the window. `cli::program()` alone says where `ahi-cli` is: beside
   the running program. `ahi-cli start` and the others that an Agent runs in its
@@ -60,7 +60,7 @@ END
 - To give the window an Agent without calling a real one, build with `--bins --example fake_agent`
   and list `target/release/examples/fake_agent` in `<scratch dir>/.ahi/config.toml`, with the
   scenario file as its argument.
-- On macOS and Linux `HOME` keeps the run away from your own `~/.ahi`. On macOS, the arguments
+- `HOME` keeps the run away from your own `~/.ahi`, and `APPDATA` on Windows. On macOS, the arguments
   `-AppleLanguages '(ko-KR)'` set the system language.
 - Never publish a build with this feature: any program of the user could control it. CI builds
   without it.

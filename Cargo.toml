@@ -66,6 +66,18 @@ portable-pty = "0.9"
 # What the system tells of the shell of a Terminal. portable-pty already builds it.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# The socket of the Server, which std has on Unix alone. Others already build it.
+uds_windows = "1.2"
+# The handles, processes and jobs of the Server. Others already build it.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [build-dependencies]
 embed-resource = "3"
 

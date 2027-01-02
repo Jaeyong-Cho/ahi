@@ -16,7 +16,14 @@ use crate::panes::FIRST_SIDEBAR_WIDTH;
 /// `~/.ahi`, or `%APPDATA%\ahi` on Windows. `None` when the OS has no such place.
 pub fn directory() -> Option<PathBuf> {
     if cfg!(windows) {
-        Some(dirs::config_dir()?.join("ahi"))
+        // The variable, which a program can be given another of, as `install.ps1` goes by it.
+        let named = std::env::var_os("APPDATA").filter(|named| !named.is_empty());
+        Some(
+            named
+                .map(PathBuf::from)
+                .or_else(dirs::config_dir)?
+                .join("ahi"),
+        )
     } else {
         Some(dirs::home_dir()?.join(".ahi"))
     }

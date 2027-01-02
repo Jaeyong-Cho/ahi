@@ -104,8 +104,7 @@ icon = "bot"
 ahi gives each conversation an MCP server of its own, `ahi-cli mcp`, whose instructions have the Agent
 explain with diagrams, charts and tables. It adds nothing to the files of your project.
 
-An Agent that ahi runs can also use these commands in its shell. They are not available on Windows,
-so an Agent there cannot ask you Questions with `ahi-cli ask`.
+An Agent that ahi runs can also use these commands in its shell.
 
 - `ahi-cli ask`: asks you a question, which the conversation shows as a form, and waits for the answer.
 - `ahi-cli start`: hands a task to another Agent, in a Session under its own, with the model, effort and Role

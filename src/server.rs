@@ -1,5 +1,5 @@
 //! The Server: the one owner of the Registry, its Store and the Connections to the Agents. A window
-//! is a client of it, over its socket, or over channels where it runs inside the window's process.
+//! is a client of it, over its socket.
 //! Independent of GPUI.
 //!
 //! Everything that happens goes through one channel that one loop takes from, so that the snapshot
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use smol::channel::{self, Receiver, Sender};
@@ -28,6 +28,7 @@ use crate::queue::{Queue, QueuedPrompt};
 use crate::registry::{Registry, Session, SessionId, SpaceId, Tab, TerminalId};
 use crate::screen::Size;
 use crate::shim::{Past, Program, Start};
+use crate::socket::{self, UnixListener};
 use crate::store::Store;
 use crate::terminal::Shell;
 
@@ -110,35 +111,27 @@ impl Handle {
     }
 }
 
-/// Runs a Server of the ahi directory `directory` on a thread of its own, until a client says
-/// [`Request::Stop`].
-pub fn start(directory: PathBuf) -> (Handle, JoinHandle<()>) {
-    let (inputs, received) = channel::unbounded();
-    let handle = Handle(inputs.clone());
-    let thread = thread::spawn(move || {
-        smol::block_on(serve(directory, inputs, received));
-    });
-    (handle, thread)
-}
-
 /// Runs the Server of `directory` in this process, listening on its socket until it is stopped.
 /// Returns at once when another one already runs.
-#[cfg(unix)]
 pub fn run(directory: PathBuf) -> std::io::Result<()> {
     use std::fs::{self, File, TryLockError};
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::net::UnixListener;
 
     fs::create_dir_all(&directory)?;
     // Held until the process ends. Only its holder touches the socket.
     let lock = File::options()
         .create(true)
+        // Windows locks no file that is open only to append.
+        .read(true)
         .append(true)
         .open(directory.join("server.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(error)) => return Err(error),
+    }
+    #[cfg(windows)]
+    if let Err(error) = end_what_it_starts_with_it() {
+        eprintln!("what an Agent started may outlive the Server: {error}");
     }
     let socket = directory.join(crate::client::SOCKET);
     // Left by a Server that was killed.
@@ -147,21 +140,63 @@ pub fn run(directory: PathBuf) -> std::io::Result<()> {
         _ => {}
     }
     let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    // On Windows it has the ACL of the directory, which is that of `%APPDATA%`: the user, SYSTEM
+    // and Administrators.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    }
 
     let (inputs, received) = channel::unbounded();
     let handle = Handle(inputs.clone());
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (requests, messages) = handle.attach();
-            if let Err(error) = crate::protocol::bridge(stream, messages, requests) {
-                eprintln!("could not serve a client: {error}");
+            match socket::split(stream) {
+                Ok((read, write)) => {
+                    crate::protocol::bridge(read, write, messages, requests);
+                }
+                Err(error) => eprintln!("could not serve a client: {error}"),
             }
         }
     });
     // The clients are told that it is over only once the socket is gone.
     let _clients = smol::block_on(serve(directory, inputs, received));
     fs::remove_file(socket)
+}
+
+/// Puts this process in a job that ends all that is in it once this process is over: what an Agent
+/// starts would stay, as Windows ends no process group. A Server that one of them starts may leave.
+#[cfg(windows)]
+fn end_what_it_starts_with_it() -> std::io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: the job has no name and default security, and `limits` is of the class and the size
+    // that are told. Its handle is never closed, so that it is when this process ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let set = !job.is_null()
+            && SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        if !set {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A [`Request::Wait`] that is not over.

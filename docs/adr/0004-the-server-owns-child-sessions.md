@@ -34,7 +34,6 @@ Closing must not cost the Parent anything, so `ahi send` to a closed Child opens
 - `ahi` names a Session by the name of its stored record, which holds across restarts of the Server, unlike the id that a window has.
 - A Server puts `AHI_SESSION` and, last on the `PATH`, the directory of its own program into the environment of each Agent.
 - Cancelling a turn of the Parent does not reach its Children.
-- Without a Unix socket (Windows), an Agent cannot start a Session, so Claude Code keeps its own subagents there.
 - With one of those options, `ahi start` answers only once the Child is connected and holds the values.
 - A skill that Claude Code itself runs in a subagent, without those tools, can still go unseen.
 - The exception is prose for a classifier, so a later Claude Code may judge it differently.

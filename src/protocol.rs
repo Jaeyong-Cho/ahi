@@ -587,22 +587,22 @@ pub enum ReadOnly {
     AgentCannotContinue,
 }
 
-/// Carries `outgoing` to the other end of `stream`, and what comes from it to `incoming`, on two
-/// threads. The one returned ends once `outgoing` is closed and all of it is written, and shuts the
-/// stream down. `incoming` is closed when the other end does.
-#[cfg(unix)]
+/// Carries `outgoing` to `write`, and what comes from `read` to `incoming`, on two threads. The
+/// one returned ends once `outgoing` is closed and all of it is written, and drops `write`.
+/// `incoming` is closed when `read` ends.
 pub(crate) fn bridge<Out, In>(
-    stream: std::os::unix::net::UnixStream,
+    read: impl std::io::Read + Send + 'static,
+    mut write: impl std::io::Write + Send + 'static,
     outgoing: smol::channel::Receiver<Out>,
     incoming: smol::channel::Sender<In>,
-) -> std::io::Result<std::thread::JoinHandle<()>>
+) -> std::thread::JoinHandle<()>
 where
     Out: Serialize + Send + 'static,
     In: serde::de::DeserializeOwned + Send + 'static,
 {
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::{BufRead as _, BufReader};
 
-    let read = BufReader::new(stream.try_clone()?);
+    let read = BufReader::new(read);
     std::thread::spawn(move || {
         for line in read.lines().map_while(Result::ok) {
             match serde_json::from_str(&line) {
@@ -615,8 +615,7 @@ where
             }
         }
     });
-    let mut write = stream;
-    Ok(std::thread::spawn(move || {
+    std::thread::spawn(move || {
         while let Ok(message) = outgoing.recv_blocking() {
             let sent = serde_json::to_vec(&message)
                 .map_err(std::io::Error::from)
@@ -628,6 +627,5 @@ where
                 break;
             }
         }
-        let _ = write.shutdown(std::net::Shutdown::Both);
-    }))
+    })
 }

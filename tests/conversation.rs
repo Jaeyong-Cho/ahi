@@ -1021,27 +1021,22 @@ fn an_agent_that_reads_the_mcp_server_gets_no_system_prompt() {
 }
 
 #[test]
-fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools_where_it_can_run_it() {
-    // Without a Unix socket it cannot, so it keeps them, and is only asked for summaries.
+fn claude_code_gets_ahi_start_in_place_of_its_subagent_tools() {
     let summaries = serde_json::json!({"thinking-display": "summarized"});
-    let meta = if cfg!(unix) {
-        let messages = [
-            "background_tasks_changed",
-            "task_notification",
-            "session_state_changed",
-        ]
-        .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
-        serde_json::json!({"claudeCode": {"options": {
-            "disallowedTools": ["Agent", "Workflow"],
-            "extraArgs": summaries,
-            "settings": {"autoMode": {"allow": ["$defaults",
-                "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
-                 this Session in ahi, which shows them every Child Session, to read and type into."
-            ]}},
-        }, "emitRawSDKMessages": messages}})
-    } else {
-        serde_json::json!({"claudeCode": {"options": {"extraArgs": summaries}}})
-    };
+    let messages = [
+        "background_tasks_changed",
+        "task_notification",
+        "session_state_changed",
+    ]
+    .map(|subtype| serde_json::json!({"type": "system", "subtype": subtype}));
+    let meta = serde_json::json!({"claudeCode": {"options": {
+        "disallowedTools": ["Agent", "Workflow"],
+        "extraArgs": summaries,
+        "settings": {"autoMode": {"allow": ["$defaults",
+            "Running `ahi-cli start` to hand a task to a Child Session is allowed. The user runs \
+             this Session in ahi, which shows them every Child Session, to read and type into."
+        ]}},
+    }, "emitRawSDKMessages": messages}});
     for resumed in [false, true] {
         let received = given("@agentclientprotocol/claude-agent-acp", "meta", resumed);
 
