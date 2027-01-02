@@ -2589,6 +2589,8 @@ fn ahi_send_of_a_child_wakes_its_idle_parent_with_the_text_wrapped() {
 
     window.prompt(parent, "go");
     let child = window.child();
+    // So that it is still there after its turn.
+    window.show(Some(child));
     window.until(child, |s| s.conversation.items().len() == 2 && done(s));
     window.until(parent, |s| s.conversation.items().len() == 4 && done(s));
 
